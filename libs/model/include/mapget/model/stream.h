@@ -159,6 +159,7 @@ public:
      *   - Removed the tile content fingerprint from partition headers and subset dependencies.
      * - Version 6.6:
      *   + Shape-point measurement rows can carry an occurrence, field and candidate locator.
+     *   + Opt-in spatial extent policies and explicit terminal exclusion statuses.
      */
     static constexpr Version CurrentProtocolVersion{6, 6, 0};
 
