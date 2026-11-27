@@ -13,6 +13,7 @@
 #include <regex>
 #include <set>
 #include <tuple>
+#include <typeinfo>
 #include <unordered_map>
 #include <utility>
 
@@ -573,6 +574,20 @@ public:
         bool compilation_ = false;
     };
 
+    tl::expected<bool, Failure>
+    selectsTerminalPoint(std::string const& filter, simfil::SchemaType const& schema)
+    {
+        auto compiled = program({filter, true, SchemaKey{schema}});
+        if (!compiled)
+            return tl::unexpected(compiled.error());
+        auto& p = (*compiled)->second;
+        if (!p.terminal.has_value()) {
+            // Only classify ShapePoint predicates, once per bound (query, host schema).
+            p.terminal = terminalComparison(p.root);
+        }
+        return *p.terminal != nullptr;
+    }
+
     /** Create an evaluator without mutating the datasource-owned StringPool. */
     static tl::expected<std::unique_ptr<ExpressionEvaluator>, simfil::Error> create(
         PartitionFeatureLayer const& sourceLayer,
@@ -662,12 +677,14 @@ public:
         simfil::ModelNode const& context,
         simfil::SchemaType const& schema,
         simfil::Diagnostics* diagnostics = nullptr,
-        ValueCache* valueCache = nullptr)
+        ValueCache* valueCache = nullptr,
+        uint32_t representedPoints = 1)
     {
         if (!expression) {
             return true;
         }
-        auto values = evaluate(*expression, context, true, schema, diagnostics, valueCache);
+        auto values = evaluate(
+            *expression, context, true, schema, diagnostics, valueCache, representedPoints);
         if (!values) {
             return tl::unexpected(values.error());
         }
@@ -709,6 +726,35 @@ public:
     }
 
 private:
+    struct Program
+    {
+        simfil::BoundExpression bound;
+        simfil::Expr const& root; // Owned by the immutable AST retained by bound.
+        std::optional<simfil::Expr const*> terminal; // Unchecked, unrecognized, or proven.
+
+        void countRepresentedPoints(simfil::Diagnostics& diag, uint32_t count) const
+        {
+            // Every source point reads the same geometry and follows the same prefix.
+            // Only the final equality differs: if reached, it is true exactly once.
+            auto const equality = diag.exprIndex_.at((*terminal)->id());
+            for (auto& field : diag.fieldData_) {
+                field.hits *= count;
+                field.evaluations *= count;
+            }
+            for (size_t i = 0; i < diag.comparisonData_.size(); ++i) {
+                auto& comparison = diag.comparisonData_[i];
+                comparison.evaluations *= count;
+                if (i == equality)
+                    comparison.falseResults += comparison.trueResults * (count - 1);
+                else {
+                    comparison.trueResults *= count;
+                    comparison.falseResults *= count;
+                }
+            }
+        }
+    };
+    using Programs = std::map<ProgramKey, Program>;
+
     /** Construct only after create() has validated and installed all bindings. */
     ExpressionEvaluator(
         std::unique_ptr<simfil::Environment> environment,
@@ -726,26 +772,76 @@ private:
     {
     }
 
-    /**
-     * Compile on first use and evaluate one expression in this environment.
-     * Bind cached immutable programs to this evaluator's dictionary and environment.
-     * Projection limits reject the entire expression result; predicate evaluation uses any mode.
+    /** Recognize only the actual, post-rewrite SIMFIL operations: zero or more
+     * geometry-name exclusions followed by the terminal index equality. Looking at
+     * query text alone would miss constants, schema rewrites and short-circuit order.
      */
-    [[nodiscard]] tl::expected<std::vector<simfil::Value>, Failure> evaluate(
-        std::string_view expression,
-        simfil::ModelNode const& context,
-        bool anyMode,
-        simfil::SchemaType const& rootSchema,
-        simfil::Diagnostics* diagnostics,
-        ValueCache* valueCache)
+    simfil::Expr const* terminalComparison(simfil::Expr const& root) const
     {
-        ProgramKey key{std::string(expression), anyMode, SchemaKey{rootSchema}};
-        if (valueCache && !diagnostics) {
-            if (auto cached = valueCache->find(key); cached != valueCache->end()) {
-                return cached->second;
+        if (environment_->findConstant("$pointIndex") || environment_->findConstant("$pointCount") ||
+            environment_->findConstant("$geometry"))
+            return nullptr;
+        // SIMFIL exposes tree traversal but not its concrete operator classes in
+        // public headers. Compile the template once to obtain those operator identities.
+        static auto const pattern = [] {
+            simfil::Environment env(simfil::Environment::WithNewStringCache);
+            return simfil::compile(
+                env, R"(not any($geometry.geometryName == "") and $pointIndex == $pointCount - 1)");
+        }();
+        auto sameOp = [](auto const& a, auto const& b) {
+            return typeid(a) == typeid(b) && a.numChildren() == b.numChildren();
+        };
+        if (!pattern || !sameOp(root, (*pattern)->expr()) || root.numChildren() != 1)
+            return nullptr;
+        auto const& conjunction = *(*pattern)->expr().childAt(0);
+        if (conjunction.numChildren() != 2)
+            return nullptr;
+        auto const& exclusion = *conjunction.childAt(0);
+        auto const& equality = *conjunction.childAt(1);
+        auto matches = [&](auto&& self, simfil::Expr const& node, simfil::Expr const& expected,
+                           bool nameLiteral) -> bool {
+            if (!sameOp(node, expected))
+                return false;
+            if (!node.numChildren()) {
+                if (!expected.constant())
+                    return node.toString() == expected.toString(); // Both are literal field names.
+                // Only a concrete ConstExpr can pass sameOp here. Do not stringify
+                // values: a string, a regexp and a numeric one are not interchangeable.
+                bool ok = false;
+                auto result = node.eval(
+                    simfil::Context(environment_.get(), nullptr), simfil::Value::undef(),
+                    simfil::LambdaResultFn([&](simfil::Context, simfil::Value v) {
+                        ok = nameLiteral ? v.isa(simfil::ValueType::String) :
+                            v.isa(simfil::ValueType::Int) && v.as<simfil::ValueType::Int>() == 1;
+                        return simfil::Stop;
+                    }));
+                return result && ok;
             }
+            for (size_t i = 0; i < node.numChildren(); ++i)
+                if (!self(self, *node.childAt(i), *expected.childAt(i), nameLiteral))
+                    return false;
+            return true;
+        };
+        auto const* tail = root.childAt(0).get();
+        if (sameOp(*tail, conjunction)) {
+            auto prefix = tail->childAt(0).get();
+            tail = tail->childAt(1).get();
+            while (sameOp(*prefix, conjunction)) {
+                if (!matches(matches, *prefix->childAt(1), exclusion, true))
+                    return nullptr;
+                prefix = prefix->childAt(0).get();
+            }
+            if (!matches(matches, *prefix, exclusion, true))
+                return nullptr;
         }
+        return matches(matches, *tail, equality, false) ? tail : nullptr;
+    }
 
+    /** Bind the very same cached program for candidate selection and evaluation. */
+    tl::expected<Programs::iterator, Failure> program(ProgramKey key)
+    {
+        auto const& [expression, anyMode, schema] = key;
+        auto const& rootSchema = schema.type;
         if (environment_->schema() != rootSchema)
             environment_->setSchema(rootSchema);
         auto found = programs_.find(key);
@@ -782,10 +878,30 @@ private:
             if (!ast) {
                 return tl::unexpected(Failure{ast.error(), true});
             }
-            found = programs_.emplace(std::move(key), simfil::BoundExpression(*ast, *environment_))
-                        .first;
+            Program compiled{simfil::BoundExpression(*ast, *environment_), (*ast)->expr(), {}};
+            found = programs_.emplace(std::move(key), std::move(compiled)).first;
         }
+        return found;
+    }
 
+    [[nodiscard]] tl::expected<std::vector<simfil::Value>, Failure> evaluate(
+        std::string_view expression,
+        simfil::ModelNode const& context,
+        bool anyMode,
+        simfil::SchemaType const& rootSchema,
+        simfil::Diagnostics* diagnostics,
+        ValueCache* valueCache,
+        uint32_t representedPoints = 1)
+    {
+        ProgramKey key{std::string(expression), anyMode, SchemaKey{rootSchema}};
+        if (valueCache && !diagnostics) {
+            if (auto cached = valueCache->find(key); cached != valueCache->end())
+                return cached->second;
+        }
+        auto compiled = program(std::move(key));
+        if (!compiled)
+            return tl::unexpected(compiled.error());
+        auto found = *compiled;
         environment_->warnings.clear();
         environment_->traces.clear();
         simfil::Diagnostics expressionDiagnostics;
@@ -796,13 +912,13 @@ private:
             PointQueryError::Capture pointErrors;
             if (anyMode) {
                 values =
-                    found->second.eval(context, diagnostics ? &expressionDiagnostics : nullptr);
+                    found->second.bound.eval(context, diagnostics ? &expressionDiagnostics : nullptr);
             }
             else {
                 simfil::EvaluationOptions limits;
                 limits.maxResults = 100000;
                 limits.maxWork = 1000000;
-                auto summary = found->second.eval(
+                auto summary = found->second.bound.eval(
                     context,
                     simfil::LambdaResultFn(
                         [&](simfil::Context, simfil::Value value)
@@ -845,6 +961,8 @@ private:
             (diagnostics->exprIndex_.empty() ||
              std::ranges::equal(diagnostics->exprIndex_, expressionDiagnostics.exprIndex_)))
         {
+            if (representedPoints > 1)
+                found->second.countRepresentedPoints(expressionDiagnostics, representedPoints);
             diagnostics->append(expressionDiagnostics);
         }
 
@@ -863,7 +981,7 @@ private:
     SimfilExpressionCache& expressionCache_;
     simfil::model_ptr<LayerSchema> schemaIdentity_ = nullptr;
     std::string compileContext_;
-    std::map<ProgramKey, simfil::BoundExpression> programs_;
+    Programs programs_;
 };
 
 /** Owns the complete evaluation lifecycle for one immutable source tile. */
@@ -1010,7 +1128,8 @@ private:
         std::optional<std::string> const& expression,
         Scope scope,
         ExpressionEvaluator::Failure const& failure,
-        simfil::SchemaType const& rootSchema = {});
+        simfil::SchemaType const& rootSchema = {},
+        uint32_t occurrences = 1);
 
     /** Collect one feature's representative point in every addressed grid cell. */
     void collectPointGroupMembers(
@@ -1057,7 +1176,8 @@ void FeatureLayerFilterRequest::SourceEvaluation::rejectFilterCandidate(
     std::optional<std::string> const& expression,
     Scope scope,
     ExpressionEvaluator::Failure const& failure,
-    simfil::SchemaType const& rootSchema)
+    simfil::SchemaType const& rootSchema,
+    uint32_t occurrences)
 {
     issues_.add(
         channel.definition_.channelId_,
@@ -1066,7 +1186,8 @@ void FeatureLayerFilterRequest::SourceEvaluation::rejectFilterCandidate(
         fmt::format(
             "{} failure: {}",
             failure.compilation_ ? "Filter compilation" : "Filter evaluation",
-            failure.error_.message));
+            failure.error_.message),
+        occurrences);
     if (failure.compilation_) {
         if (channel.definition_.scope_ == FeatureLayerFilterScope::ShapePoint) {
             channel.rejectedPointFilterSchemas_.emplace(scope, rootSchema);
@@ -2102,6 +2223,7 @@ void FeatureLayerFilterRequest::SourceEvaluation::scanShapePoints(
 
     auto const& definition = channel.definition_;
     std::optional<simfil::SchemaType> pointSchema;
+    bool terminalOnly = false;
     std::optional<TileSubsetChannel::ShapePointHost> host;
     uint32_t ordinal = 0;
     geometries->forEachGeometry(
@@ -2121,23 +2243,37 @@ void FeatureLayerFilterRequest::SourceEvaluation::scanShapePoints(
             auto& range = ranges[sourceOrdinal];
             if (!range)
                 range = feature->shapePoints(sourceOrdinal, cancellation_.callback());
+            auto const count = range->size();
+            if (!count)
+                return true;
+            if (!pointSchema && (definition.entryFilter_ || !definition.entryFields_.empty())) {
+                // Bind against the same host-qualified root used by queryContext().
+                // An empty root is valid for a V7 source. Empty geometries never compile.
+                pointSchema = sourceLayer_.layerSchema()->shapePointQueryType(feature->typeId());
+                if (definition.entryFilter_) {
+                    if (channel.rejectedPointFilterSchemas_.contains({Scope::ShapePoint, *pointSchema}))
+                        return false;
+                    auto terminal = evaluator_->selectsTerminalPoint(*definition.entryFilter_, *pointSchema);
+                    if (!terminal) {
+                        rejectFilterCandidate(
+                            channel, definition.entryFilter_, Scope::ShapePoint, terminal.error(), *pointSchema);
+                        return false;
+                    }
+                    terminalOnly = *terminal;
+                }
+            }
+            if (terminalOnly && cancellation_.boundary())
+                return false;
             std::optional<TileSubsetChannel::ShapePointGeometry> geometryRecord;
-            for (uint32_t index = 0; index < range->size(); ++index) {
+            for (uint32_t index = terminalOnly ? count - 1 : 0; index < count; ++index) {
                 if (cancellation_.periodic())
                     return false;
                 auto point = range->at(index);
                 if (!point)
                     return false;
                 simfil::ModelNode::Ptr root;
-                if (definition.entryFilter_ || !definition.entryFields_.empty()) {
+                if (pointSchema)
                     root = evaluator_->context(*point->queryContext());
-                    if (!pointSchema) {
-                        // Empty is a valid (V7) schema. Never interpret a local ID in the tile.
-                        pointSchema = root->schemaType().retain();
-                        if (channel.rejectedPointFilterSchemas_.contains({Scope::ShapePoint, *pointSchema}))
-                            return false;
-                    }
-                }
                 ExpressionEvaluator::ValueCache pointEvaluations;
                 if (definition.entryFilter_) {
                     auto match = evaluator_->filter(
@@ -2145,14 +2281,16 @@ void FeatureLayerFilterRequest::SourceEvaluation::scanShapePoints(
                         *root,
                         *pointSchema,
                         collectEntryFilterDiagnostics_ ? &diagnostics_ : nullptr,
-                        &pointEvaluations);
+                        &pointEvaluations,
+                        terminalOnly ? count : 1);
                     if (!match) {
                         rejectFilterCandidate(
                             channel,
                             definition.entryFilter_,
                             Scope::ShapePoint,
                             match.error(),
-                            *pointSchema);
+                            *pointSchema,
+                            terminalOnly && !match.error().compilation_ ? count : 1);
                         if (match.error().compilation_)
                             return false;
                         continue;

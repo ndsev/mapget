@@ -314,6 +314,149 @@ TEST_CASE("Digitization bearings cross the date line in the local true-north fra
     CHECK(heading(1, 1) == Catch::Approx(269.13395).margin(1e-4));
 }
 
+TEST_CASE("Terminal shape-point selection agrees with a dense SIMFIL scan, including diagnostics",
+          "[shapepoint][point-terminal]")
+{
+    Profile f(Profile::declaration(), {{-1, 0}, {0, 0}, {0, 1}, {0, 1, 9}});
+    auto slice = f.tile->newGeometryView(GeomType::Line, 0, 2, f.host->shapePoints(0).geometry());
+    f.host->addGeometry(slice);
+    slice->setName("edge");
+    f.host->addLine({{1, 1}, {2, 2}});
+    f.host->shapePoints(2).geometry()->setName("edge'case");
+    f.host->geom()->newGeometry(GeomType::Line)->append({7, 8});
+    (void)f.host->geom()->newGeometry(GeomType::Line); // no terminal point
+    f.host->addPoints({{0, 0}, {1, 1}}); // excluded by the line mask
+
+    FeatureLayerFilterRequest request;
+    auto& c = request.channels_.emplace_back();
+    c.channelId_ = "direction";
+    c.scope_ = FeatureLayerFilterScope::ShapePoint;
+    c.geometryTypes_ = 2;
+    c.entryFields_ = {"$heading"};
+    auto env = makeEnvironment(std::make_shared<StringPool>(*f.strings));
+    auto schema = f.schema->shapePointQueryType("Path");
+    env->setSchema(schema);
+    std::string const last = "$pointIndex == $pointCount - 1";
+    std::string const exclude = R"(not any($geometry.geometryName == "edge"))";
+    std::string const other = R"(not any($geometry.geometryName == "edge'case"))";
+    for (auto const& query : {last, exclude + " and " + last,
+                             exclude + " and " + other + " and (" + last + ")"}) {
+        CAPTURE(query);
+        c.entryFilter_ = query;
+        auto result = request.filterSource(*f.tile, true);
+        REQUIRE(result);
+        REQUIRE(result->issues_.empty());
+        auto channel = result->layer_->at(0);
+
+        auto program = simfil::compile(*env, query, simfil::CompileOptions{
+            .any = true, .rewriteMode = simfil::RewriteMode::Schema, .rootSchema = schema});
+        REQUIRE(program);
+        simfil::BoundExpression dense(std::move(*program), *env);
+        simfil::Diagnostics expected;
+        size_t accepted = 0;
+        for (uint32_t ordinal = 0; ordinal < 5; ++ordinal) {
+            auto range = f.host->shapePoints(ordinal);
+            for (uint32_t i = 0; i < range.size(); ++i) {
+                auto point = range.at(i);
+                auto root = point->queryContext();
+                simfil::Diagnostics one;
+                auto predicate = dense.eval(*root, &one);
+                REQUIRE(predicate);
+                expected.append(one);
+                REQUIRE(predicate->size() == 1);
+                if (!predicate->front().as<simfil::ValueType::Bool>())
+                    continue;
+                auto row = channel->shapePointEntryAt(accepted++);
+                REQUIRE(row);
+                CHECK(row->geometryOrdinal() == ordinal);
+                CHECK(row->pointIndex() == i);
+                CHECK(row->position() == point->position());
+                CHECK(row->valueErrors().empty());
+                CHECK(row->values()->toJson().at(0).at(0) == f.field(root, "$heading")->toJson());
+            }
+        }
+        CHECK(channel->shapePointEntryCount() == accepted);
+        std::ostringstream want, got;
+        REQUIRE(expected.write(want));
+        REQUIRE(result->diagnostics_.write(got));
+        CHECK(got.str() == want.str());
+    }
+}
+
+TEST_CASE("Only a proven terminal predicate can skip original shape points",
+          "[shapepoint][point-terminal]")
+{
+    Profile f;
+    FeatureLayerFilterRequest request;
+    auto& c = request.channels_.emplace_back();
+    c.channelId_ = "direction";
+    c.scope_ = FeatureLayerFilterScope::ShapePoint;
+    std::string const last = "$pointIndex == $pointCount - 1";
+    auto indices = [&](std::string query) {
+        c.entryFilter_ = std::move(query);
+        auto result = request.filterSource(*f.tile, true);
+        REQUIRE(result);
+        REQUIRE(result->issues_.empty());
+        auto channel = result->layer_->at(0);
+        std::vector<uint32_t> out;
+        for (size_t i = 0; i < channel->shapePointEntryCount(); ++i)
+            out.push_back(channel->shapePointEntryAt(i)->pointIndex());
+        return out;
+    };
+    CHECK(indices(last + " or $pointIndex == 0") == std::vector<uint32_t>{0, 2});
+    CHECK(indices("not (" + last + ")") == std::vector<uint32_t>{0, 1});
+    CHECK(indices("$pointIndex == $pointCount - 2") == std::vector<uint32_t>{1});
+    request.bindings_["$pointCount"] = int64_t(2);
+    CHECK(indices(last) == std::vector<uint32_t>{1});
+    request.bindings_.clear();
+    request.bindings_["$pointIndex"] = int64_t(2);
+    CHECK(indices(last) == std::vector<uint32_t>{0, 1, 2});
+    request.bindings_.clear();
+
+    c.entryFilter_ = "trace($pointIndex >= 0, -1, 'visited') and " + last;
+    auto traced = request.filterSource(*f.tile, true);
+    REQUIRE(traced);
+    REQUIRE(traced->issues_.empty());
+    REQUIRE(traced->layer_->at(0)->shapePointEntryCount() == 1);
+    CHECK(traced->traces_.at("visited").calls == 3);
+}
+
+TEST_CASE("An endpoint overlay checks cancellation without scanning discarded vertices",
+          "[shapepoint][point-terminal]")
+{
+    Profile f(Profile::declaration(), std::vector<Point>(32768, {0, 0}));
+    f.host->shapePoints(0).geometry()->setName("centerline");
+    FeatureLayerFilterRequest request;
+    auto& c = request.channels_.emplace_back();
+    c.channelId_ = "endpoint";
+    c.scope_ = FeatureLayerFilterScope::ShapePoint;
+    std::string const last = "$pointIndex == $pointCount - 1";
+    auto polls = [&](std::string query) {
+        unsigned checks = 0;
+        c.entryFilter_ = std::move(query);
+        auto scan = request.filterSource(*f.tile, true, {}, [&] { ++checks; return false; });
+        REQUIRE(scan);
+        REQUIRE(scan->issues_.empty());
+        REQUIRE(scan->layer_->at(0)->shapePointEntryCount() == 1);
+        CHECK(scan->layer_->at(0)->shapePointEntryAt(0)->pointIndex() == 32767);
+        return checks;
+    };
+    // The native scan polls every 1024 visited candidates. No clock or timing gate.
+    CHECK(polls(last) < 10);
+    CHECK(polls(R"(not any($geometry.geometryName == "edge") and )" + last) < 10);
+    CHECK(polls("(" + last + ") and $pointIndex >= 0") >= 32);
+
+    c.entryFilter_ = last;
+    for (int i = 0; i < 64; ++i)
+        f.host->addLine({{0, 0}, {1, 0}});
+    unsigned checks = 0;
+    auto stopped = request.filterSource(*f.tile, true, {}, [&] { return ++checks >= 10; });
+    REQUIRE(stopped);
+    auto count = stopped->layer_->at(0)->shapePointEntryCount();
+    CHECK(count > 0);
+    CHECK(count < 65);
+}
+
 TEST_CASE(
     "Original vertex contexts retain their host, origin and dictionary after the scan",
     "[shapepoint]")

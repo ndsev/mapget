@@ -153,6 +153,11 @@ if (auto point = points.at(pointIndex)) {
   vertex with `$pointIndex == $pointCount - 1` and project `$heading` for a
   digitization arrow. It is the local line tangent in degrees clockwise from
   true north, or null when there is no direction. Neither lookup scans attributes.
+- For that terminal predicate, mapget evaluates only the last original vertex
+  of each eligible nonempty geometry. It also recognizes leading exclusions
+  such as `not any($geometry.geometryName == "edge") and $pointIndex == $pointCount - 1`.
+  Filter diagnostics still count all original vertices. Other predicates,
+  including those with per-vertex traces, use the ordinary scan.
 - `$attributes.*` enumerates covering occurrences in source order.
   `$attributes.LaneAdasLayerWithGeo.CURVATURE.*` selects occurrences by name
   without creating a second enumerable list. `$attributeIndex` and the original
