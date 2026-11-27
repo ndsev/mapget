@@ -308,11 +308,14 @@ struct ShapePointRange::State : public std::enable_shared_from_this<State>
 {
     explicit State(model_ptr<Feature> host, uint32_t index, std::function<bool()> cancelled)
         : axis(std::make_shared<Axis>(std::move(host), index, std::move(cancelled))),
-          strings(axis->host_->model().strings())
+          strings(axis->host_->model().strings()),
+          pointCount(axis->geometry_ ? axis->geometry_->numPoints() : 0)
     {
     }
     std::shared_ptr<Axis> axis;
     Context::Dictionary strings;
+    // A retained range addresses one source snapshot. Resolve a nested slice's size once.
+    const uint32_t pointCount;
     simfil::SchemaType queryType;
     std::once_flag queryTypeReady;
     simfil::SchemaType const& rootType()
@@ -479,8 +482,7 @@ model_ptr<Geometry> ShapePointRange::geometry() const
 }
 uint32_t ShapePointRange::size() const
 {
-    auto const& g = state_->axis->geometry_;
-    return g ? g->numPoints() : 0;
+    return state_->pointCount;
 }
 std::optional<ShapePointView> ShapePointRange::at(uint32_t point) const
 {
@@ -512,8 +514,15 @@ Node ShapePointView::queryContext() const
           {
               return s->attributes(i);
           }}},
-        [s = state_](Id id) -> Node
+        [s = state_, i = index_](Id id) -> Node
         {
+            if (id == StringPool::OverlayPointCountStr)
+                return Context::scalar(int64_t(s->pointCount));
+            if (id == StringPool::OverlayHeadingStr) {
+                if (auto heading = s->axis->headingAt(i))
+                    return Context::scalar(*heading);
+                return Context::scalar(std::monostate{});
+            }
             if (id == s->strings->get("$feature"))
                 return s->axis->host_;
             if (id == s->strings->get("$geometry"))

@@ -173,6 +173,147 @@ struct Profile
     }
 };
 
+TEST_CASE("Line headings bisect distinct original neighbours, not the accepted rows",
+          "[shapepoint][point-heading]")
+{
+    Profile f(Profile::declaration(), {{-8, 0}, {0, 0}, {0, 0, 6}, {0, 1}});
+    auto points = f.host->shapePoints(0);
+    auto root = points.at(1)->queryContext();
+    auto type = root->schemaType();
+    REQUIRE(type);
+    auto angle = type.field("$heading");
+    REQUIRE(angle);
+    CHECK(angle.role() == simfil::SchemaType::FieldRole::Context);
+    CHECK(simfil::SchemaType::kindNameId(angle.type().kind()) == simfil::StringPool::SchemaFloat);
+    CHECK(angle.type().nullable() == true);
+    REQUIRE(angle.type().numericDomain());
+    CHECK(angle.type().numericDomain()->unit == "deg");
+    CHECK(type.field("$pointCount").role() == simfil::SchemaType::FieldRole::Context);
+    CHECK(type.field("$pointCount").type().kind() == simfil::SchemaType::Kind::Int);
+    auto tree = root->toJson();
+    CHECK_FALSE(tree.contains("$heading"));
+    CHECK_FALSE(tree.contains("$pointCount"));
+    std::array<double, 4> expected{90., 45., 45., 0.};
+    for (uint32_t i = 0; i < points.size(); ++i) {
+        auto ctx = points.at(i)->queryContext();
+        CHECK(f.field(ctx, "$pointCount")->toJson() == 4);
+        CHECK(f.field(ctx, "$heading")->toJson().get<double>() == Catch::Approx(expected[i]));
+    }
+
+    // A slice may share storage, but its endpoints cannot borrow a tangent from outside it.
+    auto slice = f.tile->newGeometryView(GeomType::Line, 1, 3, points.geometry());
+    auto other = f.tile->newFeature("Path", {{"key", int64_t(2)}});
+    other->addGeometry(slice);
+    auto start = other->shapePoints(0).at(0)->queryContext();
+    CHECK(f.field(start, "$heading")->toJson() == 0.);
+    CHECK(f.field(start, "$pointCount")->toJson() == 3);
+
+    FeatureLayerFilterRequest request;
+    auto& channel = request.channels_.emplace_back();
+    channel.channelId_ = "bend";
+    channel.scope_ = FeatureLayerFilterScope::ShapePoint;
+    channel.featureFilter_ = "key == 1";
+    channel.entryFilter_ = "$pointIndex == 2 and $heading > 40";
+    channel.entryFields_ = {"$heading", "$pointCount"};
+    auto result = request.filter(*f.tile);
+    REQUIRE(result);
+    REQUIRE((*result)->issues().empty());
+    auto rows = (*result)->at(0);
+    REQUIRE(rows->shapePointEntryCount() == 1);
+    auto row = rows->shapePointEntryAt(0);
+    CHECK(row->pointIndex() == 2);
+    CHECK(row->geometryOrdinal() == 0);
+    CHECK(row->position() == points.at(2)->position());
+    CHECK(row->valueErrors().empty());
+    auto values = row->values()->toJson();
+    CHECK(values.at(0).at(0).get<double>() == Catch::Approx(45.));
+    CHECK(values.at(1) == Json::array({4}));
+}
+
+TEST_CASE("Undefined headings are null; point count does not need a tangent",
+          "[shapepoint][point-heading]")
+{
+    Profile f(Profile::declaration(), {{1, 0}, {0, 0}, {1, 0}});
+    f.host->addLine({{0, 0}, {0, 0, 1}, {0, 0, 2}});
+    f.host->addPoints({{0, 0}, {1, 1}});
+    f.host->addPoly({{0, 0}, {0, 1}, {1, 0}});
+    auto single = f.host->geom()->newGeometry(GeomType::Line);
+    single->append({1, 1});
+    auto cusp = f.host->shapePoints(0).at(1)->queryContext();
+    REQUIRE(f.field(cusp, "$heading")->toJson().is_null());
+    for (uint32_t ordinal = 1; ordinal <= 4; ++ordinal) {
+        auto points = f.host->shapePoints(ordinal);
+        REQUIRE(points.size() > 0);
+        for (uint32_t i = 0; i < points.size(); ++i) {
+            auto ctx = points.at(i)->queryContext();
+            CHECK(f.field(ctx, "$heading")->toJson().is_null());
+            CHECK(f.field(ctx, "$pointCount")->toJson() == points.size());
+        }
+    }
+
+    FeatureLayerFilterRequest request;
+    auto& channel = request.channels_.emplace_back();
+    channel.channelId_ = "cusp";
+    channel.scope_ = FeatureLayerFilterScope::ShapePoint;
+    channel.entryFilter_ = "$geometryOrdinal == 0 and $pointIndex == 1";
+    channel.entryFields_ = {"$heading", "$pointCount"};
+    auto result = request.filter(*f.tile);
+    REQUIRE(result);
+    REQUIRE((*result)->at(0)->shapePointEntryCount() == 1);
+    auto row = (*result)->at(0)->shapePointEntryAt(0);
+    CHECK(row->valueErrors().empty());
+    CHECK(row->values()->toJson() == Json::array({{nullptr}, {3}}));
+
+    bool cancel = false;
+    auto lazy = f.host->shapePoints(0, [&] { return cancel; });
+    auto ctx = lazy.at(0)->queryContext();
+    cancel = true;
+    CHECK(f.field(ctx, "$pointCount")->toJson() == 3);
+    CHECK(f.field(ctx, "$pointIndex")->toJson() == 0);
+    REQUIRE_THROWS_AS(f.field(ctx, "$heading"), PointQueryError);
+    CHECK(lazy.work().inventories == 0);
+    CHECK(lazy.work().distanceTables == 0);
+}
+
+TEST_CASE("A long coincident run is scanned once and remains cancellable",
+          "[shapepoint][point-heading]")
+{
+    std::vector<Point> line(1024, {0, 0});
+    line.front() = {-1, 0};
+    line.back() = {0, 1};
+    Profile f(Profile::declaration(), line);
+    unsigned checks = 0;
+    bool interrupt = true;
+    auto points = f.host->shapePoints(0, [&] { return ++checks == 3 && interrupt; });
+    auto middle = points.at(512)->queryContext();
+    REQUIRE_THROWS_AS(f.field(middle, "$heading"), PointQueryError);
+    interrupt = false;
+    checks = 0;
+    for (uint32_t i = 1; i + 1 < points.size(); ++i) {
+        auto ctx = points.at(i)->queryContext();
+        REQUIRE(f.field(ctx, "$heading")->toJson().get<double>() == Catch::Approx(45.));
+    }
+    // Polls while finding distinct neighbours must not repeat the same run for every vertex.
+    CHECK(checks < points.size() * 2);
+    CHECK(points.work().distanceTables == 0);
+}
+
+TEST_CASE("Digitization bearings cross the date line in the local true-north frame",
+          "[shapepoint][point-heading]")
+{
+    Profile f(Profile::declaration(), {{179, 60}, {-179, 60}});
+    f.host->addLine({{-179, 60}, {179, 60}});
+    auto heading = [&](uint32_t ordinal, uint32_t index) {
+        auto ctx = f.host->shapePoints(ordinal).at(index)->queryContext();
+        return f.field(ctx, "$heading")->toJson().get<double>();
+    };
+    // Great-circle initial and final bearings at 60 N (not a planar due-east vector).
+    CHECK(heading(0, 0) == Catch::Approx(89.13395).margin(1e-4));
+    CHECK(heading(0, 1) == Catch::Approx(90.86605).margin(1e-4));
+    CHECK(heading(1, 0) == Catch::Approx(270.86605).margin(1e-4));
+    CHECK(heading(1, 1) == Catch::Approx(269.13395).margin(1e-4));
+}
+
 TEST_CASE(
     "Original vertex contexts retain their host, origin and dictionary after the scan",
     "[shapepoint]")
@@ -901,15 +1042,19 @@ TEST_CASE("A native V7 feature scans original vertices without a typed point roo
     auto& channel = request.channels_.emplace_back();
     channel.channelId_ = "untyped";
     channel.scope_ = FeatureLayerFilterScope::ShapePoint;
-    channel.entryFilter_ = "$pointIndex == 1";
-    channel.entryFields_ = {"$pointIndex", "$geometry.type"};
+    channel.entryFilter_ = "$pointIndex == $pointCount - 1";
+    channel.entryFields_ = {"$pointIndex", "$geometry.type", "$pointCount", "$heading"};
     auto result = request.filter(*tile);
     REQUIRE(result);
     REQUIRE((*result)->issues().empty());
     REQUIRE((*result)->at(0)->shapePointEntryCount() == 1);
     auto row = (*result)->at(0)->shapePointEntryAt(0);
     CHECK(row->position() == host->shapePoints(0).at(1)->position());
-    CHECK(row->values()->toJson() == Json::array({{1}, {"LineString"}}));
+    auto values = row->values()->toJson();
+    CHECK(values.at(0) == Json::array({1}));
+    CHECK(values.at(1) == Json::array({"LineString"}));
+    CHECK(values.at(2) == Json::array({2}));
+    CHECK(values.at(3).at(0).get<double>() == Catch::Approx(26.57203).margin(1e-4));
 }
 
 TEST_CASE("Signed vertex measures select stations independently of XY length", "[shapepoint]")

@@ -855,6 +855,13 @@ TEST_CASE(
             "40c1fa82d182d8f54107a68652788cb9a21ac09694f780269d8a01a0b364311e");
         auto lane = old->layer("Lane")->shapePointQueryType("Lane");
         REQUIRE(occurrence(lane, "LaneAdasLayerWithGeo", "CURVATURE").field("curvature"));
+        REQUIRE(lane.field("$heading").type().nullable() == true);
+        CHECK(lane.field("$pointCount").type().kind() == simfil::SchemaType::Kind::Int);
+        auto published = old->pointResultType(lane);
+        CHECK(published.pool() == old.get());
+        CHECK_FALSE(published.field("$heading"));
+        CHECK(old->pointResultType(lane.field("$heading").type()).kind() ==
+              simfil::SchemaType::Kind::Float);
         CHECK(bytes(*old) == data);
     }
     SECTION("V9 marker-free compact declarations keep their original identity")
@@ -899,7 +906,8 @@ TEST_CASE(
     if (old->layer("Lane")) {
         auto lane = restored->layer("Lane")->shapePointQueryType("Lane");
         REQUIRE(occurrence(lane, "LaneAdasLayerWithGeo", "CURVATURE").field("curvature"));
-        CHECK(lane.pool() == restored.get());  // The V8 contributor's handles remain published.
+        CHECK(lane.field("$heading"));
+        CHECK(restored->pointResultType(lane).pool() == restored.get());
     }
 }
 

@@ -134,6 +134,8 @@ StringPool::StringPool(const std::string_view& stringPoolId) : stringPoolId_(str
     addStaticKey(OverlayGeometryOrdinalStr, "$geometryOrdinal");
     addStaticKey(TagStr, "tag");
     addStaticKey(MapgetValidityStr, "$mapgetValidity");
+    addStaticKey(OverlayHeadingStr, "$heading");
+    addStaticKey(OverlayPointCountStr, "$pointCount");
 }
 
 tl::expected<void, simfil::Error>

@@ -557,7 +557,7 @@ string values. Bindings are available as SIMFIL constants and overlay fields.
 
 <!-- mcp:
 title: "Filter shape-point contexts"
-keywords: ["shapepoint", "original vertex", "curvature", "slope", "$pointIndex", "$attributes"]
+keywords: ["shapepoint", "original vertex", "curvature", "slope", "$pointIndex", "$pointCount", "$heading", "$attributes"]
 -->
 ### Shape-point contexts
 
@@ -582,6 +582,21 @@ and projections. Point-cloud sampling, grouping and relation options are incompa
 The point context exposes the host through `$feature`, its selected geometry
 through `$geometry`, the geometry ordinal through `$geometryOrdinal` and the
 original vertex ordinal through `$pointIndex`.
+`$pointCount` is the number of original vertices in that geometry (or visible
+geometry slice), including coincident vertices. Use
+`$pointIndex == $pointCount - 1` to select its last vertex, not the last row
+that happened to pass a filter.
+
+`$heading` is the line's horizontal digitization direction in degrees clockwise
+from true north, in `[0, 360)`. At a bend it bisects the incoming and outgoing
+great-circle bearings at the vertex; at an endpoint it uses the one available direction.
+Neighbours come from the source geometry, even when filtered out. Equal
+horizontal positions are skipped regardless of altitude. Non-line geometries,
+isolated vertices and undefined tangents (such as a U-turn) yield `null`, not
+a made-up northward heading. Both fields are named lookups only: neither is
+traversed by a wildcard or added to every result row. Request either in
+`entryFields` for its ordered projection over HTTP or the interactive stream.
+
 `$attributes.<layer>.<name>.*` traverses the applicable attribute occurrences
 at that vertex. A datasource can publish measurements, units and sample
 provenance with a point-series declaration. Omit the entry filter to draw every

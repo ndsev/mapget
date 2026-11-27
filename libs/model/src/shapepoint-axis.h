@@ -31,6 +31,8 @@ public:
     // retaining their own applicability ranges, target identities and raw paths.
     std::shared_ptr<RecordIndexes> indexes;
     void check() const;
+    /** Digitization direction at an original line vertex, in degrees clockwise from true north. */
+    [[nodiscard]] std::optional<double> headingAt(uint32_t index) const;
     [[nodiscard]] bool owns(FeatureId const&) const;
     [[nodiscard]] bool selects(PointSeries const& decl, Attribute const& attachment) const;
     [[nodiscard]] bool fallbackGeometry() const;
@@ -54,6 +56,9 @@ private:
         std::vector<double> values;
     };
     mutable std::array<Lengths, 2> lengths_;
+    // Only coincident runs need a search. Key by last vertex; store first vertex and tangent.
+    mutable std::mutex headingMutex_;
+    mutable std::map<uint32_t, std::pair<uint32_t, std::optional<double>>> coincidentHeadings_;
     mutable std::mutex logicalMutex_;
     mutable std::map<std::pair<uint32_t, PointSeries::Measure>, std::shared_ptr<Lengths>>
         logicalLengths_;

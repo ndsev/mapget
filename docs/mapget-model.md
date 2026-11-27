@@ -946,6 +946,11 @@ its source attributes, fetch the host by canonical feature ID from the local
 dependency's partition and provider. Use
 `feature->shapePoints(geometryOrdinal).at(pointIndex)`; an absent geometry or
 vertex yields no point. For a geometry view, the index is relative to the visible slice.
+The point query context can read `$pointCount` directly from the source geometry.
+Reading `$heading` computes the local line tangent from distinct neighbours in that
+same geometry, not from the subset's retained rows. Ordinary geometry needs no
+heading table; coincident runs share their tangent within the range. Neither
+lookup changes the source tile or subset layout.
 
 Protocol 5.3 projections are result sequences: the outer `values`/`hostValues`
 array corresponds positionally to the requested expressions, and every element

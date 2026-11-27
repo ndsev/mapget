@@ -149,6 +149,10 @@ if (auto point = points.at(pointIndex)) {
 
 - `$pointIndex`, `$geometryOrdinal` and `$attributes` are enumerable.
   `$geometry` and `$feature` are named-only: walking a point must not walk its entire host.
+- `$pointCount` and `$heading` are also named-only. Select the terminal source
+  vertex with `$pointIndex == $pointCount - 1` and project `$heading` for a
+  digitization arrow. It is the local line tangent in degrees clockwise from
+  true north, or null when there is no direction. Neither lookup scans attributes.
 - `$attributes.*` enumerates covering occurrences in source order.
   `$attributes.LaneAdasLayerWithGeo.CURVATURE.*` selects occurrences by name
   without creating a second enumerable list. `$attributeIndex` and the original

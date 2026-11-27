@@ -1223,17 +1223,41 @@ public:
     PointBuilder(Impl& graph, bool verify) : graph_(graph), pool_(graph.pool), verify_(verify) {}
 
     std::shared_ptr<PointQueryPool>
-    query(LayerSchema const& layer, std::string const& name, TypeId host)
+    query(LayerSchema const& layer, std::string const& name, TypeId host, TypeId expandedRoot)
     {
         auto view = std::make_shared<PointQueryPool>();
-        view->importHost(graph_, host, geometryType(host));
-        view_ = view.get();
-        primitives();
-        auto owners = sites(host, name, layer.name());
-        for (auto const& row : layer.pointSeries())
-            if (row.featureType_ == name)
-                bind(owners, row);
-        auto root = feature(layer, name, host, owners);
+        TypeId root;
+        if (expandedRoot) {
+            // V8 published its point roots. Extend a private copy; all original
+            // handles, the artifact hash and the source-side result mapping survive.
+            view->importHost(graph_, expandedRoot, 0);
+            root = view->raw(expandedRoot);
+        }
+        else {
+            view->importHost(graph_, host, geometryType(host));
+            view_ = view.get();
+            primitives();
+            auto owners = sites(host, name, layer.name());
+            for (auto const& row : layer.pointSeries())
+                if (row.featureType_ == name)
+                    bind(owners, row);
+            root = feature(layer, name, host, owners);
+        }
+        // Query-only context, not producer fields or new wire columns. A projected
+        // heading uses the published numeric type, never a private pool ID.
+        auto angle = view->addSchema(Kind::Float);
+        view->bindResult(angle, "number", graph_.pointResultAny);
+        view->setNullable(angle, true);
+        view->schemaType(angle).asScalar().setNumericDomain({.unit = "deg"});
+        auto count = view->schemaType(root).field("$pointIndex").type().id();
+        auto contextField = [&](std::string_view field, TypeId type)
+        {
+            view->addFieldSchema(root, field, type);
+            view->setFieldRole(root, field, Role::Context);
+            view->setFieldRequired(root, field, true);
+        };
+        contextField("$heading", angle);
+        contextField("$pointCount", count);
         view->publish(root, childKey(childKey("point", layer.name()), name));
         return view;
     }
@@ -1387,10 +1411,9 @@ MapSchema::Impl::pointQueryType(LayerSchema const& layer, std::string_view featu
     if (!frozen || wireVersion == LegacyCodecVersion || !layer.producesFeatureType(feature))
         return {};
     auto key = std::pair{size_t(layer.addr().index()), dictionary.get(feature)};
-    if (expandedPointTypes) {
-        auto it = pointRoots.find(key);
-        return it == pointRoots.end() ? Schema{} : pool.schemaType(it->second).retain();
-    }
+    auto expanded = pointRoots.find(key);
+    if (expandedPointTypes && expanded == pointRoots.end())
+        return {};
     std::shared_ptr<PointViewSlot> slot;
     std::shared_ptr<PointQueryPool> view;
     {
@@ -1403,7 +1426,9 @@ MapSchema::Impl::pointQueryType(LayerSchema const& layer, std::string_view featu
         view = slot->live.lock();
         if (!view) {
             PointBuilder builder(*pool.schema_, false);
-            view = builder.query(layer, std::string(feature), layer.featureSchema(feature));
+            view = builder.query(
+                layer, std::string(feature), layer.featureSchema(feature),
+                expanded == pointRoots.end() ? TypeId{} : expanded->second);
             slot->live = view;
         }
     }

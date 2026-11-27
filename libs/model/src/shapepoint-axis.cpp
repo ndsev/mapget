@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <numbers>
 #include <set>
 
 namespace mapget::shape
@@ -26,6 +27,46 @@ double atStation(std::vector<double> const& table, double index)
     return i + 1 == table.size() ?
         table.back() :
         std::lerp(table[i], table[i + 1], index - double(i));
+}
+
+bool sameHorizontalPosition(Point a, Point b)
+{
+    return a.y == b.y && (a.x == b.x || std::remainder(a.x - b.x, 360.) == 0.);
+}
+
+// Project each great-circle direction into the SAME local east/north frame at the vertex.
+// Unit vectors give the shorter and longer adjoining edges equal weight at a bend.
+std::optional<double> lineHeading(Point at, std::optional<Point> previous, std::optional<Point> next)
+{
+    if (!std::isfinite(at.x) || !std::isfinite(at.y) || std::abs(at.y) >= 90.)
+        return {};
+    constexpr auto rad = std::numbers::pi / 180.;
+    constexpr auto eps = 16 * std::numeric_limits<double>::epsilon();
+    double east = 0., north = 0.;
+    auto addDirection = [&](Point p, double sign)
+    {
+        if (!std::isfinite(p.x) || !std::isfinite(p.y) || std::abs(p.y) > 90.)
+            return false;
+        const double lon = std::remainder(p.x - at.x, 360.) * rad;
+        const double cosLat = std::cos(p.y * rad);
+        const double halfSin = std::sin(lon / 2.);
+        const double e = cosLat * std::sin(lon);
+        const double n = std::sin((p.y - at.y) * rad) +
+            2. * std::sin(at.y * rad) * cosLat * halfSin * halfSin;
+        const double length = std::hypot(e, n);
+        if (!(length > eps))
+            return false;
+        east += sign * e / length;
+        north += sign * n / length;
+        return true;
+    };
+    if ((previous && !addDirection(*previous, -1.)) || (next && !addDirection(*next, 1.)) ||
+        std::hypot(east, north) <= eps)
+        return {};
+    double bearing = std::atan2(east, north) / rad;
+    if (bearing < 0.)
+        bearing += 360.;
+    return bearing == 360. || bearing == 0. ? 0. : bearing;
 }
 }  // namespace
 
@@ -51,6 +92,53 @@ void Axis::check() const
 {
     if (cancelled_ && cancelled_())
         throw PointQueryError("Shape-point evaluation cancelled.");
+}
+
+std::optional<double> Axis::headingAt(uint32_t index) const
+{
+    if (!geometry_ || geometry_->geomType() != GeomType::Line)
+        return {};
+    check();
+    const auto count = geometry_->numPoints();
+    const auto at = geometry_->pointAt(index);
+    auto before = [&](uint32_t i) -> std::optional<Point>
+    {
+        if (i)
+            return geometry_->pointAt(i - 1);
+        return {};
+    };
+    auto after = [&](uint32_t i) -> std::optional<Point>
+    {
+        if (size_t(i) + 1 < count)
+            return geometry_->pointAt(size_t(i) + 1);
+        return {};
+    };
+    auto previous = before(index);
+    auto next = after(index);
+    if (!(previous && sameHorizontalPosition(at, *previous)) &&
+        !(next && sameHorizontalPosition(at, *next)))
+        return lineHeading(at, previous, next);
+
+    // A long vertical/duplicate run shares one tangent, including at one-sided endpoints.
+    // Cache just that run rather than scanning it once per vertex or indexing every line.
+    std::lock_guard lock(headingMutex_);
+    auto found = coincidentHeadings_.lower_bound(index);
+    if (found != coincidentHeadings_.end() && found->second.first <= index)
+        return found->second.second;
+    uint32_t first = index, last = index;
+    while (previous && sameHorizontalPosition(at, *previous)) {
+        previous = before(--first);
+        if (!(first % 128))
+            check();
+    }
+    while (next && sameHorizontalPosition(at, *next)) {
+        next = after(++last);
+        if (!(last % 128))
+            check();
+    }
+    auto heading = lineHeading(at, previous, next);
+    coincidentHeadings_.emplace_hint(found, last, std::pair{first, heading});
+    return heading;
 }
 
 bool Axis::owns(FeatureId const& ref) const

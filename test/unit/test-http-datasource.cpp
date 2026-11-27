@@ -1679,9 +1679,10 @@ TEST_CASE("HttpDataSource", "[HttpDataSource]")
                        {"featureFilter", "typeId == 'Way'"},
                        {"geometryTypes", 2},
                        {"geometryName", "centerline"},
-                       {"entryFilter", "$pointIndex == 1"},
+                       {"entryFilter", "$pointIndex == $pointCount - 1"},
                        {"featureFields", {"typeId"}},
-                       {"entryFields", {"$pointIndex", "$feature.typeId", "brokenProjection()"}}}}},
+                       {"entryFields", {"$pointIndex", "$feature.typeId", "brokenProjection()",
+                                        "$heading", "$pointCount"}}}}},
                     {"requests",
                      {{{"mapId", "Tropico"},
                        {"layerId", "WayLayer"},
@@ -1705,6 +1706,10 @@ TEST_CASE("HttpDataSource", "[HttpDataSource]")
                 auto point = rest->at(0)->shapePointEntryAt(0);
                 CHECK(point->geometryOrdinal() == 0);
                 CHECK(point->pointIndex() == 1);
+                CHECK(point->position() == Point{42., 12.});
+                auto values = point->values()->toJson();
+                CHECK(values.at(3) == nlohmann::json::array({0.}));
+                CHECK(values.at(4) == nlohmann::json::array({2}));
                 REQUIRE(point->valueErrors().size() == 1);
                 CHECK(point->valueErrors()[0].expressionIndex_ == 2);
 

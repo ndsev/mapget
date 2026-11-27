@@ -146,6 +146,8 @@ struct StringPool : public simfil::StringPool
         OverlayGeometryOrdinalStr,
         TagStr,
         MapgetValidityStr,
+        OverlayHeadingStr,
+        OverlayPointCountStr,
     };
 
     // Shared vocabulary must have one ID: name lookup and procedural fields use the same key.
@@ -153,7 +155,7 @@ struct StringPool : public simfil::StringPool
     static constexpr simfil::StringId SchemaBitmaskStr = simfil::StringPool::SchemaBitmask;
 
     static_assert(
-        int(MapgetValidityStr) < int(FirstDynamicId),
+        int(OverlayPointCountStr) < int(FirstDynamicId),
         "Mapget static keys must not overlap dynamic strings.");
 
     explicit StringPool(const std::string_view& stringPoolId);
