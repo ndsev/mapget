@@ -2396,12 +2396,22 @@ PartitionFeatureLayer::setStrings(std::shared_ptr<simfil::StringPool> const& new
             }
         }
     }
+    std::unordered_set<simfil::StringId> copiedIdLayouts;
     for (auto& feature : impl_->features_) {
         if (auto resolvedName = oldDict->resolve(feature.typeId_.typeId_)) {
-            if (auto res = newDict->emplace(*resolvedName))
-                feature.typeId_.typeId_ = *res;
-            else
+            auto res = newDict->emplace(*resolvedName);
+            if (!res)
                 return tl::unexpected<simfil::Error>(res.error());
+            feature.typeId_.typeId_ = *res;
+            if (copiedIdLayouts.insert(*res).second) {
+                // Compact feature IDs store values, not field names. Preserve
+                // those schema names explicitly when combining dictionaries.
+                auto const composition = getPrimaryIdComposition(*resolvedName);
+                for (auto const& part : composition.parts()) {
+                    if (auto key = newDict->emplace(part.name()); !key)
+                        return tl::unexpected<simfil::Error>(key.error());
+                }
+            }
         }
     }
     for (auto& rel : impl_->relations_) {

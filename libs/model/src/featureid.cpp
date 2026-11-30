@@ -301,10 +301,11 @@ void FeatureId::ensureVisiblePartLayout() const
         return;
     }
     forEachVisiblePart(model(), data_, values_, [&](std::string_view name, uint32_t slot, auto const&) {
-        auto sid = model().strings()->emplace(name);
+        // A streamed reader must not allocate IDs that the writer may use later.
+        auto sid = model().strings()->get(name);
         if (!sid)
-            return false;
-        partNames_.push_back(*sid);
+            raiseFmt("Feature ID part '{}' is missing from the tile dictionary.", name);
+        partNames_.push_back(sid);
         visibleValueIndices_.push_back(slot);
         return true;
     });

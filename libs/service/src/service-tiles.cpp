@@ -309,7 +309,8 @@ void loadAddOnTiles(
         // Add-on strings must be cloned into a writable namespace shared by
         // both models; datasource-owned pools remain authoritative and frozen.
         auto combinedPoolId = baseTile->stringPoolId() + "|" + addOnTile->stringPoolId();
-        baseTile->setStrings(cache->getStringPool(combinedPoolId));
+        if (auto result = baseTile->setStrings(cache->getStringPool(combinedPoolId)); !result)
+            raise(result.error().message);
         baseTile->setStringPoolId(combinedPoolId);
 
         PartitionFeatureLayer::CloneCache cloneCache;
