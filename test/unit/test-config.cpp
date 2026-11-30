@@ -429,6 +429,31 @@ TEST_CASE("Rejected config is reported once and restoring accepted bytes clears 
     CHECK(test.service->sourceCatalog().sources[0].dataSource == first.sources[0].dataSource);
 }
 
+TEST_CASE(
+    "Composite datasource constructors receive the serving cache policy",
+    "[DataSourceConfig][ttl]")
+{
+    using namespace std::chrono_literals;
+    std::optional<DataSourceCacheDefaults> policy;
+    ConfigReloadTest test;
+    test.service.reset();
+    test.service =
+        std::make_unique<Service>(std::make_shared<MemCache>(16), true, 11s, 2, 0ms, 13s);
+    DataSourceConfigService::get().registerDataSourceType(
+        "Composite",
+        [&](YAML::Node const&, DataSourceInitContext& context) -> DataSource::Ptr
+        {
+            policy = context.cacheDefaults;
+            return std::make_shared<NamedTestDataSource>("Composite");
+        });
+    test.load("sources: [{type: Composite}]");
+    REQUIRE(test.settled().sources.at(0).status == DataSourceCatalogStatus::Ready);
+    REQUIRE(policy);
+    CHECK(policy->ttl == 11s);
+    CHECK(policy->errorTileTtl == 0ms);
+    CHECK(policy->emptyTileTtl == 13s);
+}
+
 TEST_CASE("Watched edits preserve pending retry deadlines and constructor identity", "[DataSourceConfig][retry]")
 {
     // Captured state must outlive the fixture's constructor threads, including on assertion failure.

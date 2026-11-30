@@ -590,6 +590,7 @@ void Service::Impl::launchDataSourceConstruction(
                             },
                         };
                         context.retryAttempt = retryAttempt;
+                        context.cacheDefaults = scheduler_.cacheDefaults();
                         auto dataSource =
                             DataSourceConfigService::get().makeDataSource(configNode, context);
                         if (!dataSource) {
