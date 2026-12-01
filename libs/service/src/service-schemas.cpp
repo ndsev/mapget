@@ -57,6 +57,8 @@ void DataSourceRegistry::compose(std::vector<RegisteredDataSource::Ptr>& sources
                             "Add-on layer kind/partition conflicts with the base map: " + name);
                     // Base bounds cannot exclude contributions until full composition is available.
                     existing->coverageComplete_ = false;
+                    if (existing->coverageByLevel_)
+                        for (auto& [level, domain] : *existing->coverageByLevel_) domain.complete_ = false;
                 }
                 else if (layer->partitionKind_ == PartitionKind::Object)
                     throw std::invalid_argument(

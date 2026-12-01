@@ -1290,6 +1290,24 @@ approximation, preserving holes. Coverage resolution is independent of requested
 data resolution. `serviceMetadata: true` identifies nonspatial service metadata
 and exempts it from exclusion.
 
+Sources whose availability differs by data level may additionally publish
+`coverageByLevel`, for example:
+
+```json
+{"13": {"coverage": [33588352], "complete": true},
+ "15": {"coverage": [], "complete": false}}
+```
+
+Keys identify requested data levels in `0..15`, independently of the encoded
+coverage cells' grid resolution. This map takes precedence over the aggregate
+`coverage` and `spatialExtent` for admission, selection, overlay bounds and picking.
+An absent level is unknown. An empty entry with `complete: true` is known empty;
+an incomplete entry never authorizes exclusions at that level. Unknown coverage
+on another level does not disable a complete level's filter. The aggregate
+`coverage` remains a conservative overview for consumers without level selection.
+Service metadata is exempt regardless of this map. Source-specific index-level
+selection belongs in the producer; the evaluator consumes the resolved domains.
+
 `CoverageQuery` in the native model interprets these rules for both the service
 and erdblick's WASM boundary. It provides compact rectangles and original-region
 bounds without expanding an entire large rectangle into individual cells.

@@ -31,7 +31,7 @@ public:
 
     /** Validate and normalize all contributors; invalid metadata disables exclusion. */
     explicit CoverageQuery(LayerInfo const& layer);
-    [[nodiscard]] bool complete() const { return complete_; }
+    [[nodiscard]] bool complete(std::optional<int> level = {}) const;
     [[nodiscard]] bool valid() const { return valid_; }
     [[nodiscard]] size_t regionCount() const { return regions_.size(); }
     /** Usable geometry can survive incomplete coverage; empty regions do not provide bounds. */
@@ -45,7 +45,8 @@ public:
     /** Admit unknown coverage and nonspatial sentinels; exclude only proven outside tiles. */
     [[nodiscard]] bool permits(TileId tile) const;
     /** Classify an area against the available geometry, independently of completeness. */
-    [[nodiscard]] Relation classify(CoverageBounds area, std::optional<size_t> region = {}) const;
+    [[nodiscard]] Relation classify(CoverageBounds area, std::optional<size_t> region = {},
+        std::optional<int> level = {}) const;
     /** Resolve a clicked display tile to the first original contributing region. */
     [[nodiscard]] std::optional<size_t> regionForTile(TileId tile) const;
     /** Complete occupied region bounds; independent of viewport clipping and tile capacity. */
@@ -68,11 +69,13 @@ private:
         ndsmath::PlanarRing exterior_;
         std::vector<ndsmath::PlanarRing> holes_;
         bool geographic_ = false;
+        std::optional<int> dataLevel_;
     };
     std::vector<Region> regions_;
     bool valid_ = true;
     bool complete_ = false;
     bool hasBounds_ = false;
+    std::optional<std::map<int, bool>> completeByLevel_;
 };
 
 /** Request-scoped per-map policy; omitted policies retain legacy unrestricted behavior. */

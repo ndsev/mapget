@@ -226,9 +226,14 @@ struct Coverage
     [[nodiscard]] nlohmann::json toJson() const;
 };
 
-/**
- * Structure to represent the layer info
- */
+/** Coverage applicable to one requested data level, independent of its grid resolution. */
+struct LevelCoverage
+{
+    std::vector<Coverage> coverage_;
+    bool complete_ = false;
+};
+
+/** Availability and addressing of one public layer. */
 struct LayerInfo
 {
     /** Unique identifier of the layer. */
@@ -260,6 +265,9 @@ struct LayerInfo
 
     /** Only explicitly complete, valid coverage permits negative spatial filtering. */
     std::optional<bool> coverageComplete_;
+
+    /** Authoritative per-data-level domains; absent levels are unknown, empty complete entries are known empty. */
+    std::optional<std::map<int, LevelCoverage>> coverageByLevel_;
 
     /** Service-global SourceData; ordinary tile headers are spatial and leave this false. */
     bool serviceMetadata_ = false;

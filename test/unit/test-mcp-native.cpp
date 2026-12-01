@@ -853,6 +853,28 @@ TEST_CASE("Native coverage summarizes large sparse masks with real covered sampl
     CHECK(source->fills == 0);
 }
 
+TEST_CASE("Native coverage selects data-level domains without confusing their grid resolution", "[mcp-native]")
+{
+    auto source = std::make_shared<NativeSource>();
+    auto coarse = TileId::fromTileXY(10, 10, 9), fine = TileId::fromTileXY(160, 160, 13);
+    auto layer = source->metadata.layers_.at("Road");
+    layer->zoomLevels_ = {13, 15};
+    layer->coverage_ = {{coarse, coarse, {}}};
+    layer->coverageByLevel_ = std::map<int, LevelCoverage>{
+        {13, {{{fine, fine, {}}}, true}}, {15, {{{coarse, coarse, {}}}, true}}};
+    NativeFixture fixture(false, source);
+    for (auto [level, tile] : {std::pair{13, fine}, std::pair{15, coarse}}) {
+        auto info = fixture.call("mapget_get_coverage",
+            {{"mapId", "Native"}, {"layerId", "Road"}, {"level", level}})["result"]["items"][0];
+        CHECK(info["coverageComplete"] == true);
+        CHECK(info["dataLevel"] == level);
+        REQUIRE(info["ranges"].size() == 1);
+        CHECK(info["ranges"][0]["min"] == tile.value());
+        CHECK(info["ranges"][0]["level"] == tile.level());
+    }
+    CHECK(source->fills == 0);
+}
+
 TEST_CASE("Native coverage never returns a truncated sparse mask", "[mcp-native]")
 {
     auto source = std::make_shared<NativeSource>();

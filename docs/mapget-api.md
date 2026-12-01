@@ -1324,6 +1324,11 @@ metadata, request and terminal-status contracts.
 response are separate: response budgets may truncate returned geometry. A
 geographic extent with all holes is atomic; legacy summary ranges do not contain
 complete masks. Do not treat a truncated response as exclusion geometry.
+For `coverageByLevel` sources, pass `level` to inspect the domain applicable to
+that data level. The response includes `dataLevel` and the advertised `dataLevels`;
+each returned range's `level` still describes its encoded grid resolution, which
+can be coarser. Without `level`, ranges provide the aggregate overview. For sources
+without level-specific domains, `level` continues to filter ranges by grid level.
 
 `/locate` also returns `spatialExtentExclusions`, parallel to `responses`, containing
 excluded candidate partition keys for each request. An empty match list with a

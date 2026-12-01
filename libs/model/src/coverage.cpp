@@ -79,6 +79,32 @@ CoverageBounds CoverageQuery::tileBounds(TileId tile)
 
 CoverageQuery::CoverageQuery(LayerInfo const& layer)
 {
+    if (layer.coverageByLevel_) {
+        completeByLevel_.emplace();
+        complete_ = !layer.coverageByLevel_->empty();
+        for (auto const& [level, domain] : *layer.coverageByLevel_) {
+            if (level < 0 || level > 15) {
+                valid_ = false;
+                continue;
+            }
+            LayerInfo scoped;
+            scoped.layerId_ = layer.layerId_;
+            scoped.coverage_ = domain.coverage_;
+            scoped.coverageComplete_ = domain.complete_;
+            scoped.serviceMetadata_ = layer.serviceMetadata_;
+            CoverageQuery query(scoped);
+            completeByLevel_->emplace(level, query.complete());
+            complete_ &= query.complete();
+            valid_ &= query.valid();
+            hasBounds_ |= query.hasBounds();
+            for (auto& region : query.regions_) {
+                region.dataLevel_ = level;
+                regions_.push_back(std::move(region));
+            }
+        }
+        complete_ &= valid_;
+        return;
+    }
     if (layer.spatialExtent_) {
         for (auto const& extent : *layer.spatialExtent_) {
             Region region;
@@ -164,12 +190,23 @@ CoverageQuery::CoverageQuery(LayerInfo const& layer)
     });
 }
 
-CoverageQuery::Relation CoverageQuery::classify(CoverageBounds area, std::optional<size_t> selected) const
+bool CoverageQuery::complete(std::optional<int> level) const
+{
+    if (level && completeByLevel_) {
+        auto entry = completeByLevel_->find(*level);
+        return entry != completeByLevel_->end() && entry->second;
+    }
+    return complete_;
+}
+
+CoverageQuery::Relation CoverageQuery::classify(CoverageBounds area, std::optional<size_t> selected,
+    std::optional<int> level) const
 {
     auto result = Relation::Outside;
     auto begin = selected.value_or(0), end = selected ? begin + 1 : regions_.size();
     for (auto i = begin; i < std::min(end, regions_.size()); ++i) {
         auto const& region = regions_[i];
+        if (level && region.dataLevel_ && region.dataLevel_ != level) continue;
         for (auto const& b : region.rectangles_) {
             for (double shift : {-360., 0., 360.}) {
                 auto a = area;
@@ -221,7 +258,8 @@ std::optional<std::pair<size_t, size_t>> CoverageQuery::overlappingPolygons() co
 
 bool CoverageQuery::permits(TileId tile) const
 {
-    return !complete_ || !tile.isValid() || classify(tileBounds(tile)) != Relation::Outside;
+    return !tile.isValid() || !complete(tile.level()) ||
+        classify(tileBounds(tile), {}, tile.level()) != Relation::Outside;
 }
 
 std::optional<size_t> CoverageQuery::regionForTile(TileId tile) const
@@ -229,7 +267,7 @@ std::optional<size_t> CoverageQuery::regionForTile(TileId tile) const
     if (!tile.isValid()) return {};
     auto b = tileBounds(tile);
     for (size_t i = 0; i < regions_.size(); ++i)
-        if (classify(b, i) != Relation::Outside) return i;
+        if (classify(b, i, tile.level()) != Relation::Outside) return i;
     return {};
 }
 
@@ -239,6 +277,7 @@ std::vector<CoverageBounds> CoverageQuery::bounds(std::optional<size_t> selected
     if (displayLevel && (*displayLevel < 0 || *displayLevel > 15)) return result;
     auto begin = selected.value_or(0), end = selected ? begin + 1 : regions_.size();
     for (auto i = begin; i < std::min(end, regions_.size()); ++i) {
+        if (displayLevel && regions_[i].dataLevel_ && regions_[i].dataLevel_ != displayLevel) continue;
         for (auto area : regions_[i].rectangles_) {
             if (!displayLevel) { result.push_back(area); continue; }
             // Geographic boundaries are closed. Include both incident cells;
@@ -302,7 +341,7 @@ std::vector<CoverageTileRange> CoverageQuery::rectangles(CoverageBounds viewport
     std::vector<CoverageTileRange> result;
     while (!pending.empty()) {
         auto range = pending.back(); pending.pop_back();
-        auto relation = classify(range.bounds());
+        auto relation = classify(range.bounds(), {}, level);
         if (relation == Relation::Outside) continue;
         if (relation == Relation::Inside || (range.minX_ == range.maxX_ && range.minY_ == range.maxY_))
             result.push_back(range);

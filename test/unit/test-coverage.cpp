@@ -43,6 +43,46 @@ TEST_CASE("Coverage distinguishes unknown, complete empty, and service metadata"
     CHECK(parsed->serviceMetadata_);
 }
 
+TEST_CASE("Data-level coverage drives admission, bounds and picking without coarse leakage", "[Coverage][DataSourceInfo]")
+{
+    auto coarse = TileId::fromTileXY(10, 10, 9);
+    auto inside = TileId::fromTileXY(160, 160, 13), hole = inside.neighbour(1, 0);
+    LayerInfo layer;
+    layer.layerId_ = "Scoped";
+    layer.coverage_ = {{coarse, coarse, {}}};
+    layer.coverageComplete_ = false;
+    layer.coverageByLevel_ = std::map<int, LevelCoverage>{
+        {9, {{{coarse, coarse, {}}}, true}},
+        {13, {{{inside, inside, {}}}, true}},
+        {14, {{}, true}},
+        {15, {{}, false}}};
+    auto restored = LayerInfo::fromJson(layer.toJson());
+    REQUIRE(restored->toJson() == layer.toJson());
+    CoverageQuery query(*restored);
+    CHECK_FALSE(query.complete());
+    CHECK(query.complete(13));
+    CHECK(query.permits(inside));
+    CHECK_FALSE(query.permits(hole));
+    CHECK(query.permits(coarse));
+    CHECK_FALSE(query.permits(TileId::fromTileXY(320, 320, 14)));
+    CHECK(query.permits(TileId::fromTileXY(640, 640, 15)));
+    CHECK(query.permits(TileId::fromTileXY(0, 0, 12))); // No declaration: unknown.
+    CHECK_FALSE(query.regionForTile(hole));
+    auto region = query.regionForTile(inside);
+    REQUIRE(region);
+    CHECK(query.bounds(*region, 13).size() == 1);
+    CHECK(query.bounds(*region, 9).empty());
+    CHECK(query.bounds({}, 14).empty());
+    CHECK(cells(query.rectangles(CoverageQuery::tileBounds(coarse), 13)) == std::set<int32_t>{inside.value()});
+    restored->serviceMetadata_ = true;
+    CHECK(CoverageQuery(*restored).permits(hole));
+
+    auto malformed = layer.toJson();
+    malformed["coverageComplete"] = true;
+    malformed["coverageByLevel"]["13suffix"] = {{"complete", true}, {"coverage", nlohmann::json::array()}};
+    CHECK(CoverageQuery(*LayerInfo::fromJson(malformed)).permits(hole));
+}
+
 TEST_CASE("Coverage availability distinguishes empty regions from usable partial geometry", "[Coverage]")
 {
     auto a = TileId::fromTileXY(1, 1, 3), b = TileId::fromTileXY(2, 2, 3);

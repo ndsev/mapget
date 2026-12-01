@@ -548,7 +548,18 @@ void McpMapgetTools::Call::listSources()
 void McpMapgetTools::Call::getCoverage()
 {
     selectLayer();
-    CoverageQuery coverageQuery(*layer_);
+    std::optional<LayerInfo> selectedLevel;
+    if (layer_->coverageByLevel_ && arguments.contains("level")) {
+        selectedLevel.emplace();
+        selectedLevel->serviceMetadata_ = layer_->serviceMetadata_;
+        if (auto found = layer_->coverageByLevel_->find(arguments["level"].get<int>());
+            found != layer_->coverageByLevel_->end()) {
+            selectedLevel->coverage_ = found->second.coverage_;
+            selectedLevel->coverageComplete_ = found->second.complete_;
+        }
+    }
+    auto const& domain = selectedLevel ? *selectedLevel : *layer_;
+    CoverageQuery coverageQuery(domain);
     Json result{
         {"sourceId", source_.descriptor.sourceId},
         {"mapId", source_.info->mapId_},
@@ -562,12 +573,16 @@ void McpMapgetTools::Call::getCoverage()
         {"ranges", Json::array()}};
     if (layer_->tileAssociationLevel_)
         result["tileAssociationLevel"] = *layer_->tileAssociationLevel_;
+    if (layer_->coverageByLevel_) {
+        result["dataLevels"] = layer_->zoomLevels_;
+        if (selectedLevel) result["dataLevel"] = arguments["level"];
+    }
     // Preserve completed ranges when a later bitmap exceeds the response budget.
     result = query_->boundedJson(result);
     try {
-        if (layer_->spatialExtent_) {
+        if (domain.spatialExtent_) {
             result["spatialExtent"] = Json::array();
-            for (auto const& extent : *layer_->spatialExtent_) {
+            for (auto const& extent : *domain.spatialExtent_) {
                 if (!step() || result["spatialExtent"].size() >= limit_) {
                     truncate("item_limit");
                     break;
@@ -575,15 +590,15 @@ void McpMapgetTools::Call::getCoverage()
                 // An extent and all its holes are atomic: a partial polygon would lie about coverage.
                 result["spatialExtent"].push_back(query_->boundedJson(extent.toJson()));
             }
-            result["geometryComplete"] = result["spatialExtent"].size() == layer_->spatialExtent_->size();
+            result["geometryComplete"] = result["spatialExtent"].size() == domain.spatialExtent_->size();
         }
-        for (auto const& coverage : layer_->coverage_) {
+        for (auto const& coverage : domain.coverage_) {
             if (!coverage.min_.isValid() || !coverage.max_.isValid() ||
                 coverage.min_.level() != coverage.max_.level() || coverage.min_.x() > coverage.max_.x() ||
                 coverage.min_.y() > coverage.max_.y()) continue;
             if (!step())
                 break;
-            if (arguments.contains("level") && arguments["level"] != coverage.min_.level())
+            if (!selectedLevel && arguments.contains("level") && arguments["level"] != coverage.min_.level())
                 continue;
             if (result["ranges"].size() >= limit_) {
                 truncate("item_limit");

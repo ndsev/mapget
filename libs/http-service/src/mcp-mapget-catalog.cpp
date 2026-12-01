@@ -170,11 +170,13 @@ McpMapgetTools::Catalog::Catalog()
     auto coverage = selection;
     coverage["level"] = integer(0, 15);
     coverage["format"] = {{"enum", {"summary", "raw"}}, {"default", "summary"}};
-    coverage["level"]["description"] = "Restrict advertised ranges to this NDS tile level.";
+    coverage["level"]["description"] = "Select coverage for this data level when level-specific domains exist; otherwise restrict advertised ranges to this grid level.";
     add("mapget_get_coverage",
         "Discover a layer's advertised coverage without tile I/O. Default summary returns "
         "WGS84 bounds, exact coveredTileCount and up to eight covered sampleTileIds per range. "
-        "A sample is advertised coverage, not a guarantee of feature payload. Sparse bounds "
+        "A sample is advertised coverage, not a guarantee of feature payload. For level-specific "
+        "coverage, supply level to select the applicable domain; dataLevel is distinct from each "
+        "range's grid level. Without level, ranges are an overview across data levels. Sparse bounds "
         "include holes. format=raw returns full row-major filled masks (x then y); an empty raw "
         "mask means a full rectangle. min/max are packed grid corners, not an ID interval. "
         "coverageKnown=false means unspecified coverage, not an empty map. Incomplete results "

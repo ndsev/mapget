@@ -523,10 +523,26 @@ LayerInfo::fromJsonMetadata(nlohmann::json const& j, std::string const& layerId)
                 for (auto const& extent : j.at("spatialExtent"))
                     result->spatialExtent_->push_back(SpatialExtent::fromJson(extent));
             }
+            if (j.contains("coverageByLevel")) {
+                auto const& domains = j.at("coverageByLevel");
+                if (!domains.is_object()) throw std::invalid_argument("coverageByLevel must be an object.");
+                result->coverageByLevel_.emplace();
+                for (auto const& [key, value] : domains.items()) {
+                    auto level = std::stoi(key);
+                    if (level < 0 || level > 15 || std::to_string(level) != key)
+                        throw std::invalid_argument("coverageByLevel keys must be levels in 0..15.");
+                    auto& domain = result->coverageByLevel_->operator[](level);
+                    domain.complete_ = value.value("complete", false);
+                    auto const& cells = value.at("coverage");
+                    if (!cells.is_array()) throw std::invalid_argument("Level coverage must be an array.");
+                    for (auto const& cell : cells) domain.coverage_.push_back(Coverage::fromJson(cell));
+                }
+            }
         }
         catch (std::exception const& error) {
             result->coverageComplete_ = false;
             result->spatialExtent_.reset();
+            result->coverageByLevel_.reset();
             log().warn("Invalid optional coverage for layer {}: {}", result->layerId_, error.what());
         }
         result->canRead_ = j.value("canRead", true);
@@ -565,6 +581,15 @@ nlohmann::json LayerInfo::toJson() const
         result["defaultVisible"] = *defaultVisible_;
     if (layerLabel_) result["layerLabel"] = *layerLabel_;
     if (coverageComplete_) result["coverageComplete"] = *coverageComplete_;
+    if (coverageByLevel_) {
+        result["coverageByLevel"] = nlohmann::json::object();
+        for (auto const& [level, domain] : *coverageByLevel_) {
+            auto cells = nlohmann::json::array();
+            for (auto const& cell : domain.coverage_) cells.push_back(cell.toJson());
+            result["coverageByLevel"][std::to_string(level)] = {
+                {"complete", domain.complete_}, {"coverage", std::move(cells)}};
+        }
+    }
     if (serviceMetadata_) result["serviceMetadata"] = true;
     if (spatialExtent_) {
         result["spatialExtent"] = nlohmann::json::array();
@@ -586,6 +611,18 @@ MemoryUsageBreakdown LayerInfo::memoryUsage() const
         auto const logicalBytes = (coverage.filled_.size() + 7) / 8;
         auto const allocatedBytes = (coverage.filled_.capacity() + 7) / 8;
         result.add("coverage-bits", {logicalBytes, allocatedBytes});
+    }
+    if (coverageByLevel_) {
+        auto bytes = coverageByLevel_->size() *
+            (sizeof(std::map<int, LevelCoverage>::value_type) + 3 * sizeof(void*));
+        result.add("coverage-levels", {bytes, bytes});
+        for (auto const& [level, domain] : *coverageByLevel_) {
+            result.add("level-coverage", vectorMemoryUsage(domain.coverage_));
+            for (auto const& coverage : domain.coverage_) {
+                result.add("coverage-bits", {(coverage.filled_.size() + 7) / 8,
+                    (coverage.filled_.capacity() + 7) / 8});
+            }
+        }
     }
     if (spatialExtent_) {
         result.add("spatial-extents", vectorMemoryUsage(*spatialExtent_));
