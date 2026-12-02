@@ -4,6 +4,7 @@
 
 #include "../../libs/model/src/shapepoint-series.h"
 #include "mapget/model/featurelayer.h"
+#include "mapget/model/incoming-relations.h"
 #include "mapget/model/mapschema.h"
 #include "mapget/model/simfilexpressioncache.h"
 #include "mapget/model/simfilutil.h"
@@ -549,34 +550,305 @@ TEST_CASE(
     }
 }
 
-TEST_CASE("Repeated measurements require a choice, but never lose raw record order", "[shapepoint]")
+TEST_CASE(
+    "Repeated measurements stream every reading and retain raw record order",
+    "[shapepoint][point-samples]")
 {
-    Profile f(Profile::declaration(Kind::VertexIndex));
+    auto series = Profile::declaration(Kind::VertexIndex);
+    series.occurrenceContinuations_ = true;
+    Profile f(series);
     f.attr->validity()->newComplete();
-    f.record(1, 0, 10);
-    f.record(1, 0, 20);
-    auto view = f.occurrences(1)->at(0);
-    {
-        PointQueryError::Capture capture;
-        auto ambiguous = f.field(view, "reading");
-        REQUIRE(ambiguous);
-        CHECK(ambiguous->toJson().is_null());
-        REQUIRE_THROWS_AS(capture.rethrowIfFailed(), PointQueryError);
+    for (auto v : {20, 10, 10, 0})
+        f.record(1, 0, v);
+    f.attr->setPointSeriesContinuation(1, "Path.73");
+    f.attr->setPointSeriesContinuation(2, "Path.74");
+    REQUIRE_THROWS_AS(f.attr->setPointSeriesContinuation(1, "Path.99"), std::invalid_argument);
+    auto occurrence = f.occurrence(1);
+    auto const readings = Json::array({20, 10, 10, 0});
+    CHECK(f.field(occurrence, "reading")->toJson() == readings);
+    CHECK(occurrence->toJson().at("reading") == readings);
+
+    auto candidates = f.samples(1);
+    REQUIRE(candidates.size() == 4);
+    CHECK_FALSE(candidates.at(0).contains("continuation"));
+    CHECK(candidates.at(1).at("continuation") == "Path.73");
+    CHECK(candidates.at(2).at("continuation") == "Path.74");
+    auto range = f.host->shapePoints(0);
+    uint32_t count = 0;
+    auto exact = f.schema->shapePointAttributeQueryType("Path", "profiles", "PROFILE", "reading");
+    REQUIRE(exact);
+    auto aggregate = f.schema->shapePointAttributeQueryType("Path");
+    REQUIRE(aggregate.field("$sample").type().field("continuation"));
+    CHECK(exact.field("$heading"));
+    CHECK(range.at(1)->forEachSample(
+        [&](auto const& sample)
+        {
+            auto const& locator = sample.locator_;
+            CHECK(locator.attributeIndex_ == 0);
+            CHECK(locator.fieldName_ == "reading");
+            CHECK(locator.candidateIndex_ == count);
+            CHECK(sample.candidate_->toJson() == candidates.at(count));
+            CHECK(sample.context_->schemaType() == exact);
+            CHECK(f.field(sample.context_, "$name")->toJson() == "PROFILE");
+            CHECK(f.field(sample.context_, "$layer")->toJson() == "profiles");
+            CHECK(f.field(sample.context_, "$pointCount")->toJson() == 3);
+            CHECK(f.field(sample.context_, "$candidateIndex")->toJson() == count);
+            CHECK(f.field(sample.context_, "$sample")->toJson() == candidates.at(count));
+            CHECK(candidates.at(count).at("contributors").at(0).at("recordIndex") == count);
+            ++count;
+            return true;
+        }));
+    REQUIRE(count == 4);
+    CHECK_FALSE(range.at(1)->forEachSample(
+        [&](auto const& sample)
+        {
+            CHECK_FALSE(sample.context_);
+            CHECK(sample.candidate_->toJson() == candidates.at(0));
+            return false;
+        },
+        {},
+        {},
+        false));
+
+    FeatureLayerFilterRequest req;
+    auto& ordinary = req.channels_.emplace_back();
+    ordinary.channelId_ = "vertex";
+    ordinary.scope_ = FeatureLayerFilterScope::ShapePoint;
+    ordinary.entryFilter_ = "$pointIndex == 1";
+    ordinary.entryFields_ = {
+        "$attributes.profiles.PROFILE.*.reading",
+        "$attributes.profiles.PROFILE.*['reading']",
+        "$attributes.**.reading"};
+    auto& samples = req.channels_.emplace_back();
+    samples.channelId_ = "samples";
+    samples.scope_ = FeatureLayerFilterScope::ShapePointAttribute;
+    samples.pointSeries_ = FeatureLayerPointSeriesOptions{"PROF.*", "profiles", {}};
+    samples.entryFilter_ = "$candidateIndex != 0";
+    samples.entryFields_ = {
+        "$sample.value",
+        "$candidateIndex",
+        "$attributeIndex",
+        "$fieldName",
+        "$sample.continuation",
+        "$attributes.profiles.PROFILE.*.reading"};
+    auto result = req.filter(*f.tile);
+    REQUIRE(result);
+    auto subset = *result;
+    INFO(subset->toJson().dump());
+    REQUIRE(subset->issues().empty());
+    std::stringstream wire;
+    REQUIRE(subset->write(wire));
+    auto data = wire.str();
+    auto decoded = std::make_shared<PartitionSubsetLayer>(
+        std::vector<uint8_t>(data.begin(), data.end()),
+        [&](auto const&, auto const&) { return f.tile->layerInfo(); },
+        [&](auto const&) { return f.strings; });
+    auto bare = decoded->at(0)->shapePointEntryAt(0);
+    REQUIRE(bare);
+    CHECK_FALSE(bare->sampleLocator());
+    CHECK_FALSE(bare->toJson().contains("sampleLocator"));
+    CHECK(bare->values()->toJson() == Json::array({readings, readings, readings}));
+    auto channel = decoded->at(1);
+    REQUIRE(channel->shapePointEntryCount() == 3);
+    auto first = channel->shapePointEntryAt(0);
+    for (uint32_t i = 0; i != 3; ++i) {
+        auto row = channel->shapePointEntryAt(i);
+        REQUIRE(row->sampleLocator());
+        CHECK(first->sameVertex(*row));
+        CHECK_FALSE(row->sameVertex(*subset->at(1)->shapePointEntryAt(i)));
+        auto locator = row->toJson().at("sampleLocator");
+        CHECK(
+            locator ==
+            Json{{"attributeIndex", 0}, {"fieldName", "reading"}, {"candidateIndex", i + 1}});
+        CHECK(f.field(row, "sampleLocator")->toJson() == locator);
+        CHECK(row->geometryOrdinal() == 0);
+        CHECK(row->pointIndex() == 1);
+        auto slots = row->values()->toJson();
+        CHECK(slots.at(0) == Json::array({readings.at(i + 1)}));
+        CHECK(slots.at(1) == Json::array({i + 1}));
+        CHECK(slots.at(2) == Json::array({0}));
+        CHECK(slots.at(3) == Json::array({"reading"}));
+        CHECK(
+            slots.at(4) ==
+            Json::array({candidates.at(i + 1).value("continuation", Json(nullptr))}));
+        CHECK(slots.at(5) == readings);
     }
-    Json candidates;
-    {
-        PointQueryError::Capture fresh;
-        candidates = f.field(f.field(view, "$samples"), "reading")->toJson();
-        REQUIRE_NOTHROW(fresh.rethrowIfFailed());
-    }
-    REQUIRE_THROWS_AS(f.field(view, "reading"), PointQueryError);
-    REQUIRE(candidates.size() == 2);
-    REQUIRE(candidates[0]["contributors"][0]["recordIndex"] == 0);
-    REQUIRE(candidates[1]["value"] == 20);
     REQUIRE(f.field(f.occurrences(0)->at(0), "reading")->toJson().is_null());
+    std::stringstream schemaWire;
+    REQUIRE(f.map->write(schemaWire));
+    auto bytes = schemaWire.str();
+    auto schema = MapSchema::read(
+        {reinterpret_cast<uint8_t const*>(bytes.data()), bytes.size()},
+        f.map->schemaId());
+    REQUIRE(schema->layer("Paths")->pointSeries().front().occurrenceContinuations_);
+    REQUIRE_FALSE(
+        f.attr->validityView(f.host, "profiles")
+            .node()
+            ->toJson()
+            .contains("_mapgetPointSeriesContinuations"));
+    auto id = f.host->id()->toString();
+    auto clone = cloneInspectionFeatures(f.tile, std::array{id});
+    REQUIRE(clone->find(id));
+    auto vertex = clone->find(id)->shapePoints(0).at(1);
+    REQUIRE(vertex);
+    uint32_t recovered = 0;
+    CHECK(vertex->forEachSample(
+        [&](auto const& sample)
+        {
+            CHECK(sample.candidate_->toJson() == candidates.at(recovered++));
+            return true;
+        },
+        {},
+        {},
+        false));
+    CHECK(recovered == 4);
     auto duplicate = f.host->attributeLayers()->newLayer("profiles");
     duplicate->addAttribute(f.attr);
     REQUIRE(f.occurrences(1)->size() == 2);
+    result = req.filter(*f.tile);
+    REQUIRE(result);
+    auto both = (*result)->at(1);
+    REQUIRE(both->shapePointEntryCount() == 6);
+    auto one = both->shapePointEntryAt(0), two = both->shapePointEntryAt(3);
+    CHECK(one->sameVertex(*two));
+    CHECK(one->sampleLocator()->attributeIndex_ == 0);
+    CHECK(two->sampleLocator()->attributeIndex_ == 1);
+}
+
+TEST_CASE(
+    "Point sample field inference is independent of inspection and source sparsity",
+    "[shapepoint][point-samples]")
+{
+    auto declaration = Profile::declaration(Kind::VertexIndex);
+    declaration.fields_.push_back({"other", {"end"}, {}, {}});
+    Profile f(declaration);
+    f.attr->validity()->newComplete();
+    f.record(1, 0, {}, 0, 5);
+    f.record(2, 0, 0, 0, 7);
+    auto point = f.host->shapePoints(0).at(1);
+    REQUIRE(point);
+    std::vector<std::string> fields;
+    CHECK(point->forEachSample(
+        [&](auto const& sample)
+        {
+            fields.push_back(sample.locator_.fieldName_);
+            return true;
+        },
+        {},
+        {},
+        false));
+    CHECK(fields == std::vector<std::string>{"other"});
+
+    FeatureLayerFilterRequest req;
+    auto& ch = req.channels_.emplace_back();
+    ch.scope_ = FeatureLayerFilterScope::ShapePointAttribute;
+    ch.channelId_ = "series";
+    auto result = req.filter(*f.tile);
+    REQUIRE(result);
+    REQUIRE((*result)->at(0)->shapePointEntryCount() == 0);
+    REQUIRE_FALSE((*result)->issues().empty());
+    CHECK((*result)->issues().front().message_.find("other, reading") != std::string::npos);
+    ch.pointSeries_.emplace();
+    ch.pointSeries_->field_ = "reading";
+    result = req.filter(*f.tile);
+    REQUIRE(result);
+    REQUIRE((*result)->issues().empty());
+    REQUIRE((*result)->at(0)->shapePointEntryCount() == 1);
+    CHECK((*result)->at(0)->shapePointEntryAt(0)->pointIndex() == 2);
+    ch.pointSeries_->attributeType_ = "PRO";  // Full match, not a substring.
+    result = req.filter(*f.tile);
+    REQUIRE(result);
+    REQUIRE((*result)->issues().empty());
+    CHECK((*result)->at(0)->shapePointEntryCount() == 0);
+    ch.pointSeries_->attributeType_ = "(";
+    CHECK_FALSE(ch.validateScopeOptions());
+}
+
+TEST_CASE(
+    "Malformed measurement data is local to its occurrence and projection",
+    "[shapepoint][point-samples]")
+{
+    auto d = Profile::declaration(Kind::Dense);
+    Profile f(d);
+    f.attr->validity()->newComplete();
+    f.record(0, 0, 1);  // Dense contract requires three source records.
+    auto layer = f.host->attributeLayers()->newLayer("profiles");
+    auto good = layer->newAttribute("PROFILE");
+    good->validity()->newComplete();
+    auto valid = f.tile->newArray();
+    for (int i = 0; i != 3; ++i)
+        valid->append(f.row(i, 0, 10 + i));
+    REQUIRE(good->addField("rows", valid));
+    auto point = f.host->shapePoints(0).at(1);
+    uint32_t visits = 0, errors = 0;
+    CHECK(point->forEachSample(
+        [&](auto const& sample)
+        {
+            CHECK(sample.locator_.attributeIndex_ == 1);
+            CHECK(sample.candidate_->toJson().at("value") == 11);
+            ++visits;
+            return true;
+        },
+        {},
+        [&](auto group, auto name, auto field, PointQueryError const& error)
+        {
+            CHECK(group == "profiles");
+            CHECK(name == "PROFILE");
+            CHECK(field == "reading");
+            CHECK(std::string_view(error.what()).find("Dense") != std::string::npos);
+            ++errors;
+        }));
+    CHECK(visits == 1);
+    CHECK(errors == 1);
+    auto cancelled = f.host->shapePoints(0, [] { return true; }).at(1);
+    REQUIRE(cancelled);
+    CHECK_FALSE(cancelled->forEachSample(
+        [&](auto const&)
+        {
+            FAIL("Cancelled candidate emitted");
+            return true;
+        },
+        {},
+        [&](auto, auto, auto, auto const&) { FAIL("Cancellation reported as malformed data"); }));
+
+    FeatureLayerFilterRequest request;
+    auto& channel = request.channels_.emplace_back();
+    channel.channelId_ = "errors";
+    channel.scope_ = FeatureLayerFilterScope::ShapePoint;
+    channel.entryFilter_ = "$pointIndex == 1";
+    channel.entryFields_ = {"$attributes.profiles.PROFILE.*.reading", "$pointIndex"};
+    auto result = request.filter(*f.tile);
+    REQUIRE(result);
+    auto row = (*result)->at(0)->shapePointEntryAt(0);
+    REQUIRE(row);
+    REQUIRE(row->valueErrors().size() == 1);
+    CHECK(row->valueErrors().front().expressionIndex_ == 0);
+    CHECK(row->values()->toJson().at(1) == Json::array({1}));
+}
+
+TEST_CASE(
+    "An interpolated measurement yields one sample with two original contributors",
+    "[shapepoint][point-samples]")
+{
+    Profile f;
+    f.attr->validity()->newComplete();
+    f.record(0, 1, 10);
+    f.record(1, 1, 30);
+    uint32_t seen = 0;
+    CHECK(f.host->shapePoints(0).at(1)->forEachSample(
+        [&](auto const& sample)
+        {
+            ++seen;
+            CHECK(sample.locator_.candidateIndex_ == 0);
+            auto data = sample.candidate_->toJson();
+            CHECK(data.at("value") == 20.0);
+            REQUIRE(data.at("contributors").size() == 2);
+            CHECK(data.at("contributors")[0].at("recordIndex") == 0);
+            CHECK(data.at("contributors")[1].at("recordIndex") == 1);
+            CHECK_FALSE(data.contains("continuation"));
+            return true;
+        }));
+    REQUIRE(seen == 1);
 }
 
 TEST_CASE(
@@ -650,7 +922,7 @@ TEST_CASE(
         CHECK(samples[0]["contributors"][0]["recordIndex"] == 5);
         CHECK(samples[1]["value"] == 70);
         CHECK(samples[1]["contributors"][0]["recordIndex"] == 6);
-        CHECK_THROWS_AS(f.reading(1), PointQueryError);
+        CHECK(f.reading(1) == Json::array({samples[0]["value"], samples[1]["value"]}));
         CHECK(f.reading(2) == 80);
     }
     SECTION("A shared raw array does not share another owner's station index")
@@ -1257,7 +1529,7 @@ TEST_CASE(
         REQUIRE(f.columns->addField("raw", f.numbers<int64_t>({30, 10, 20})));
         CHECK(f.samples(0).empty());
         CHECK(f.reading(2) == 30);
-        REQUIRE_THROWS_AS(f.reading(1), PointQueryError);
+        REQUIRE(f.reading(1) == Json::array({10, 20}));
         auto candidates = f.samples(1);
         REQUIRE(candidates.size() == 2);
         for (int i = 0; i < 2; ++i) {

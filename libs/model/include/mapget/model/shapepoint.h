@@ -15,6 +15,15 @@ namespace mapget
 class Feature;
 class Geometry;
 class ShapePointView;
+/** Stable within one original vertex of the identified source snapshot. */
+struct ShapePointSampleLocator
+{
+    uint32_t attributeIndex_ = 0;
+    std::string fieldName_;
+    uint32_t candidateIndex_ = 0;
+    bool operator==(ShapePointSampleLocator const&) const = default;
+};
+
 class PointQueryError : public std::runtime_error
 {
 public:
@@ -73,11 +82,37 @@ private:
 class ShapePointView
 {
 public:
+    struct Sample
+    {
+        ShapePointSampleLocator locator_;
+        simfil::ModelNode::Ptr occurrence_, candidate_, context_;
+    };
+    using SampleCallback = std::function<bool(Sample const&)>;
+    using FieldSelector =
+        std::function<bool(std::string_view layer, std::string_view name, std::string_view field)>;
+    using SampleError = std::function<void(
+        std::string_view layer,
+        std::string_view name,
+        std::string_view field,
+        PointQueryError const&)>;
+
+    /** Visit actual source candidates. Selection never renumbers records. Empty selectors
+     * enumerate all declared fields for inspection; returning false or cancelling the range stops
+     * traversal. Set withQueryContext=false for inspection that only needs the
+     * occurrence/candidate. */
+    bool forEachSample(
+        SampleCallback const&,
+        FieldSelector const& = {},
+        SampleError const& = {},
+        bool withQueryContext = true) const;
     [[nodiscard]] Point position() const;
     [[nodiscard]] uint32_t pointIndex() const { return index_; }
     [[nodiscard]] simfil::ModelNode::Ptr queryContext() const;
 
 private:
+    simfil::ModelNode::Ptr pointContext(
+        simfil::SchemaType const&,
+        std::function<simfil::ModelNode::Ptr(simfil::StringId)> extra = {}) const;
     friend class ShapePointRange;
     ShapePointView(std::shared_ptr<ShapePointRange::State> state, uint32_t index)
         : state_(std::move(state)), index_(index)

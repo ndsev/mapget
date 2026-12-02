@@ -19,7 +19,7 @@ struct Context::Node final : simfil::MandatoryDerivedModelNodeBase<Context>
     // field inference. Carry that same edge on inline values and virtual children.
     Ptr child(Ptr value, std::optional<Id> key) const
     {
-        if (!value || !model().type_ || value->schemaType())
+        if (!value || (!model().type_ && !model().elementType_) || value->schemaType())
             return value;
         auto kind = value->type();
         if (kind == simfil::ValueType::Null || kind == simfil::ValueType::Undef)
@@ -29,17 +29,25 @@ struct Context::Node final : simfil::MandatoryDerivedModelNodeBase<Context>
         if (compound && !source)
             return value;  // Raw producer containers keep their own storage and namespace.
         auto name = key ? model().strings_->resolve(*key) : std::nullopt;
-        auto type = key ? (name ? model().type_.field(*name).type() : simfil::SchemaType{}) :
-                          model().type_.itemType();
+        auto type = key ?
+            (name ? model().type_.field(*name).type() : simfil::SchemaType{}) :
+            (model().elementType_ ? model().elementType_ : model().type_.itemType());
         if (!type)
             return value;
         if (source) {
             // The untyped sample/candidate may be shared; qualify this use, not its storage.
-            auto view = std::make_shared<Context>(source->strings_, type);
+            // The structural representation of a repeated measurement is an array,
+            // not a scalar with the measurement's type.
+            bool const repeated = kind == simfil::ValueType::Array &&
+                !type.hasAffinity(simfil::ValueType::Array);
+            auto view =
+                std::make_shared<Context>(source->strings_, repeated ? simfil::SchemaType{} : type);
+            view->elementType_ = repeated ? type.retain() : source->elementType_;
             view->fields_ = source->fields_;
             view->size_ = source->size_;
             view->at_ = source->at_;
             view->lookup_ = source->lookup_;
+            view->stream_ = source->stream_;
             return Ptr::make(std::move(view), value->addr());
         }
         auto scalar = value->value();
@@ -90,6 +98,26 @@ struct Context::Node final : simfil::MandatoryDerivedModelNodeBase<Context>
             throw;
         return Context::scalar(std::monostate{});
     }
+    bool iterateField(Id const& key, IterCallback const& cb) const override
+    try {
+        if (model().stream_) {
+            auto result = model().stream_(
+                key,
+                IterLambda{[&](simfil::ModelNode const& value)
+                           {
+                               return cb(*child(Ptr(value), key));
+                           }});
+            if (result)
+                return *result;
+        }
+        auto item = get(key);
+        return !item || cb(*item);
+    }
+    catch (PointQueryError const&) {
+        if (!PointQueryError::Capture::recordCurrent())
+            throw;
+        return true;
+    }
     bool iterate(IterCallback const& cb) const override
     {
         auto count = size();
@@ -104,8 +132,12 @@ struct Context::Node final : simfil::MandatoryDerivedModelNodeBase<Context>
 
 simfil::SchemaType Context::resolveSchemaType(simfil::ModelNode const& node) const
 {
-    if (node.addr().column() == Scalar && type_)
-        return type_.pool()->schemaType(static_cast<simfil::TypeId>(node.addr().index()));
+    if (node.addr().column() == Scalar) {
+        auto const& owner = type_ ? type_ : elementType_;
+        return owner ?
+            owner.pool()->schemaType(static_cast<simfil::TypeId>(node.addr().index())) :
+            simfil::SchemaType{};
+    }
     return node.addr().column() == FirstNontrivialColumnId ? type_ : simfil::SchemaType{};
 }
 
@@ -118,11 +150,16 @@ Context::resolve(simfil::ModelNode const& node, ResolveFn const& cb) const
     return {};
 }
 
-Context::Ptr
-Context::object(Dictionary strings, Fields fields, Lookup lookup, simfil::SchemaType type)
+Context::Ptr Context::object(
+    Dictionary strings,
+    Fields fields,
+    Lookup lookup,
+    simfil::SchemaType type,
+    FieldStream stream)
 {
     auto model = std::make_shared<Context>(std::move(strings), std::move(type));
     model->fields_ = std::move(fields);
+    model->stream_ = std::move(stream);
     model->lookup_ = std::move(lookup);
     return Ptr::make(std::move(model), simfil::ModelNodeAddress{FirstNontrivialColumnId});
 }

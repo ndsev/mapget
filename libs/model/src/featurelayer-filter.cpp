@@ -188,6 +188,7 @@ LayerSchema::SearchQueryRequestedScope requestedScopeForNormalization(FeatureLay
     case FeatureLayerFilterScope::Attribute:
         return LayerSchema::SearchQueryRequestedScope::Attribute;
     case FeatureLayerFilterScope::Auto: return LayerSchema::SearchQueryRequestedScope::Auto;
+    case FeatureLayerFilterScope::ShapePointAttribute:
     case FeatureLayerFilterScope::ShapePoint:
     case FeatureLayerFilterScope::Relation: break;
     }
@@ -213,6 +214,7 @@ Scope terminalScope(FeatureLayerFilterChannel const& channel)
     case FeatureLayerFilterScope::Auto: return Scope::Feature;
     case FeatureLayerFilterScope::Attribute: return Scope::Attribute;
     case FeatureLayerFilterScope::Relation: return Scope::Relation;
+    case FeatureLayerFilterScope::ShapePointAttribute:
     case FeatureLayerFilterScope::ShapePoint: return Scope::ShapePoint;
     }
     return Scope::Feature;
@@ -222,7 +224,32 @@ Scope terminalScope(FeatureLayerFilterChannel const& channel)
 
 tl::expected<void, simfil::Error> FeatureLayerFilterChannel::validateScopeOptions() const
 {
-    if (scope_ == FeatureLayerFilterScope::ShapePoint && rewrite_) {
+    if (pointSeries_ && scope_ != FeatureLayerFilterScope::ShapePointAttribute)
+        return tl::unexpected(simfil::Error{
+            simfil::Error::InvalidArguments,
+            "pointSeries is valid only for shapepoint-attribute channels."});
+    if (pointSeries_) {
+        for (auto const* selector :
+             {&pointSeries_->attributeType_,
+              &pointSeries_->attributeLayerType_,
+              &pointSeries_->field_})
+            if (*selector && (*selector)->empty())
+                return tl::unexpected(simfil::Error{
+                    simfil::Error::InvalidArguments,
+                    "An explicit pointSeries selector must not be empty."});
+        try {
+            for (auto const* pattern :
+                 {&pointSeries_->attributeType_, &pointSeries_->attributeLayerType_})
+                if (*pattern)
+                    (void)std::regex(**pattern);
+        }
+        catch (std::regex_error const& error) {
+            return tl::unexpected(simfil::Error{
+                simfil::Error::InvalidArguments,
+                fmt::format("Invalid pointSeries attribute selector: {}", error.what())});
+        }
+    }
+    if (isShapePoint() && rewrite_) {
         return tl::unexpected(simfil::Error{
             simfil::Error::InvalidArguments,
             fmt::format(
@@ -1028,6 +1055,72 @@ private:
         bool exact_ = false;
     };
 
+    /** One source pass uses one frozen schema. Reuse the same binding decision for
+     * every host with the same type and geometry instead of walking declarations per host. */
+    struct SampleBindings
+    {
+        using Site = std::pair<std::string_view, std::string_view>;
+        using Selection = std::map<Site, std::string_view>;
+        using Key = std::tuple<std::string_view, GeomType, std::optional<std::string_view>>;
+        std::optional<std::regex> layer, name;
+        std::map<Key, Selection> cache;
+
+        explicit SampleBindings(std::optional<FeatureLayerPointSeriesOptions> const& options)
+        {
+            if (options && options->attributeLayerType_)
+                layer.emplace(*options->attributeLayerType_);
+            if (options && options->attributeType_)
+                name.emplace(*options->attributeType_);
+        }
+
+        Selection const& resolve(
+            FeatureLayerFilterChannel const& definition,
+            LayerSchema const& schema,
+            std::string_view feature,
+            Geometry const& geometry,
+            Issues& issues)
+        {
+            auto [slot, inserted] =
+                cache.try_emplace(Key{feature, geometry.geomType(), geometry.name()});
+            if (!inserted)
+                return slot->second;
+            std::map<Site, std::set<std::string_view>> choices;
+            for (auto const& decl : schema.pointSeries()) {
+                if (decl.featureType_ != feature || decl.geometryType_ != geometry.geomType() ||
+                    (decl.geometryName_ && decl.geometryName_ != geometry.name()) ||
+                    (layer && !std::regex_match(decl.attributeLayer_, *layer)) ||
+                    (name && !std::regex_match(decl.attribute_, *name)))
+                    continue;
+                for (auto const& field : decl.fields_)
+                    if (!definition.pointSeries_ || !definition.pointSeries_->field_ ||
+                        *definition.pointSeries_->field_ == field.name_)
+                        choices[{decl.attributeLayer_, decl.attribute_}].insert(field.name_);
+            }
+            for (auto const& [site, names] : choices) {
+                if (names.size() == 1) {
+                    slot->second.emplace(site, *names.begin());
+                    continue;
+                }
+                std::string list;
+                for (auto field : names) {
+                    if (!list.empty())
+                        list += ", ";
+                    list += field;
+                }
+                issues.add(
+                    definition.channelId_,
+                    "pointSeries.field",
+                    Scope::ShapePoint,
+                    fmt::format(
+                        "Select a pointSeries.field for {}/{}: {}",
+                        site.first,
+                        site.second,
+                        list));
+            }
+            return slot->second;
+        }
+    };
+
     /** Mutable state for one normalized channel during a source-tile pass. */
     struct Channel
     {
@@ -1037,6 +1130,7 @@ private:
         std::set<std::string> featureTypes_;
         bool filterCompilationFailed_ = false;
         bool active_ = true;
+
         std::vector<FeatureCandidate> featureCandidates_;
         std::vector<AttributeCandidate> attributeCandidates_;
         std::vector<FeatureLayerPointGroupMember> pointGroupMembers_;
@@ -1045,6 +1139,7 @@ private:
         // Shape rows are emitted as each vertex is visited. A predicate compiled
         // against one feature type can fail even when another type is valid.
         std::set<std::pair<Scope, ExpressionEvaluator::SchemaKey>> rejectedPointFilterSchemas_;
+        std::unique_ptr<SampleBindings> sampleBindings_;
     };
 
     using FeatureIdCacheKey = std::pair<simfil::Model const*, uint32_t>;
@@ -1189,7 +1284,7 @@ void FeatureLayerFilterRequest::SourceEvaluation::rejectFilterCandidate(
             failure.error_.message),
         occurrences);
     if (failure.compilation_) {
-        if (channel.definition_.scope_ == FeatureLayerFilterScope::ShapePoint) {
+        if (channel.definition_.isShapePoint()) {
             channel.rejectedPointFilterSchemas_.emplace(scope, rootSchema);
             return;
         }
@@ -2087,6 +2182,10 @@ void FeatureLayerFilterRequest::SourceEvaluation::prepare()
             normalizationFailed,
             activeChannels[channels_.size()],
         });
+        auto& channel = channels_.back();
+        if (channel.definition_.scope_ == FeatureLayerFilterScope::ShapePointAttribute)
+            channel.sampleBindings_ =
+                std::make_unique<SampleBindings>(channel.definition_.pointSeries_);
     }
 }
 
@@ -2194,7 +2293,7 @@ void FeatureLayerFilterRequest::SourceEvaluation::scanFeature(
             continue;
         }
 
-        if (channel.definition_.scope_ == FeatureLayerFilterScope::ShapePoint) {
+        if (channel.definition_.isShapePoint()) {
             scanShapePoints(
                 feature,
                 *featureContext,
@@ -2223,6 +2322,7 @@ void FeatureLayerFilterRequest::SourceEvaluation::scanShapePoints(
 
     auto const& definition = channel.definition_;
     std::optional<simfil::SchemaType> pointSchema;
+    bool const bySample = definition.scope_ == FeatureLayerFilterScope::ShapePointAttribute;
     bool terminalOnly = false;
     std::optional<TileSubsetChannel::ShapePointHost> host;
     uint32_t ordinal = 0;
@@ -2246,7 +2346,8 @@ void FeatureLayerFilterRequest::SourceEvaluation::scanShapePoints(
             auto const count = range->size();
             if (!count)
                 return true;
-            if (!pointSchema && (definition.entryFilter_ || !definition.entryFields_.empty())) {
+            if (!bySample && !pointSchema &&
+                (definition.entryFilter_ || !definition.entryFields_.empty())) {
                 // Bind against the same host-qualified root used by queryContext().
                 // An empty root is valid for a V7 source. Empty geometries never compile.
                 pointSchema = sourceLayer_.layerSchema()->shapePointQueryType(feature->typeId());
@@ -2264,6 +2365,19 @@ void FeatureLayerFilterRequest::SourceEvaluation::scanShapePoints(
             }
             if (terminalOnly && cancellation_.boundary())
                 return false;
+            // Resolve a field per named use on the admitted geometry. An unrelated or
+            // ambiguous use cannot manufacture a row or hide another valid binding.
+            SampleBindings::Selection const* selected = nullptr;
+            if (bySample) {
+                auto schema = sourceLayer_.layerSchema();
+                if (!schema)
+                    return true;
+                selected =
+                    &channel.sampleBindings_
+                         ->resolve(definition, *schema, feature->typeId(), *geometry, issues_);
+                if (selected->empty())
+                    return true;
+            }
             std::optional<TileSubsetChannel::ShapePointGeometry> geometryRecord;
             for (uint32_t index = terminalOnly ? count - 1 : 0; index < count; ++index) {
                 if (cancellation_.periodic())
@@ -2271,87 +2385,134 @@ void FeatureLayerFilterRequest::SourceEvaluation::scanShapePoints(
                 auto point = range->at(index);
                 if (!point)
                     return false;
-                simfil::ModelNode::Ptr root;
-                if (pointSchema)
-                    root = evaluator_->context(*point->queryContext());
-                ExpressionEvaluator::ValueCache pointEvaluations;
-                if (definition.entryFilter_) {
-                    auto match = evaluator_->filter(
-                        definition.entryFilter_,
-                        *root,
-                        *pointSchema,
-                        collectEntryFilterDiagnostics_ ? &diagnostics_ : nullptr,
-                        &pointEvaluations,
-                        terminalOnly ? count : 1);
-                    if (!match) {
-                        rejectFilterCandidate(
-                            channel,
+                auto emit =
+                    [&](simfil::ModelNode::Ptr const& root,
+                        simfil::SchemaType const& schema,
+                        std::optional<ShapePointSampleLocator> const& locator)
+                {
+                    if (bySample &&
+                        channel.rejectedPointFilterSchemas_.contains({Scope::ShapePoint, schema}))
+                        return true;
+                    ExpressionEvaluator::ValueCache pointEvaluations;
+                    if (definition.entryFilter_) {
+                        auto match = evaluator_->filter(
                             definition.entryFilter_,
-                            Scope::ShapePoint,
-                            match.error(),
-                            *pointSchema,
-                            terminalOnly && !match.error().compilation_ ? count : 1);
-                        if (match.error().compilation_)
-                            return false;
-                        continue;
+                            *root,
+                            schema,
+                            collectEntryFilterDiagnostics_ ? &diagnostics_ : nullptr,
+                            &pointEvaluations,
+                            terminalOnly ? count : 1);
+                        if (!match) {
+                            rejectFilterCandidate(
+                                channel,
+                                definition.entryFilter_,
+                                Scope::ShapePoint,
+                                match.error(),
+                                schema,
+                                terminalOnly && !match.error().compilation_ ? count : 1);
+                            return bySample || !match.error().compilation_;
+                        }
+                        if (!*match)
+                            return true;
                     }
-                    if (!*match)
-                        continue;
-                }
 
-                // A filtered-out geometry costs no output record. All retained geometries
-                // for this host share the same feature ID and ordered feature projections.
-                if (!host) {
+                    // A filtered-out geometry costs no output record. All retained geometries
+                    // for this host share the same feature ID and ordered feature projections.
+                    if (!host) {
+                        auto projection = evaluator_->fields(
+                            definition.channelId_,
+                            featureContext,
+                            featureSchema,
+                            definition.featureFields_,
+                            Scope::Feature,
+                            issues_,
+                            &featureEvaluations);
+                        auto slots = projection.materialize(
+                            *resultLayer_,
+                            definition.channelId_,
+                            definition.featureFields_,
+                            Scope::Feature,
+                            issues_);
+                        host = channel.output_->newShapePointHost(
+                            copyFeatureId(feature->id(), featureIds_),
+                            slots,
+                            projection.errors_);
+                    }
+                    if (!geometryRecord) {
+                        geometryRecord = channel.output_->newShapePointGeometry(
+                            *host,
+                            sourceOrdinal,
+                            geometry->geomType(),
+                            geometry->name());
+                    }
+                    if (definition.entryFields_.empty()) {
+                        channel.output_->newShapePointEntry(
+                            *geometryRecord,
+                            index,
+                            point->position(),
+                            {},
+                            {},
+                            locator);
+                        return true;
+                    }
                     auto projection = evaluator_->fields(
                         definition.channelId_,
-                        featureContext,
-                        featureSchema,
-                        definition.featureFields_,
-                        Scope::Feature,
+                        *root,
+                        schema,
+                        definition.entryFields_,
+                        Scope::ShapePoint,
                         issues_,
-                        &featureEvaluations);
+                        &pointEvaluations);
                     auto slots = projection.materialize(
                         *resultLayer_,
                         definition.channelId_,
-                        definition.featureFields_,
-                        Scope::Feature,
+                        definition.entryFields_,
+                        Scope::ShapePoint,
                         issues_);
-                    host = channel.output_->newShapePointHost(
-                        copyFeatureId(feature->id(), featureIds_),
+                    channel.output_->newShapePointEntry(
+                        *geometryRecord,
+                        index,
+                        point->position(),
                         slots,
-                        projection.errors_);
+                        projection.errors_,
+                        locator);
+                    return true;
+                };
+                if (bySample) {
+                    if (!point->forEachSample(
+                            [&](ShapePointView::Sample const& sample)
+                            {
+                                if (cancellation_.periodic())
+                                    return false;
+                                if (!sample.context_)
+                                    return emit({}, {}, sample.locator_);
+                                auto root = evaluator_->context(*sample.context_);
+                                return emit(root, sample.context_->schemaType(), sample.locator_);
+                            },
+                            [&](auto layer, auto name, auto field)
+                            {
+                                auto site = selected->find({layer, name});
+                                return site != selected->end() && site->second == field;
+                            },
+                            [&](auto layer, auto name, auto field, PointQueryError const& error)
+                            {
+                                issues_.add(
+                                    definition.channelId_,
+                                    fmt::format("{}/{}.{}", layer, name, field),
+                                    Scope::ShapePoint,
+                                    error.what());
+                            },
+                            definition.entryFilter_.has_value() ||
+                                !definition.entryFields_.empty()))
+                        return false;
                 }
-                if (!geometryRecord) {
-                    geometryRecord = channel.output_->newShapePointGeometry(
-                        *host,
-                        sourceOrdinal,
-                        geometry->geomType(),
-                        geometry->name());
+                else {
+                    auto root = pointSchema ?
+                        evaluator_->context(*point->queryContext()) :
+                        simfil::ModelNode::Ptr{};
+                    if (!emit(root, pointSchema.value_or(simfil::SchemaType{}), {}))
+                        return false;
                 }
-                if (definition.entryFields_.empty()) {
-                    channel.output_->newShapePointEntry(*geometryRecord, index, point->position());
-                    continue;
-                }
-                auto projection = evaluator_->fields(
-                    definition.channelId_,
-                    *root,
-                    *pointSchema,
-                    definition.entryFields_,
-                    Scope::ShapePoint,
-                    issues_,
-                    &pointEvaluations);
-                auto slots = projection.materialize(
-                    *resultLayer_,
-                    definition.channelId_,
-                    definition.entryFields_,
-                    Scope::ShapePoint,
-                    issues_);
-                channel.output_->newShapePointEntry(
-                    *geometryRecord,
-                    index,
-                    point->position(),
-                    slots,
-                    projection.errors_);
             }
             return true;
         });

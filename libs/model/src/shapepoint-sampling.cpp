@@ -372,6 +372,10 @@ Node SeriesReader::explain(Sample const& sample, PointSeries::Field const& field
                 add("alternative", Context::scalar(key));
         },
         sample.alternative);
+    if (decl_.occurrenceContinuations_ && sample.contributors.size() == 1) {
+        if (auto id = occurrence_->pointSeriesContinuation(sample.contributors.front().first))
+            add("continuation", Context::scalar(std::move(*id)));
+    }
     std::vector<Node> contributors;
     for (auto [i, weight] : sample.contributors) {
         auto path = index_.path;

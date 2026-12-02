@@ -569,6 +569,7 @@ consumer tests. With native tests enabled, regenerate it in a local directory.
 ```sh
 cmake --build build --target generate-shape-point-fixture
 build/bin/generate-shape-point-fixture build/shape-point-fixture
+build/bin/generate-shape-point-fixture build/shape-point-samples --samples
 ```
 
 `catalog.json` describes the source. `schema.bin` holds the MapSchema artifact

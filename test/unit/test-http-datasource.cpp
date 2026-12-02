@@ -51,6 +51,8 @@
 
 #include "nlohmann/json.hpp"
 
+#include "../../libs/http-service/src/tiles-request-json.h"
+#include "shape-point-lane-fixture.h"
 #include "test-http-service-fixture.h"
 #include "utility.h"
 
@@ -1013,6 +1015,105 @@ TEST_CASE("Interactive aggregate status is sampled when sent", "[HttpDataSource]
     CHECK(client.receivedTileCount() == 2);
     client.stop();
     service.remove(source);
+}
+
+TEST_CASE(
+    "HTTP and interactive filters carry individual point sample locators",
+    "[HttpDataSource][point-samples]")
+{
+    class SampleSource final : public DataSource
+    {
+    public:
+        SampleSource()
+        {
+            auto fixture = test::shapePointLane(true);
+            catalog.mapId_ = "SampleFilterTransport";
+            catalog.stringPoolId_ = "sample-transport";
+            catalog.layers_.emplace("Lane", fixture->layerInfo());
+            catalog.setMapSchema(fixture->layerInfo()->schemaOwner());
+        }
+        DataSourceInfo info() override { return catalog; }
+        void fill(PartitionFeatureLayer::Ptr const& out) override
+        {
+            test::fillShapePointLane(out, true);
+        }
+        void fill(PartitionSourceDataLayer::Ptr const&) override
+        {
+            throw std::logic_error("Not a source-data fixture");
+        }
+        DataSourceInfo catalog;
+    };
+    auto& service = test::httpService();
+    auto source = std::make_shared<SampleSource>();
+    service.add(source);
+    auto unregister = [&](SampleSource*)
+    {
+        service.remove(source);
+    };
+    std::unique_ptr<SampleSource, decltype(unregister)> guard(source.get(), unregister);
+
+    using Json = nlohmann::json;
+    auto layer = source->catalog.getLayer("Lane");
+    Json binding{
+        {"attributeType", "CURV.*"},
+        {"attributeLayerType", "LaneAdasLayerWithGeo"},
+        {"field", "curvature"}};
+    Json request = {
+        {"channels",
+         {{{"channelId", "samples"},
+           {"scope", "shapepoint-attribute"},
+           {"geometryName", "ADAS"},
+           {"pointSeries", binding},
+           {"entryFilter", "$candidateIndex == 1"},
+           {"entryFields", {"$sample.value", "$sample.contributors.*.recordIndex", "$heading"}}}}},
+        {"requests",
+         {{{"mapId", source->catalog.mapId_}, {"layerId", "Lane"}, {"tileIds", {545555028}}}}},
+        {"responseType", "binary"}};
+    auto parsed = detail::parseRestFilterEnvelopeJson(request);
+    CHECK(detail::filterRequestToJson(parsed).at("channels").at(0).at("pointSeries") == binding);
+    auto invalid = request;
+    invalid["channels"][0]["pointSeries"]["field"] = Json::array({"curvature"});
+    CHECK_THROWS(detail::parseRestFilterEnvelopeJson(invalid));
+    invalid = request;
+    invalid["channels"][0]["scope"] = "shapepoint";
+    CHECK_THROWS(detail::parseRestFilterEnvelopeJson(invalid));
+
+    SyncHttpClient http("127.0.0.1", service.port());
+    auto [status, response] = http.postJson("/filter", request.dump());
+    REQUIRE(status == drogon::ReqResult::Ok);
+    REQUIRE(response);
+    REQUIRE(response->statusCode() == drogon::k200OK);
+    PartitionSubsetLayer::Ptr rest;
+    TileLayerStream::Reader reader(
+        [&](auto const&, auto const&) { return layer; },
+        [&](auto&& partition)
+        { rest = std::dynamic_pointer_cast<PartitionSubsetLayer>(partition); });
+    reader.read(std::string(response->body()));
+    REQUIRE(rest);
+    INFO(rest->toJson().dump());
+    REQUIRE(rest->issues().empty());
+    REQUIRE(rest->at(0)->shapePointEntryCount() == 1);
+    auto row = rest->at(0)->shapePointEntryAt(0);
+    CHECK(row->geometryOrdinal() == 1);
+    CHECK(row->pointIndex() == 1);
+    REQUIRE(row->sampleLocator());
+    CHECK(*row->sampleLocator() == ShapePointSampleLocator{0, "curvature", 1});
+    CHECK(row->values()->toJson().at(1) == Json::array({1}));
+
+    request.erase("responseType");
+    request["filterId"] = "sample-parity";
+    request["generation"] = 1;
+    WsTilesClient client(service.port(), layer, false);
+    REQUIRE(client.connect(false));
+    REQUIRE(client.connection());
+    client.connection()->send(request.dump(), drogon::WebSocketMessageType::Text);
+    REQUIRE(client.waitForDone(std::chrono::seconds(10)));
+    REQUIRE(client.error().empty());
+    auto interactive = client.lastSubset();
+    client.stop();
+    REQUIRE(interactive);
+    CHECK(interactive->at(0)->toJson() == rest->at(0)->toJson());
+    CHECK(interactive->dependencies() == rest->dependencies());
 }
 
 TEST_CASE("HttpDataSource", "[HttpDataSource]")

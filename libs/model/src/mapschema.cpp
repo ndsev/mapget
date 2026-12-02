@@ -1413,6 +1413,8 @@ void MapSchema::Impl::pointValue(S& s, T& value, size_t& memory)
             [&](std::string_view key, auto& member)
             {
                 if constexpr (std::is_same_v<T, PointSeries>) {
+                    if (key == "occurrenceContinuations" && wireVersion < ContinuationVersion)
+                        return;
                     // V8/V9 recorded a destination, not a producer-defined tag.
                     // Only the disabled value has a lossless interpretation.
                     if (wireVersion < TaggedPointVersion && key == "markerTag") {
@@ -1721,7 +1723,7 @@ MapSchema::read(std::span<uint8_t const> bytes, std::string_view expectedId, siz
     s.value4b(magic);
     s.value4b(version);
     if (magic != 0x4843534d || version < Impl::LegacyCodecVersion ||
-        version > Impl::TaggedPointVersion)
+        version > Impl::ContinuationVersion)
         throw std::invalid_argument("Unsupported MapSchema binary format.");
     std::string identity, payload;
     size_t memory = bytes.size();

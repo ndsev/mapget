@@ -83,6 +83,8 @@ public:
      * resolvable declarations. Restricted feature clones carry these as model fields. */
     void setPointSeriesBranch(uint32_t referencedBranch);
     void setPointSeriesGeometry(uint32_t geometryOrdinal);
+    void setPointSeriesContinuation(uint32_t recordIndex, std::string_view canonicalFeatureId);
+    [[nodiscard]] std::optional<std::string> pointSeriesContinuation(uint32_t recordIndex) const;
     [[nodiscard]] std::optional<uint32_t> pointSeriesBranch() const;
     [[nodiscard]] std::optional<uint32_t> pointSeriesGeometry() const;
 

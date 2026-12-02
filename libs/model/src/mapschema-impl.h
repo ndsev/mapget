@@ -35,6 +35,7 @@ struct MapSchema::Impl
     static constexpr uint32_t LegacyCodecVersion = 7;
     static constexpr uint32_t ExpandedPointVersion = 8;
     static constexpr uint32_t TaggedPointVersion = 10;
+    static constexpr uint32_t ContinuationVersion = 11;
     static constexpr uint32_t PointQueryFlag = 16;
     static constexpr size_t MaxEdges = 4 * 1024 * 1024;
     static constexpr size_t GlobalLayer = std::numeric_limits<size_t>::max();
@@ -228,7 +229,13 @@ struct MapSchema::Impl
     mutable std::mutex pointQueryMutex;
     mutable std::map<std::pair<size_t, StringId>, std::shared_ptr<PointViewSlot>> pointViews;
     TypeId pointResultAny = 0;
-    simfil::SchemaType pointQueryType(LayerSchema const&, std::string_view feature) const;
+    simfil::SchemaType pointQueryType(
+        LayerSchema const&,
+        std::string_view feature,
+        bool samples = false,
+        std::string_view group = {},
+        std::string_view attr = {},
+        std::string_view field = {}) const;
     void accountPointViews(MemoryUsageBreakdown& memory, nlohmann::json* counts = nullptr) const;
     uint32_t wireVersion = LegacyCodecVersion;
     bool pointsPrepared = false;

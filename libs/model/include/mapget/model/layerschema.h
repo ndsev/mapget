@@ -237,6 +237,13 @@ public:
      * namespace; do not resolve its numeric ID against the datasource MapSchema.
      * Unknown features, unfinished graphs and pre-point artifacts return an empty view. */
     [[nodiscard]] simfil::SchemaType shapePointQueryType(std::string_view featureType) const;
+    /** Retained candidate-context type; omit the three selectors for the editor's aggregate root.
+     * An unknown host or binding has no candidate type. */
+    [[nodiscard]] simfil::SchemaType shapePointAttributeQueryType(
+        std::string_view featureType,
+        std::string_view layer = {},
+        std::string_view attribute = {},
+        std::string_view field = {}) const;
 
     /** Test this layer's production membership, independently of map-wide identity lookup. */
     [[nodiscard]] bool producesFeatureType(std::string_view name) const;

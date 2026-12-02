@@ -29,23 +29,46 @@ void writeModel(std::filesystem::path const& directory, char const* name, Model&
 }
 
 /** Use production model/stream writers and the same feature restriction as POST /tiles. */
-void generate(std::filesystem::path const& directory)
+void generate(std::filesystem::path const& directory, bool samples)
 {
     using namespace mapget;
     std::filesystem::create_directories(directory);
-    auto source = test::shapePointLane();
+    auto source = test::shapePointLane(samples);
     auto schema = source->layerInfo()->schemaOwner();
-    auto result = test::shapePointLaneRequest().filter(*source);
+    auto request = test::shapePointLaneRequest();
+    if (samples) {
+        auto& channel = request.channels_.at(0);
+        channel.scope_ = FeatureLayerFilterScope::ShapePointAttribute;
+        channel.pointSeries_ =
+            FeatureLayerPointSeriesOptions{"CURVATURE", "LaneAdasLayerWithGeo", "curvature"};
+        channel.entryFields_ =
+            {"$sample.value", "$candidateIndex", "$sample.contributors.*.recordIndex"};
+    }
+    auto result = request.filter(*source);
     if (!result)
         throw std::runtime_error(result.error().message);
     auto subset = *result;
     auto row = subset->at(0)->shapePointEntryAt(0);
-    if (!row || subset->at(0)->shapePointEntryCount() != 1 || !row->valueErrors().empty() ||
+    auto const count = subset->at(0)->shapePointEntryCount();
+    if (samples) {
+        if (count != 2)
+            throw std::runtime_error(
+                "Expected two independent equal readings: " + subset->toJson().dump());
+        for (uint32_t i = 0; i < count; ++i) {
+            auto entry = subset->at(0)->shapePointEntryAt(i);
+            if (!entry->sameVertex(*row) ||
+                entry->sampleLocator() != ShapePointSampleLocator{0, "curvature", i} ||
+                !entry->valueErrors().empty() ||
+                entry->values()->toJson() != nlohmann::json{{-0.15296}, {i}, {i}})
+                throw std::runtime_error(
+                    "Invalid candidate identity or projection: " + entry->toJson().dump());
+        }
+    }
+    else if (
+        !row || count != 1 || !row->valueErrors().empty() ||
         row->values()->toJson() != R"([[-0.15296],[null]])"_json)
-    {
         throw std::runtime_error(
             "Native lane projections disagree with the golden values: " + subset->toJson().dump());
-    }
     std::array ids{row->featureId()->toString()};
     auto selected = cloneInspectionFeatures(source, ids);
     auto const* dependency = subset->localSourceDependency();
@@ -99,18 +122,27 @@ void generate(std::filesystem::path const& directory)
         {"raw", 7},
         {"unit", "m^-1"},
     };
+    if (samples) {
+        expected["rows"] = nlohmann::json::array();
+        subset->at(0)->forEachShapePointEntry(
+            [&](auto const& entry)
+            {
+                expected["rows"].push_back(entry->toJson());
+                return true;
+            });
+    }
     openOutput(directory, "expected.json") << expected.dump(2) << '\n';
 }
 }  // namespace
 
 int main(int argc, char** argv)
 {
-    if (argc != 2) {
-        std::cerr << "Usage: generate-shape-point-fixture OUTPUT-DIRECTORY\n";
+    if (argc < 2 || argc > 3 || (argc == 3 && std::string_view(argv[2]) != "--samples")) {
+        std::cerr << "Usage: generate-shape-point-fixture OUTPUT-DIRECTORY [--samples]\n";
         return 2;
     }
     try {
-        generate(argv[1]);
+        generate(argv[1], argc == 3);
     }
     catch (std::exception const& error) {
         std::cerr << error.what() << '\n';

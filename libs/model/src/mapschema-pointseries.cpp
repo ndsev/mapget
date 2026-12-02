@@ -92,7 +92,15 @@ Json exportMember(T const& value)
         auto result = Json::object();
         point_schema::members(
             value,
-            [&](auto key, auto const& member) { result[key] = exportMember(member); });
+            [&](std::string_view key, auto const& member)
+            {
+                if constexpr (
+                    std::is_same_v<T, PointSeries> &&
+                    std::is_same_v<std::decay_t<decltype(member)>, bool>)
+                    if (key == "occurrenceContinuations" && !member)
+                        return;  // Keep the interchange projection stable for older declarations.
+                result[key] = exportMember(member);
+            });
         return result;
     }
 }
@@ -345,6 +353,15 @@ PointSeries::Codec const* LayerSchema::pointCodec(std::string_view name) const
 simfil::SchemaType LayerSchema::shapePointQueryType(std::string_view feature) const
 {
     return mapSchema()->schema_->pointQueryType(*this, feature);
+}
+
+simfil::SchemaType LayerSchema::shapePointAttributeQueryType(
+    std::string_view feature,
+    std::string_view layer,
+    std::string_view attribute,
+    std::string_view field) const
+{
+    return mapSchema()->schema_->pointQueryType(*this, feature, true, layer, attribute, field);
 }
 
 Json MapSchema::Impl::pointDeclarationsJson(size_t index) const
@@ -928,6 +945,8 @@ class MapSchema::Impl::PointBuilder
                     {"lower", number_},
                     {"upper", number_},
                     {"unit", string_}};
+                if (series->occurrenceContinuations_)
+                    candidate["continuation"] = string_;
                 if (!out.alternative.empty())
                     candidate["alternative"].types = raw(std::move(out.alternative));
                 auto value = node(sampleKey, Kind::Object, std::move(candidate));
@@ -979,7 +998,11 @@ class MapSchema::Impl::PointBuilder
         // These are procedural members (or occurrence routing hints), not ordinary
         // stored payload members. Named lookup still delegates to the raw Attribute.
         for (auto name :
-             {"validity", "_sourceData", "_mapgetPointSeriesBranch", "_mapgetPointSeriesGeometry"})
+             {"validity",
+              "_sourceData",
+              "_mapgetPointSeriesBranch",
+              "_mapgetPointSeriesGeometry",
+              "_mapgetPointSeriesContinuations"})
             hide(name);
         // V8 expanded roots hid this spelling even when it was only a producer payload field.
         if (verify_ && graph_.wireVersion == ExpandedPointVersion)
@@ -1258,6 +1281,61 @@ public:
         };
         contextField("$heading", angle);
         contextField("$pointCount", count);
+        // Candidate views inherit the point root without duplicating its graph.
+        // The editor sees every applicable arm; runtime uses the one actual binding.
+        auto contextRoot = [&]
+        {
+            auto id = view->addSchema(Kind::Object);
+            view->bindResult(id, "", graph_.pointResultAny);
+            view->setBaseSchema(id, root);
+            return id;
+        };
+        auto overlayEdge = [&](TypeId parent, std::string_view key, TypeId target)
+        {
+            view->addFieldSchema(parent, key, target);
+            view->setFieldRole(parent, key, Role::Context);
+            view->setFieldRequired(parent, key, true);
+        };
+        auto attributes = view->schemaType(root).field("$attributes").type();
+        std::set<TypeId> generalCandidates, generalOccurrences;
+        for (auto const& series : layer.pointSeries()) {
+            if (series.featureType_ != name)
+                continue;
+            auto occurrence =
+                attributes.field(series.attributeLayer_)
+                    .type()
+                    .field(series.attribute_)
+                    .type()
+                    .itemType();
+            auto samples = occurrence.field("$samples").type();
+            for (auto const& field : series.fields_) {
+                auto candidate = samples.field(field.name_).type().itemType();
+                if (!candidate || !occurrence)
+                    invalid("missing contextual sample type for " + field.name_);
+                auto [site, inserted] = view->sampleSites_.try_emplace(PointQueryPool::SampleSite{
+                    series.attributeLayer_,
+                    series.attribute_,
+                    field.name_});
+                if (!inserted)
+                    continue;  // Multiple geometry declarations can expose one named site.
+                if (!view->sampleRoot_)
+                    view->sampleRoot_ = contextRoot();
+                auto exact = site->second = contextRoot();
+                for (auto id : {exact, view->sampleRoot_}) {
+                    if (id == exact || generalCandidates.insert(candidate.id()).second)
+                        overlayEdge(id, "$sample", candidate.id());
+                    if (id == exact || generalOccurrences.insert(occurrence.id()).second)
+                        overlayEdge(id, "$attribute", occurrence.id());
+                    if (id == exact || view->sampleSites_.size() == 1) {
+                        auto text = occurrence.field("$name").type().id();
+                        for (auto key : {"$name", "$layer", "$fieldName"})
+                            overlayEdge(id, key, text);
+                        for (auto key : {"$attributeIndex", "$candidateIndex"})
+                            overlayEdge(id, key, count);
+                    }
+                }
+            }
+        }
         view->publish(root, childKey(childKey("point", layer.name()), name));
         return view;
     }
@@ -1356,12 +1434,21 @@ public:
         if (used_.size() != generated_.size())
             invalid("orphan generated type");
         bool hasPoints = !used_.empty() || !graph_.pointDeclarations.empty();
+        bool hasContinuations = std::ranges::any_of(
+            graph_.pointDeclarations,
+            [](auto const& entry) {
+                return std::ranges::any_of(
+                    entry.second.series,
+                    &PointSeries::occurrenceContinuations_);
+            });
         if (verify_) {
-            if (!hasPoints)
+            if (!hasPoints || (graph_.wireVersion == ContinuationVersion && !hasContinuations))
                 invalid("noncanonical point artifact version");
         }
         else
-            graph_.wireVersion = hasPoints ? TaggedPointVersion : LegacyCodecVersion;
+            graph_.wireVersion = hasContinuations ? ContinuationVersion :
+                hasPoints                         ? TaggedPointVersion :
+                                                    LegacyCodecVersion;
     }
 };
 
@@ -1405,8 +1492,13 @@ private:
     std::shared_ptr<PointQueryPool> warm_;
 };
 
-simfil::SchemaType
-MapSchema::Impl::pointQueryType(LayerSchema const& layer, std::string_view feature) const
+simfil::SchemaType MapSchema::Impl::pointQueryType(
+    LayerSchema const& layer,
+    std::string_view feature,
+    bool samples,
+    std::string_view group,
+    std::string_view attr,
+    std::string_view field) const
 {
     if (!frozen || wireVersion == LegacyCodecVersion || !layer.producesFeatureType(feature))
         return {};
@@ -1433,7 +1525,15 @@ MapSchema::Impl::pointQueryType(LayerSchema const& layer, std::string_view featu
         }
     }
     PointViewSlot::touch(slot, view);
-    return view->schemaType(view->root_).retain();
+    if (!samples)
+        return view->schemaType(view->root_).retain();
+    if (field.empty())
+        return view->schemaType(view->sampleRoot_).retain();
+    auto found =
+        view->sampleSites_.find({std::string(group), std::string(attr), std::string(field)});
+    return found == view->sampleSites_.end() ?
+        simfil::SchemaType{} :
+        view->schemaType(found->second).retain();
 }
 
 simfil::SchemaType MapSchema::pointResultType(simfil::SchemaType const& type) const

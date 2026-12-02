@@ -15,9 +15,10 @@
 #include "featureid.h"
 #include "featuremodellayer.h"
 #include "geometry.h"
-#include "validity-data.h"
+#include "shapepoint.h"
 #include "simfil/diagnostics.h"
 #include "simfil/environment.h"
+#include "validity-data.h"
 
 namespace mapget
 {
@@ -244,6 +245,14 @@ public:
     [[nodiscard]] GeomType sourceGeometryType() const;
     [[nodiscard]] std::optional<std::string> geometryName() const;
     [[nodiscard]] uint32_t pointIndex() const;
+    struct SampleData
+    {
+        MODEL_COLUMN_TYPE(16);
+        uint32_t row_, attributeIndex_, candidateIndex_;
+        simfil::StringId field_;
+        uint16_t reserved_ = 0;
+    };
+    [[nodiscard]] std::optional<ShapePointSampleLocator> sampleLocator() const;
     /** Compare original vertex identity within this subset, without decoding coordinates or
      * locators. */
     [[nodiscard]] bool sameVertex(ShapePointEntry const& other) const;
@@ -573,7 +582,8 @@ public:
         uint32_t pointIndex,
         Point const& position,
         std::span<simfil::ModelNode::Ptr const> values = {},
-        std::span<ProjectedValueError const> valueErrors = {});
+        std::span<ProjectedValueError const> valueErrors = {},
+        std::optional<ShapePointSampleLocator> const& sample = {});
 
     bool forEachShapePointEntry(
         std::function<bool(model_ptr<ShapePointEntry> const&)> const& callback) const;
@@ -911,6 +921,7 @@ private:
         shapePointGeometries_;
     simfil::ModelColumn<ShapePointEntry::Data, simfil::detail::ColumnPageSize / 2>
         shapePointEntries_;
+    simfil::ModelColumn<ShapePointEntry::SampleData> shapePointSamples_;
     simfil::ModelColumn<FilterTrace::Data, simfil::detail::ColumnPageSize / 2> traces_;
 };
 

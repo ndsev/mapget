@@ -328,6 +328,12 @@ void FilterRequestExecution::RelationTargetTileState::addMemoryUsage(MemoryUsage
         if (channel.geometryName_) {
             usage.add("filter-channel-strings", stringMemoryUsage(*channel.geometryName_));
         }
+        if (auto const& binding = channel.pointSeries_) {
+            for (auto const* name :
+                 {&binding->attributeLayerType_, &binding->attributeType_, &binding->field_})
+                if (*name)
+                    usage.add("filter-channel-strings", stringMemoryUsage(**name));
+        }
         if (channel.relation_ && channel.relation_->relationNamePattern_) {
             usage.add(
                 "filter-channel-strings",
@@ -2699,7 +2705,7 @@ bool detail::FilterRequestExecution::start(
     }
 
     for (auto const& channel : request->filter_.channels_) {
-        if (channel.scope_ == FeatureLayerFilterScope::ShapePoint) {
+        if (channel.isShapePoint() || channel.pointSeries_) {
             if (auto valid = channel.validateScopeOptions(); !valid)
                 return rejectStart(request, valid.error().message);
         }

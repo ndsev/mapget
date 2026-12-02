@@ -34,11 +34,11 @@ support:
   alias for JSON Lines.
 
 Binary producers and consumers must use the same major/minor stream version.
-Version 6.5.0 retains shape-point rows and their catalog provider, but carries
-no tile content fingerprint. Readers reject incompatible 6.4 frames. Deploy matching native servers,
-binary datasource clients and browser WASM together. Point-series schema
-artifacts use MapSchema codec 8. Schemas without these declarations continue
-to use codec 7. Both embed SchemaPool codec 4.
+Version 6.6 adds a sparse sample-locator column to feature subsets. Native
+services, binary datasource clients and browser WASM must agree on major/minor;
+6.5 frames are not silently reinterpreted. The new producer-level continuation
+declaration opts the affected MapSchema into codec 11; existing versioned
+artifacts do not acquire a new identity just to use the sample query scope.
 
 `/filter` JSON Lines interleaves status records with payload records. Select
 payloads by `type: "PartitionSubsetLayer"`; do not assume the first line is a
@@ -508,6 +508,7 @@ Every channel has a unique `channelId` and a request scope:
 - `attribute`: expand each admitted feature into attribute/validity contexts;
 - `relation`: traverse stored relations;
 - `shapepoint` visits each original vertex of the selected source geometries.
+- `shapepoint-attribute` visits the declared measurement candidates at those vertices; its output channel still has terminal scope `shapepoint`.
 - `auto`: normalize `entryFilter` using `LayerSchema` and select feature or
   attribute scope before constructing the result.
 
@@ -609,6 +610,36 @@ slots and per-expression errors. Filtering preserves source order, repeated
 coordinates and the indices of geometry slices. The terminal row ordinal counts
 only retained vertices. Picking or inspecting a row uses its original geometry
 and vertex ordinals on the host from the local dependency's partition and provider.
+
+### One row per measurement
+
+```json
+{
+  "channelId": "lane-curvature-readings",
+  "scope": "shapepoint-attribute",
+  "featureTypes": ["Lane"],
+  "geometryName": "ADAS",
+  "pointSeries": {"attributeLayerType": "LaneAdasLayerWithGeo", "attributeType": "CURVATURE", "field": "curvature"},
+  "entryFields": ["$sample.value", "$sample.status", "$sample.contributors.*.recordIndex", "$heading"]
+}
+```
+
+`attributeLayerType` and `attributeType` are optional full-match regular
+expressions on the declared attribute layer and name; `field` is an exact
+decoded output name. Without `field`, each matching binding must expose
+exactly one distinct output field: ambiguous bindings report the available
+names and emit no rows. A nonmatching binding, absent optional field or vertex
+with no sample emits nothing. A status-only sample still has its own row.
+
+The entry context inherits the original vertex and adds named-only `$sample`,
+`$attribute` (the occurrence), `$name`, `$layer`, `$attributeIndex`,
+`$fieldName`, and `$candidateIndex`. A returned `shapePointEntries` row adds
+`"sampleLocator":{"attributeIndex":0,"fieldName":"curvature","candidateIndex":1}`.
+The candidate index is within that occurrence and field **at that vertex
+before the entry predicate**. Two equal readings are distinct. Interpret it
+with the row's source partition, host, geometry ordinal and point index.
+Ordinary vertex rows have no locator. The HTTP and interactive transports use
+the same definition and binary output.
 
 <!-- mcp:
 title: "Filter attribute contexts"

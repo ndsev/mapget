@@ -219,7 +219,8 @@ Attribute::validityView(model_ptr<Feature> const& feature, std::string_view laye
         auto decls = schema->pointSeries(feature->typeId(), layerName, name());
         if (!decls.empty() &&
             (std::ranges::any_of(decls, [](auto const& d) { return !d.markerTag_.empty(); }) ||
-             pointSeriesBranch() || pointSeriesGeometry()))
+             pointSeriesBranch() || pointSeriesGeometry() ||
+             get(StringPool::PointSeriesContinuationsStr)))
         {
             view.state_ = std::make_shared<AttributeValidityView::State>(
                 model().resolve<Attribute>(*this),
@@ -309,8 +310,8 @@ simfil::ModelNode::Ptr AttributeValidityView::publicNode() const
         auto key = attr->keyAt(i);
         if (i == 0 && state_->stored && key == StringPool::ValidityStr)
             continue;
-        if (auto name = strings->resolve(key);
-            name == "_mapgetPointSeriesBranch" || name == "_mapgetPointSeriesGeometry")
+        if (auto name = strings->resolve(key); name == "_mapgetPointSeriesBranch" ||
+            name == "_mapgetPointSeriesGeometry" || name == "_mapgetPointSeriesContinuations")
             continue;
         fields.emplace_back(key, [attr, i] { return attr->at(i); });
     }

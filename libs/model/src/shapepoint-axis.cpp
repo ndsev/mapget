@@ -91,7 +91,7 @@ Axis::Axis(model_ptr<Feature> host, uint32_t ordinal, std::function<bool()> canc
 void Axis::check() const
 {
     if (cancelled_ && cancelled_())
-        throw PointQueryError("Shape-point evaluation cancelled.");
+        throw Cancelled{};
 }
 
 std::optional<double> Axis::headingAt(uint32_t index) const

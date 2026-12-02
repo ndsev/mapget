@@ -36,6 +36,7 @@ void memberPointers(F&& field)
         POINT_MEMBER(sampling);
         POINT_MEMBER(fields);
         POINT_MEMBER(markerTag);
+        POINT_MEMBER(occurrenceContinuations);
         POINT_MEMBER(branches);
         POINT_MEMBER(branchTarget);
         POINT_MEMBER(branchRecords);

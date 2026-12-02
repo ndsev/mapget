@@ -17,10 +17,16 @@ public:
     using Dictionary = std::shared_ptr<simfil::StringPool>;
     using Getter = std::function<Ptr()>;
     using Lookup = std::function<Ptr(Id)>;
+    using FieldStream =
+        std::function<std::optional<bool>(Id, simfil::ModelNode::IterCallback const&)>;
     using Fields = std::vector<std::pair<Id, Getter>>;
 
-    static Ptr
-    object(Dictionary strings, Fields fields, Lookup lookup = {}, simfil::SchemaType type = {});
+    static Ptr object(
+        Dictionary strings,
+        Fields fields,
+        Lookup lookup = {},
+        simfil::SchemaType type = {},
+        FieldStream stream = {});
     static Ptr array(
         Dictionary strings,
         std::vector<Ptr> elements,
@@ -58,10 +64,13 @@ private:
     struct Node;
     Dictionary strings_;
     simfil::SchemaType type_;
+    simfil::SchemaType
+        elementType_;  // Structural list of scalar field results; not a producer array.
     Fields fields_;
     std::function<uint32_t()> size_;
     std::function<Ptr(uint32_t)> at_;
     Lookup lookup_;
+    FieldStream stream_;
 };
 
 }  // namespace mapget::shape

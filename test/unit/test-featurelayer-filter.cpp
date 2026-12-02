@@ -1,3 +1,4 @@
+#include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
 
 #include <array>
@@ -886,35 +887,27 @@ TEST_CASE(
 }
 
 TEST_CASE(
-    "An ambiguous point measurement fails only its requested slot",
-    "[feature-layer-filter][shapepoint][projection]")
+    "Named projections and structural occurrence copies preserve equal physical measurements",
+    "[feature-layer-filter][shapepoint][point-samples][projection]")
 {
     auto source = test::shapePointLane(true);
     auto request = test::shapePointLaneRequest();
-    request.channels_.front().entryFields_.push_back("$pointIndex");
-    auto filtered = request.filter(*source);
-    REQUIRE(filtered);
-    auto row = (*filtered)->at(0)->shapePointEntryAt(0);
+    auto& fields = request.channels_.front().entryFields_;
+    fields.push_back("$attributes.LaneAdasLayerWithGeo.CURVATURE.*");
+    fields.push_back("$pointIndex");
+    auto result = request.filter(*source);
+    REQUIRE(result);
+    auto row = (*result)->at(0)->shapePointEntryAt(0);
     REQUIRE(row);
     INFO(row->toJson().dump());
-    REQUIRE(row->valueErrors().size() == 1);
-    CHECK(row->valueErrors()[0].expressionIndex_ == 0);
-    CHECK(row->valueErrors()[0].stage_ == "evaluation");
-    CHECK(row->values()->toJson() == R"([[],[null],[1]])"_json);
-
-    // Returning the whole occurrence defers reading the ambiguous scalar
-    // until the projected object is copied into the output layer.
-    request.channels_.front().entryFields_ = {
-        "$attributes.LaneAdasLayerWithGeo.CURVATURE.*",
-        "$pointIndex"};
-    auto deferred = request.filter(*source);
-    REQUIRE(deferred);
-    auto copied = (*deferred)->at(0)->shapePointEntryAt(0);
-    REQUIRE(copied);
-    REQUIRE(copied->valueErrors().size() == 1);
-    CHECK(copied->valueErrors()[0].expressionIndex_ == 0);
-    CHECK(copied->valueErrors()[0].stage_ == "materialization");
-    CHECK(copied->values()->toJson() == R"([[],[1]])"_json);
+    REQUIRE(row->valueErrors().empty());
+    auto slots = row->values()->toJson();
+    REQUIRE(slots.at(0).size() == 2);
+    CHECK(slots.at(0).at(0).get<double>() == Catch::Approx(-0.15296));
+    CHECK(slots.at(0).at(1) == slots.at(0).at(0));
+    CHECK(slots.at(1) == R"([null])"_json);
+    CHECK(slots.at(2).at(0).at("curvature") == slots.at(0));
+    CHECK(slots.at(3) == R"([1])"_json);
 }
 
 TEST_CASE(

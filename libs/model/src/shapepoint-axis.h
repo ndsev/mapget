@@ -18,6 +18,10 @@ class RecordIndexes;
 class Axis
 {
 public:
+    struct Cancelled final : PointQueryError
+    {
+        Cancelled() : PointQueryError("Shape-point evaluation cancelled.") {}
+    };
     using Span = std::pair<double, double>;
     Axis(model_ptr<Feature> host, uint32_t ordinal, std::function<bool()> cancelled);
     model_ptr<Feature> host_;

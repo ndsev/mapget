@@ -63,6 +63,12 @@ public:
     std::span<PointSeries const> contracts;
     std::once_flag prepared;
     std::vector<Bound> applicable;
+    struct BindingError
+    {
+        PointSeries const* declaration;
+        PointQueryError error;
+    };
+    std::vector<BindingError> bindingErrors;
 
     // Visit only participating contracts; a failed record index cannot hide
     // unrelated layers, a bare marker, or the host geometry.
@@ -73,6 +79,7 @@ public:
             [&]
             {
                 std::vector<Bound> next;
+                std::vector<BindingError> errors;
                 auto bind = [&](PointSeries const* contract)
                 {
                     auto validities = attr->validityOrNull();
@@ -107,10 +114,21 @@ public:
                 };
                 if (contracts.empty())
                     bind(nullptr);
-                else
-                    for (auto const& contract : contracts)
-                        bind(&contract);
+                else {
+                    for (auto const& contract : contracts) {
+                        try {
+                            bind(&contract);
+                        }
+                        catch (Axis::Cancelled const&) {
+                            throw;
+                        }
+                        catch (PointQueryError const& error) {
+                            errors.push_back({&contract, error});
+                        }
+                    }
+                }
                 applicable = std::move(next);
+                bindingErrors = std::move(errors);
             });
     }
 
@@ -123,9 +141,25 @@ public:
               strings_(occurrence_->axis->host_->model().strings())
         {
         }
-        bool match()
+        bool match(
+            ShapePointView::FieldSelector const& select = {},
+            ShapePointView::SampleError const& onError = {})
         {
             occurrence_->prepare();
+            for (auto const& failure : occurrence_->bindingErrors) {
+                for (auto const& field : failure.declaration->fields_) {
+                    if (select &&
+                        !select(occurrence_->layer, occurrence_->attr->name(), field.name_))
+                        continue;
+                    if (!onError)
+                        throw failure.error;
+                    onError(
+                        occurrence_->layer,
+                        occurrence_->attr->name(),
+                        field.name_,
+                        failure.error);
+                }
+            }
             for (auto const& bound : occurrence_->applicable) {
                 std::vector<Span> spans;
                 if (bound.unrestricted)
@@ -243,7 +277,66 @@ public:
                     }
                     return self->occurrence_->attr->get(id);
                 },
-                occurrence_->queryType);
+                occurrence_->queryType,
+                [self](Id id, simfil::ModelNode::IterCallback const& emit) -> std::optional<bool>
+                {
+                    if (!self->projections_.contains(id))
+                        return {};
+                    for (auto const& [_, sample] : self->read(id).results)
+                        if (sample.value && !emit(*sample.value))
+                            return false;
+                    return true;
+                });
+        }
+
+        bool visitFields(
+            ShapePointView::FieldSelector const& select,
+            ShapePointView::SampleError const& onError,
+            std::function<bool(Id, Node const&, Node const&, uint32_t)> const& visit)
+        {
+            Node occurrenceNode, sampleFields;
+            for (auto const& [id, _] : projections_) {
+                auto name = *strings_->resolve(id);
+                if (select && !select(occurrence_->layer, occurrence_->attr->name(), name))
+                    continue;
+                Node candidates;
+                try {
+                    if (!occurrenceNode) {
+                        occurrenceNode = node();
+                        sampleFields = occurrenceNode->get(StringPool::OverlaySamplesStr);
+                    }
+                    // Use the ordinary named candidate array: it owns the same typed
+                    // values, contributor records and order as $samples.<field>.
+                    candidates = sampleFields->get(id);
+                }
+                catch (Axis::Cancelled const&) {
+                    throw;
+                }
+                catch (PointQueryError const& error) {
+                    if (!onError)
+                        throw;
+                    onError(occurrence_->layer, occurrence_->attr->name(), name, error);
+                    continue;
+                }
+                for (uint32_t i = 0, count = candidates->size(); i < count; ++i) {
+                    Node candidate;
+                    try {
+                        candidate = candidates->at(i);
+                    }
+                    catch (Axis::Cancelled const&) {
+                        throw;
+                    }
+                    catch (PointQueryError const& error) {
+                        if (!onError)
+                            throw;
+                        onError(occurrence_->layer, occurrence_->attr->name(), name, error);
+                        continue;
+                    }
+                    if (!visit(id, occurrenceNode, candidate, i))
+                        return false;
+                }
+            }
+            return true;
         }
 
     private:
@@ -266,7 +359,7 @@ public:
         std::vector<uint32_t> validities_;
         bool covered_ = false;
 
-        Node project(Id id, bool explain)
+        Slot const& read(Id id)
         {
             auto& slot = projections_.at(id);
             std::call_once(
@@ -277,6 +370,11 @@ public:
                     auto output = occurrence_->queryType.field(*strings_->resolve(id)).type();
                     for (auto const& b : slot.bindings)
                         for (auto& s : b.reader->samples(point_, *b.field, b.spans)) {
+                            // An optional field absent from this record is not a candidate.
+                            // Sentinel and bounded codes, however, can carry meaning without a
+                            // value.
+                            if (!s.value && s.status.empty() && !s.lower && !s.upper)
+                                continue;
                             // An exact anchor in a linear series can return its raw integer.
                             // Its decoded measurement is still float; contributors keep the integer.
                             if (output.kind() == simfil::SchemaType::Kind::Float && s.value &&
@@ -288,17 +386,31 @@ public:
                         }
                     slot.results = std::move(next);
                 });
+            return slot;
+        }
+
+        Node project(Id id, bool explain)
+        {
+            auto const& slot = read(id);
             if (!explain) {
-                if (slot.results.size() > 1)
-                    throw PointQueryError(
-                        "Multiple samples for " + std::string(strings_->resolve(id).value_or("")) +
-                        "; select a candidate in $samples.");
-                return slot.results.empty() ? Node{} : slot.results.front().second.value;
+                if (slot.results.size() < 2)
+                    return slot.results.empty() ? Node{} : slot.results.front().second.value;
+                std::vector<Node> values;
+                for (auto const& [_, sample] : slot.results)
+                    values
+                        .push_back(sample.value ? sample.value : Context::scalar(std::monostate{}));
+                return Context::array(strings_, std::move(values));
             }
-            std::vector<Node> result;
-            for (auto const& [binding, sample] : slot.results)
-                result.push_back(binding->reader->explain(sample, *binding->field));
-            return Context::array(strings_, std::move(result));
+            // Explanations include raw record paths. A consumer that stops after
+            // one row must not allocate all of its siblings' contributor objects.
+            return Context::array(
+                strings_,
+                [n = uint32_t(slot.results.size())] { return n; },
+                [self = shared_from_this(), id](uint32_t i)
+                {
+                    auto const& [binding, sample] = self->read(id).results.at(i);
+                    return binding->reader->explain(sample, *binding->field);
+                });
         }
     };
 };
@@ -326,6 +438,22 @@ struct ShapePointRange::State : public std::enable_shared_from_this<State>
                 queryType = layer->shapePointQueryType(axis->host_->typeId());
         });
         return queryType;
+    }
+    std::mutex sampleTypesMutex;
+    std::map<std::tuple<Id, Id, Id>, simfil::SchemaType> sampleTypes;
+    simfil::SchemaType sampleType(Occurrence const& use, Id field)
+    {
+        auto key = std::tuple{strings->get(use.layer), strings->get(use.attr->name()), field};
+        std::lock_guard lock(sampleTypesMutex);
+        auto it = sampleTypes.find(key);
+        if (it != sampleTypes.end())
+            return it->second;
+        auto type = use.schema->shapePointAttributeQueryType(
+            axis->host_->typeId(),
+            use.layer,
+            use.attr->name(),
+            *strings->resolve(field));
+        return sampleTypes.emplace(key, std::move(type)).first->second;
     }
     std::once_flag initialized;
     using Occurrences = std::vector<std::shared_ptr<Occurrence>>;
@@ -490,11 +618,103 @@ std::optional<ShapePointView> ShapePointRange::at(uint32_t point) const
         return {};
     return ShapePointView(state_, point);
 }
+bool ShapePointView::forEachSample(
+    SampleCallback const& callback,
+    FieldSelector const& select,
+    SampleError const& onError,
+    bool withQueryContext) const
+try {
+    // Do not open the payload, validity or record index of an unrelated attribute.
+    state_->rootType();
+    state_->prepare();
+    for (auto const& use : state_->all) {
+        bool selected = false;
+        for (auto const& series : use->contracts) {
+            if (series.geometryType_ != state_->axis->geometry_->geomType() ||
+                (series.geometryName_ && series.geometryName_ != state_->axis->geometry_->name()))
+                continue;
+            for (auto const& field : series.fields_)
+                if (!select || select(use->layer, use->attr->name(), field.name_)) {
+                    selected = true;
+                    break;
+                }
+            if (selected)
+                break;
+        }
+        if (!selected)
+            continue;
+        auto vertex = std::make_shared<Occurrence::Vertex>(use, index_);
+        try {
+            if (!vertex->match(select, onError))
+                continue;
+        }
+        catch (Axis::Cancelled const&) {
+            throw;
+        }
+        catch (PointQueryError const& error) {
+            if (!onError)
+                throw;
+            onError(use->layer, use->attr->name(), {}, error);
+            continue;
+        }
+        Id previousField = simfil::StringPool::Empty;
+        simfil::SchemaType type;
+        auto visit = [&](Id id, Node const& occurrence, Node const& candidate, uint32_t ordinal)
+        {
+            ShapePointSampleLocator locator{
+                use->index,
+                std::string(*state_->strings->resolve(id)),
+                ordinal};
+            Node context;
+            if (withQueryContext) {
+                if (previousField != id) {
+                    type = state_->sampleType(*use, id);
+                    previousField = id;
+                }
+                // Value::withSchemaType cannot retype an object. Bind the real point
+                // node to the exact site's root and expose the additional keys by name only.
+                context = pointContext(
+                    type,
+                    [use, occurrence, candidate, locator](Id key) -> Node
+                    {
+                        switch (key) {
+                        case StringPool::OverlaySampleStr: return candidate;
+                        case StringPool::OverlayAttributeStr: return occurrence;
+                        case StringPool::OverlayNameStr:
+                            return Context::scalar(std::string(use->attr->name()));
+                        case StringPool::OverlayLayerStr: return Context::scalar(use->layer);
+                        case StringPool::OverlayAttributeIndexStr:
+                            return Context::scalar(int64_t(locator.attributeIndex_));
+                        case StringPool::OverlayFieldNameStr:
+                            return Context::scalar(locator.fieldName_);
+                        case StringPool::OverlayCandidateIndexStr:
+                            return Context::scalar(int64_t(locator.candidateIndex_));
+                        default: return {};
+                        }
+                    });
+            }
+            return callback(Sample{std::move(locator), occurrence, candidate, std::move(context)});
+        };
+        if (!vertex->visitFields(select, onError, visit))
+            return false;
+    }
+    return true;
+}
+catch (Axis::Cancelled const&) {
+    return false;  // Cancellation is traversal control, never a data issue.
+}
+
 Point ShapePointView::position() const
 {
     return state_->axis->geometry_->pointAt(index_);
 }
 Node ShapePointView::queryContext() const
+{
+    return pointContext(state_->rootType());
+}
+
+Node ShapePointView::pointContext(simfil::SchemaType const& type, std::function<Node(Id)> extra)
+    const
 {
     auto strings = state_->strings;
     return Context::object(
@@ -514,7 +734,7 @@ Node ShapePointView::queryContext() const
           {
               return s->attributes(i);
           }}},
-        [s = state_, i = index_](Id id) -> Node
+        [s = state_, i = index_, extra = std::move(extra)](Id id) -> Node
         {
             if (id == StringPool::OverlayPointCountStr)
                 return Context::scalar(int64_t(s->pointCount));
@@ -527,8 +747,8 @@ Node ShapePointView::queryContext() const
                 return s->axis->host_;
             if (id == s->strings->get("$geometry"))
                 return s->axis->geometry_;
-            return {};
+            return extra ? extra(id) : Node{};
         },
-        state_->rootType());
+        type);
 }
 }  // namespace mapget

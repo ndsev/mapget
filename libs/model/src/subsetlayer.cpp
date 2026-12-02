@@ -1,6 +1,7 @@
 #include "subsetlayer.h"
-#include "mapschema.h"
 #include "mapschema-pointquery.h"
+#include "mapschema.h"
+#include "shapepoint-context.h"
 
 #include <algorithm>
 #include <chrono>
@@ -420,6 +421,25 @@ bool ShapePointEntry::sameVertex(ShapePointEntry const& other) const
         data_->pointIndex_ == other.data_->pointIndex_;
 }
 
+std::optional<ShapePointSampleLocator> ShapePointEntry::sampleLocator() const
+{
+    auto const& samples = model().shapePointSamples_;
+    if (samples.empty())
+        return {};
+    auto row = addr().index();
+    auto i = std::lower_bound(
+        samples.begin(),
+        samples.end(),
+        row,
+        [](auto const& sample, uint32_t index) { return sample.row_ < index; });
+    if (i == samples.end() || i->row_ != row)
+        return {};
+    auto name = model().strings()->resolve(i->field_);
+    if (!name)
+        raise("Unknown sample locator field in subset dictionary.");
+    return ShapePointSampleLocator{i->attributeIndex_, std::string(*name), i->candidateIndex_};
+}
+
 Point ShapePointEntry::position() const
 {
     return model().geometryAnchor() + glm::dvec3(data_->offset_);
@@ -461,6 +481,11 @@ nlohmann::json ShapePointEntry::toJson() const
     };
     if (auto name = geometryName())
         result["geometryName"] = *name;
+    if (auto sample = sampleLocator())
+        result["sampleLocator"] = {
+            {"attributeIndex", sample->attributeIndex_},
+            {"fieldName", sample->fieldName_},
+            {"candidateIndex", sample->candidateIndex_}};
     return result;
 }
 
@@ -471,7 +496,7 @@ simfil::ValueType ShapePointEntry::type() const
 
 uint32_t ShapePointEntry::size() const
 {
-    return geometryRecord().geometryNameIndex_ ? 10 : 9;
+    return 9 + (geometryRecord().geometryNameIndex_ != 0) + sampleLocator().has_value();
 }
 
 simfil::StringId ShapePointEntry::keyAt(int64_t index) const
@@ -488,7 +513,11 @@ simfil::StringId ShapePointEntry::keyAt(int64_t index) const
         StringPool::ValueErrorsStr,
         StringPool::GeometryNameStr,
     };
-    return index >= 0 && index < size() ? keys[index] : simfil::StringPool::Empty;
+    if (index >= 0 && index < 9 + (geometryRecord().geometryNameIndex_ != 0))
+        return keys[index];
+    if (index == 9 + (geometryRecord().geometryNameIndex_ != 0) && sampleLocator())
+        return StringPool::SampleLocatorStr;
+    return simfil::StringPool::Empty;
 }
 
 simfil::ModelNode::Ptr ShapePointEntry::at(int64_t index) const
@@ -513,6 +542,29 @@ simfil::ModelNode::Ptr ShapePointEntry::get(simfil::StringId const& field) const
         return {};
     case StringPool::PointIndexStr:
         return simfil::model_ptr<simfil::ValueNode>::make(int64_t{pointIndex()}, model_);
+    case StringPool::SampleLocatorStr: {
+        auto locator = sampleLocator();
+        if (!locator)
+            return {};
+        using shape::Context;
+        return Context::object(
+            model().strings(),
+            {{StringPool::AttributeIndexStr,
+              [i = locator->attributeIndex_]
+              {
+                  return Context::scalar(int64_t(i));
+              }},
+             {StringPool::CandidateIndexStr,
+              [i = locator->candidateIndex_]
+              {
+                  return Context::scalar(int64_t(i));
+              }},
+             {StringPool::FieldNameStr,
+              [name = locator->fieldName_]
+              {
+                  return Context::scalar(name);
+              }}});
+    }
     case StringPool::PositionStr:
         return model()
             .resolve({PartitionSubsetLayer::ColumnId::ShapePointPositions, addr().index()});
@@ -1202,7 +1254,8 @@ model_ptr<ShapePointEntry> TileSubsetChannel::newShapePointEntry(
     uint32_t pointIndex,
     Point const& position,
     std::span<simfil::ModelNode::Ptr const> values,
-    std::span<ProjectedValueError const> valueErrors)
+    std::span<ProjectedValueError const> valueErrors,
+    std::optional<ShapePointSampleLocator> const& sample)
 {
     model().validateOwnedNode(geometry.channel_, "shape-point geometry channel");
     if (geometry.channel_->addr() != addr() || values.size() != entryFieldCount()) {
@@ -1213,6 +1266,16 @@ model_ptr<ShapePointEntry> TileSubsetChannel::newShapePointEntry(
         raise<std::length_error>("Too many shape-point subset rows.");
     }
     auto index = static_cast<uint32_t>(rows.size());
+    if (sample) {
+        auto field = model().strings()->get(sample->fieldName_);
+        if (!field)
+            raise("Sample field was not registered by the source schema.");
+        model().shapePointSamples_.emplace_back(ShapePointEntry::SampleData{
+            index,
+            sample->attributeIndex_,
+            sample->candidateIndex_,
+            field});
+    }
     rows.emplace_back(ShapePointEntry::Data{
         geometry.record_,
         pointIndex,
@@ -1633,6 +1696,7 @@ PartitionSubsetLayer::PartitionSubsetLayer(
     serializer.object(groupEntries_);
     serializer.object(shapePointGeometries_);
     serializer.object(shapePointEntries_);
+    serializer.object(shapePointSamples_);
     serializer.object(traces_);
     readWriteCommonColumns(serializer);
 
@@ -1655,6 +1719,13 @@ PartitionSubsetLayer::PartitionSubsetLayer(
         });
     }
 
+    std::optional<uint32_t> previous;
+    for (auto const& sample : shapePointSamples_) {
+        if (sample.row_ >= shapePointEntries_.size() || (previous && sample.row_ <= *previous) ||
+            sample.reserved_ || !sample.field_ || !strings()->resolve(sample.field_))
+            raise("Invalid sparse shape-point sample locator.");
+        previous = sample.row_;
+    }
     validateGeometryNameStorage();
     auto const modelOffset =
         deserializationOffsetBytes_ + serializer.adapter().currentReadPos();
@@ -2527,6 +2598,7 @@ tl::expected<void, simfil::Error> PartitionSubsetLayer::write(std::ostream& outp
     serializer.object(groupEntries_);
     serializer.object(shapePointGeometries_);
     serializer.object(shapePointEntries_);
+    serializer.object(shapePointSamples_);
     serializer.object(traces_);
     readWriteCommonColumns(serializer);
     return ModelPool::write(outputStream);
@@ -2607,6 +2679,7 @@ MemoryUsageBreakdown PartitionSubsetLayer::memoryUsage() const
     result.add("subset.relation-entries", relationEntries_.memory_usage());
     result.add("subset.group-entries", groupEntries_.memory_usage());
     result.add("subset.shape-point-geometries", shapePointGeometries_.memory_usage());
+    result.add("subset.shape-point-samples", shapePointSamples_.memory_usage());
     result.add("subset.shape-point-entries", shapePointEntries_.memory_usage());
     result.add("subset.traces", traces_.memory_usage());
     result.add("subset.dependencies", vectorMemoryUsage(dependencies_));

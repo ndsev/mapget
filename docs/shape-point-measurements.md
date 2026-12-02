@@ -163,14 +163,34 @@ if (auto point = points.at(pointIndex)) {
   without creating a second enumerable list. `$attributeIndex` and the original
   indices in `$validities` identify the attachment and its applicability rows.
 - `curvature` is the physical shortcut. Zero is a measurement; a missing or
-  exceptional value is not zero. Competing physical values raise a field-local
-  diagnostic rather than choosing the first. Select `$samples.curvature.*`
-  to inspect candidates, status/range/unit, and an optional continuation key.
+  exceptional value is not zero. In SIMFIL, a named lookup emits **each**
+  physical reading in source-record order, including equal readings. Structural
+  lookup/JSON shows a scalar for one result, an array for multiple, and null
+  when absent. A genuine decoding or interpolation error remains a diagnostic.
+  Select `$samples.curvature.*` for the candidates, status/range/unit and raw
+  contributors. An interpolated value is one candidate with two contributors.
 - Each contributor carries its raw value, weight, raw record ordinal and a
   path of string/integer components **from the stored attribute**. For the row
   above this could be `["records", 0, "code"]` even though the original point
   index is **1**. A path is not a byte address. Use the enclosing occurrence's
   real source-data link unless the producer supplies more specific provenance.
+
+For styles with one symbol per reading, request `shapepoint-attribute`. For
+inspection, use `point.forEachSample(callback, select, onError, false)`: the
+last argument skips building per-candidate SIMFIL contexts. Omit the selector
+to enumerate all declared fields, even on a multi-field occurrence. The error
+callback can report a bad binding while inspection continues with its siblings.
+The optional locator on a returned subset row names the **original** attachment,
+decoded field and candidate ordinal before style filtering. It is not a glyph
+offset, raw record index, tile-global vertex number or a feature ID.
+
+Some producers know which connected feature a repeated endpoint record denotes.
+Only for such declarations, set `series.occurrenceContinuations_ = true` and
+call `attribute->setPointSeriesContinuation(rawRecordOrdinal, canonicalFeatureId)`
+on the **host attachment**, not on the shared payload. Only proven links
+are stored. A single-contributor candidate can then expose `continuation`.
+This optional string is not the raw `alternative` discriminator; a missing
+link is never guessed from coordinates, value, endpoint order or another tile.
 
 The range retains the source and initializes lookup tables on demand. Reading
 `$pointIndex` does not visit attributes. Readers reuse sparse record indexes for

@@ -158,7 +158,7 @@ public:
      * - Version 6.5:
      *   - Removed the tile content fingerprint from partition headers and subset dependencies.
      */
-    static constexpr Version CurrentProtocolVersion{6, 5, 0};
+    static constexpr Version CurrentProtocolVersion{6, 6, 0};
 
     /** Highest sent dictionary ID per source string-pool namespace. */
     using StringPoolOffsetMap = std::unordered_map<std::string, simfil::StringId>;

@@ -136,6 +136,15 @@ StringPool::StringPool(const std::string_view& stringPoolId) : stringPoolId_(str
     addStaticKey(MapgetValidityStr, "$mapgetValidity");
     addStaticKey(OverlayHeadingStr, "$heading");
     addStaticKey(OverlayPointCountStr, "$pointCount");
+    addStaticKey(OverlaySampleStr, "$sample");
+    addStaticKey(OverlayAttributeStr, "$attribute");
+    addStaticKey(OverlayFieldNameStr, "$fieldName");
+    addStaticKey(OverlayCandidateIndexStr, "$candidateIndex");
+    addStaticKey(SampleLocatorStr, "sampleLocator");
+    addStaticKey(FieldNameStr, "fieldName");
+    addStaticKey(CandidateIndexStr, "candidateIndex");
+    addStaticKey(ContinuationStr, "continuation");
+    addStaticKey(PointSeriesContinuationsStr, "_mapgetPointSeriesContinuations");
 }
 
 tl::expected<void, simfil::Error>

@@ -90,9 +90,18 @@ public:
         finalize(sourceIdentity_ + ":" + key);
         usage_ = schemaMemoryUsage() + memoryUsageStats().total() + strings()->memoryUsage() +
             vectorMemoryUsage(resultTypes_) + stringMemoryUsage(sourceIdentity_);
+        for (auto const& [site, id] : sampleSites_) {
+            constexpr auto payload = sizeof(decltype(sampleSites_)::value_type);
+            usage_ += {payload, payload + 3 * sizeof(void*)};
+            auto const& [layer, attribute, field] = site;
+            usage_ += stringMemoryUsage(layer) + stringMemoryUsage(attribute) +
+                stringMemoryUsage(field);
+        }
     }
 
-    TypeId root_ = 0;
+    TypeId root_ = 0, sampleRoot_ = 0;
+    using SampleSite = std::tuple<std::string, std::string, std::string>;
+    std::map<SampleSite, TypeId> sampleSites_;
     std::string sourceIdentity_;
     std::vector<TypeId> resultTypes_;
     simfil::MemoryUsage usage_;

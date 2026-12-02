@@ -6,6 +6,37 @@
 namespace mapget::test
 {
 
+/** Populate the same two geometries in a standalone tile or one supplied by Service. */
+inline void fillShapePointLane(
+    PartitionFeatureLayer::Ptr const& source,
+    bool repeatedSample,
+    std::string_view firstGeometryName = "centerline")
+{
+    source->setGeometryAnchor({11.5, 48., 0.});
+    auto lane =
+        source->newFeature("Lane", {{"tileId", int64_t{545555028}}, {"laneId", int64_t{2}}});
+    for (auto name : {firstGeometryName, std::string_view("ADAS")}) {
+        auto line = lane->geom()->newGeometry(GeomType::Line, 2, true);
+        line->setName(name);
+        line->append({11.56, 48.16, 0.});
+        line->append({11.5666279848665, 48.16778398118913, 0.});
+    }
+    auto curvature =
+        lane->attributeLayers()->newLayer("LaneAdasLayerWithGeo")->newAttribute("CURVATURE");
+    curvature->validity()->newGeomName("ADAS");
+    auto row = source->newObject();
+    row->addField("point", source->newValue(int64_t{1}));
+    row->addField("code", source->newValue(int64_t{7}));
+    auto samples = source->newArray(repeatedSample ? 2 : 1, true);
+    samples->append(row);
+    if (repeatedSample)
+        samples->append(row);
+    curvature->addField("records", samples);
+    // A feature-restricted inspection response contains only the selected host.
+    // Keep a second feature in the complete partition to exercise this distinction.
+    (void)source->newFeature("Lane", {{"tileId", int64_t{545555028}}, {"laneId", int64_t{3}}});
+}
+
 /**
  * A small native producer for the shared wire/pick contract. The centerline
  * and ADAS line have identical vertices, so filtering or picking by position
@@ -62,29 +93,7 @@ inline PartitionFeatureLayer::Ptr shapePointLane(
         "PointFixture",
         catalog.getLayer("Lane"),
         strings);
-    source->setGeometryAnchor({11.5, 48., 0.});
-    auto lane =
-        source->newFeature("Lane", {{"tileId", int64_t{545555028}}, {"laneId", int64_t{2}}});
-    for (auto name : {firstGeometryName, std::string_view("ADAS")}) {
-        auto line = lane->geom()->newGeometry(GeomType::Line, 2, true);
-        line->setName(name);
-        line->append({11.56, 48.16, 0.});
-        line->append({11.5666279848665, 48.16778398118913, 0.});
-    }
-    auto curvature =
-        lane->attributeLayers()->newLayer("LaneAdasLayerWithGeo")->newAttribute("CURVATURE");
-    curvature->validity()->newGeomName("ADAS");
-    auto row = source->newObject();
-    row->addField("point", source->newValue(int64_t{1}));
-    row->addField("code", source->newValue(int64_t{7}));
-    auto samples = source->newArray(repeatedSample ? 2 : 1, true);
-    samples->append(row);
-    if (repeatedSample)
-        samples->append(row);
-    curvature->addField("records", samples);
-    // A feature-restricted inspection response contains only the selected host.
-    // Keep a second feature in the complete partition to exercise this distinction.
-    (void)source->newFeature("Lane", {{"tileId", int64_t{545555028}}, {"laneId", int64_t{3}}});
+    fillShapePointLane(source, repeatedSample, firstGeometryName);
     source->setTimestamp({});
     source->setSourceId("shape-point-test-source");
     return source;

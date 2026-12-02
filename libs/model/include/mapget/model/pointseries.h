@@ -88,6 +88,8 @@ struct PointSeries
     // A shared payload can also contain per-target local profiles. The target key is
     // compared in the canonical host's identity, not by geometry or record order.
     Path branches_, branchTarget_, branchRecords_, hostTarget_;
+    bool occurrenceContinuations_ =
+        false;          ///< Allow source-authored, attachment-local record identities.
     Path alternative_;  ///< Optional continuation or direction key on each record.
 };
 

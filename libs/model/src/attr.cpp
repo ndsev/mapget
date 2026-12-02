@@ -1,6 +1,7 @@
 #include "attr.h"
 #include "featurelayer.h"
 #include "mapget/log.h"
+#include "shapepoint.h"
 
 namespace mapget
 {
@@ -33,6 +34,47 @@ void Attribute::setPointSeriesBranch(uint32_t value) {storeOrdinal(*this,"_mapge
 void Attribute::setPointSeriesGeometry(uint32_t value) {storeOrdinal(*this,"_mapgetPointSeriesGeometry",value);}
 std::optional<uint32_t> Attribute::pointSeriesBranch() const {return storedOrdinal(*this,"_mapgetPointSeriesBranch");}
 std::optional<uint32_t> Attribute::pointSeriesGeometry() const {return storedOrdinal(*this,"_mapgetPointSeriesGeometry");}
+
+// Only proven endpoint continuations are stored. Use numeric row ordinals as values,
+// never as dictionary keys; the original payload may be shared by unrelated hosts.
+std::optional<std::string> Attribute::pointSeriesContinuation(uint32_t ordinal) const
+{
+    auto records = get(StringPool::PointSeriesContinuationsStr);
+    if (!records)
+        return {};
+    if (records->type() != simfil::ValueType::Array)
+        throw PointQueryError("Malformed occurrence continuation table.");
+    for (uint32_t i = 0; i < records->size(); ++i) {
+        auto row = records->at(i);
+        if (!row || row->size() != 2)
+            throw PointQueryError("Malformed occurrence continuation record.");
+        auto index = row->at(0), target = row->at(1);
+        if (!index || !target || index->type() != simfil::ValueType::Int ||
+            target->type() != simfil::ValueType::String)
+            throw PointQueryError("Invalid occurrence continuation identity.");
+        if (std::get<int64_t>(index->value()) == ordinal) {
+            auto value = target->value();
+            if (auto text = std::get_if<std::string_view>(&value))
+                return std::string(*text);
+            return std::get<std::string>(std::move(value));
+        }
+    }
+    return {};
+}
+
+void Attribute::setPointSeriesContinuation(uint32_t ordinal, std::string_view target)
+{
+    if (target.empty() || pointSeriesContinuation(ordinal))
+        throw std::invalid_argument("Empty or duplicate occurrence continuation.");
+    auto stored = get(StringPool::PointSeriesContinuationsStr);
+    auto table = stored ? model().resolve<Array>(*stored) : model().newArray();
+    if (!stored && !addField("_mapgetPointSeriesContinuations", table))
+        throw std::invalid_argument("Cannot attach occurrence continuation table.");
+    auto row = model().newArray(2, true);
+    row->append(int64_t(ordinal));
+    row->append(target);
+    table->append(row);
+}
 
 model_ptr<simfil::OverlayNode> Attribute::queryContext(
     model_ptr<Feature> const& feature,
