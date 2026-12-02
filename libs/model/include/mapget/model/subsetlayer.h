@@ -244,6 +244,9 @@ public:
     [[nodiscard]] GeomType sourceGeometryType() const;
     [[nodiscard]] std::optional<std::string> geometryName() const;
     [[nodiscard]] uint32_t pointIndex() const;
+    /** Compare original vertex identity within this subset, without decoding coordinates or
+     * locators. */
+    [[nodiscard]] bool sameVertex(ShapePointEntry const& other) const;
     [[nodiscard]] Point position() const;
     [[nodiscard]] model_ptr<Array> hostValues() const;
     [[nodiscard]] model_ptr<Array> values() const;

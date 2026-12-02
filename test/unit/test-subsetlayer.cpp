@@ -332,6 +332,9 @@ TEST_CASE(
     CHECK(first->geometryName() == "ADAS");
     CHECK(first->pointIndex() == 1);
     CHECK(second->pointIndex() == 3);
+    CHECK(first->sameVertex(*first));
+    CHECK_FALSE(first->sameVertex(*second));  // Coincident coordinates, different original indices.
+    CHECK_FALSE(first->sameVertex(*channel->shapePointEntryAt(0)));  // Different decoded owner.
     CHECK(first->position() == location);
     CHECK(first->hostValues()->addr() == second->hostValues()->addr());
     CHECK(first->valueErrors() == std::vector<ProjectedValueError>(errors.begin(), errors.end()));

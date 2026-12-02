@@ -413,6 +413,13 @@ uint32_t ShapePointEntry::pointIndex() const
     return data_->pointIndex_;
 }
 
+bool ShapePointEntry::sameVertex(ShapePointEntry const& other) const
+{
+    return borrowedModel() == other.borrowedModel() &&
+        data_->geometryRecord_ == other.data_->geometryRecord_ &&
+        data_->pointIndex_ == other.data_->pointIndex_;
+}
+
 Point ShapePointEntry::position() const
 {
     return model().geometryAnchor() + glm::dvec3(data_->offset_);
