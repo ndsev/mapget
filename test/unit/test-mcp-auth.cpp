@@ -446,6 +446,41 @@ TEST_CASE("MCP scopes and JSON pointer roles never imply one another", "[mcp-aut
     CHECK(controller.control);
 }
 
+TEST_CASE("MCP OAuth accepts scp only when scope is absent", "[mcp-auth]")
+{
+    McpTestIssuer issuer;
+    McpAuthentication auth(McpTestIssuer::configuration());
+    auth.installKeys(issuer.jwks);
+    auto claims = McpTestIssuer::claims();
+    claims.erase("scope");
+    claims["scp"] = "other viewer";
+    bool insufficient = false;
+    auto accepts = [&] {
+        return auth.bearer(issuer.token(claims), insufficient).valid(std::chrono::system_clock::now());
+    };
+    CHECK(accepts());
+    claims["access"]["roles"] = json::array();
+    CHECK_FALSE(accepts());
+    CHECK(insufficient);
+    claims["access"]["roles"] = {"read"};
+
+    for (auto const* scope : {"", "other"}) {
+        claims["scope"] = scope;
+        CHECK_FALSE(accepts());
+        CHECK(insufficient);
+    }
+    claims["scope"] = json::array({"viewer"});
+    CHECK_FALSE(accepts());
+    claims["scope"] = "viewer";
+    claims["scp"] = "other";
+    CHECK(accepts());
+    claims.erase("scope");
+    CHECK_FALSE(accepts());
+    CHECK(insufficient);
+    claims["scp"] = json::array({"viewer"});
+    CHECK_FALSE(accepts());
+}
+
 TEST_CASE(
     "MCP key updates are atomic and token headers cannot select trust",
     "[mcp-auth][mcp-actions]")
