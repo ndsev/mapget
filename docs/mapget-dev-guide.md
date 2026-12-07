@@ -796,6 +796,32 @@ ownership without holding the session mutex during service cancellation.
 Indexed chunks are staged until the final chunk so a partial envelope cannot
 temporarily cancel work named later in the same logical snapshot.
 
+Admission happens **before output-key expansion**, not when the first tile
+finishes. `InteractiveWindowSize` accounts for the complete proposal before
+it is retained in the chunk accumulator or handed to the control executor.
+Each connection has an account in a shared process budget. A window costs the
+larger of its raw partition slots and its metadata size in 4 KiB credits
+(minimum one). References to the same window share one lease. While any
+backend callback still owns part of an older window, that window remains
+charged, even after a pan or disconnect. Dropping the last owner releases it.
+
+Each account reserves the larger of three times its largest window (installed,
+reconciling, and waiting) and the sum of all live windows. This lets a client
+replace a full window at capacity without having to discard shared work first.
+The process cap is 24,576 credits, of which 384 are reserved for small accounts
+(largest window at most eight credits, total at most 24); one account cannot
+retain more than 2,048 credits of windows. These are bookkeeping weights, not a
+bound on RSS or tile size. Overflow is rejected; there is no admission queue.
+
+In `/status-data`, `tilesWebsocket.request-window` reports reserved/peak
+credits and busy rejections. `request-index-allocated-bytes` and
+`peak-request-index-allocated-bytes` measure actual allocator requests for the
+session's output-key indices and per-request key vectors, including scratch
+indices. They exclude nested strings, JSON, service-side request objects,
+cache entries and response buffers. Compare them with
+`pending-controller-allocated-bytes` (queued frames), not just process RSS,
+when checking that withdrawing work has released its indices.
+
 Complete snapshots enter a per-session latest-wins mailbox. A small shared
 control executor performs potentially expensive request expansion and
 reconciliation away from Drogon's I/O threads, while each session admits at
@@ -804,6 +830,8 @@ unapplied mailbox value is safe because every completed envelope describes
 full replacement state. Expansion also checks for a newer sequence before its
 atomic commit, bounding stale request churn without introducing a second
 tile-work queue.
+Each turn reconciles at most one snapshot and requeues at the executor tail if
+more have arrived; a continuously changing session cannot monopolize a worker.
 
 Filter pruning maintains an atomic count of pending outputs per source tile.
 The source-local SIMFIL cancellation probe reads that count without taking the

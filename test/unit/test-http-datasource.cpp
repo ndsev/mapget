@@ -51,8 +51,27 @@
 
 #include "nlohmann/json.hpp"
 
+#include "../../libs/http-service/src/tiles-ws-controller.h"
 #include "test-http-service-fixture.h"
 #include "utility.h"
+
+namespace mapget
+{
+/** Hold the control lane, not any datasource worker or network event loop. */
+struct InteractiveControlTest
+{
+    static std::promise<void> pause(HttpService& service)
+    {
+        std::promise<void> release;
+        auto resume = release.get_future().share();
+        for (size_t i = 0; i < service.INTERACTIVE_CONTROL_THREAD_COUNT; ++i) {
+            REQUIRE(service.enqueueInteractiveControlTask([resume] { resume.wait(); }));
+        }
+        // Destruction on assertion failure also wakes every waiter (broken promise).
+        return release;
+    }
+};
+}  // namespace mapget
 
 using namespace mapget;
 namespace fs = std::filesystem;
@@ -576,6 +595,31 @@ public:
         return statusHistory_;
     }
 
+    /** Observe one request by id without draining payloads (a deliberately slow consumer). */
+    std::optional<nlohmann::json> waitForRequestStatus(uint64_t id)
+    {
+        std::unique_lock lock(mutex_);
+        auto find = [&]
+        {
+            return std::ranges::find_if(
+                statusHistory_,
+                [id](auto const& status) { return status.value("requestId", uint64_t{}) == id; });
+        };
+        if (!cv_.wait_for(
+                lock,
+                std::chrono::seconds(5),
+                [&] { return find() != statusHistory_.end(); }))
+            return std::nullopt;
+        return *find();
+    }
+
+    /** Return the hard limits actually advertised on this socket. */
+    nlohmann::json requestWindow() const
+    {
+        std::lock_guard lock(mutex_);
+        return requestWindow_;
+    }
+
     std::optional<nlohmann::json> lastStatus() const
     {
         std::lock_guard lock(mutex_);
@@ -669,6 +713,7 @@ private:
                     {
                         std::lock_guard lock(mutex_);
                         clientId_ = parsed["clientId"].get<std::string>();
+                        requestWindow_ = parsed.value("requestWindow", nlohmann::json::object());
                     }
                     cv_.notify_all();
                 }
@@ -709,6 +754,7 @@ private:
     std::mutex readerMutex_;
     std::atomic_int receivedTileCount_{0};
     std::string clientId_;
+    nlohmann::json requestWindow_;
     std::unique_ptr<trantor::EventLoopThread> loopThread_;
     drogon::WebSocketClientPtr client_;
     SyncHttpClient pullClient_;
@@ -917,6 +963,139 @@ TEST_CASE(
         } while (!removed && std::chrono::steady_clock::now() < deadline);
         REQUIRE(removed);
     }
+}
+
+TEST_CASE(
+    "Simultaneous viewport windows retain shared work and release request memory",
+    "[HttpDataSource][interactive-window]")
+{
+    using namespace std::chrono_literals;
+    auto& service = test::httpService();
+    auto source = std::make_shared<BlockingInteractiveDataSource>("WindowMap");
+    service.add(source);
+    auto cleanup = [&](auto*)
+    {
+        source->releaseAll();
+        service.remove(source);
+    };
+    std::unique_ptr<BlockingInteractiveDataSource, decltype(cleanup)>
+        releaseOnExit(source.get(), cleanup);
+
+    auto layer = source->info().getLayer("BlockingLayer");
+    WsTilesClient first(service.port(), layer), slow(service.port(), layer, false),
+        small(service.port(), layer);
+    auto metrics = detail::tilesWebSocketMetricsSnapshot;
+    auto const baseline = metrics();
+    REQUIRE(first.connect(true));
+    REQUIRE(slow.connect(true, "/tiles"));  // legacy route has the same hard admission boundary
+    REQUIRE(small.connect(true));
+    REQUIRE(first.waitForClientId(5s));
+    auto const limits = first.requestWindow();
+    auto const count = limits.at("maxPartitions").get<size_t>();
+    REQUIRE(count == 128);
+    REQUIRE(limits.at("maxBytes") == 1024 * 1024);
+
+    std::vector<int32_t> window;
+    for (size_t i = 0; i != count; ++i)
+        window.push_back(TileId::fromTileXY(i, 0, 10).value());
+    auto request = [](int id, std::vector<int32_t> const& ids)
+    {
+        return nlohmann::json{
+            {"requestId", id},
+            {"requests",
+             {{{"mapId", "WindowMap"}, {"layerId", "BlockingLayer"}, {"tileIds", ids}}}}};
+    };
+    first.send(request(1, window).dump());
+    auto filtered = request(1, window);
+    filtered["filterId"] = "viewport";
+    filtered["generation"] = 1;
+    filtered["channels"] = {{{"channelId", "features"}, {"scope", "feature"}}};
+    slow.send(filtered.dump());
+    REQUIRE(first.waitForRequestStatus(1));
+    REQUIRE(slow.waitForRequestStatus(1));
+    REQUIRE(source->waitForStarted({TileId::fromValue(window.front())}, 5s));
+
+    // No tile has completed. This is index storage, not cache entries or queued frames.
+    auto occupied = metrics();
+    CHECK(occupied["active-output-keys"] == 2 * count);
+    auto const indexBytes = occupied.at("request-index-allocated-bytes").get<size_t>();
+    CAPTURE(indexBytes);
+    CHECK(indexBytes > baseline.at("request-index-allocated-bytes").get<size_t>());
+    CHECK(
+        occupied["pending-controller-allocated-bytes"] ==
+        baseline["pending-controller-allocated-bytes"]);
+    auto const filters = service.getMemoryStatistics().at("active-filters");
+    auto execution = std::ranges::find_if(
+        filters,
+        [](auto const& row)
+        { return row.at("map-id") == "WindowMap" && row.at("filter-id") == "viewport"; });
+    REQUIRE(execution != filters.end());
+    auto const orchestrationBytes =
+        execution->at("orchestration").at("current-bytes").get<size_t>();
+    CAPTURE(orchestrationBytes);
+    CHECK(orchestrationBytes > 0);
+    CHECK(execution->at("source-tile-models").at("current-bytes") == 0);
+    CHECK(execution->at("output-subset-models").at("current-bytes") == 0);
+
+    // Legacy chunking cannot admit a second window on top of the first. The exact
+    // boundary rejection must neither revoke the active work nor submit either chunk.
+    auto chunk = request(2, window);
+    chunk["chunk"] = {{"index", 0}, {"isLast", false}};
+    first.send(chunk.dump());
+    chunk = request(2, {window.front()});
+    chunk["chunk"] = {{"index", 1}, {"isLast", true}};
+    first.send(chunk.dump());
+    auto rejection = first.waitForRequestStatus(2);
+    REQUIRE(rejection);
+    CHECK(rejection->at("admission").at("code") == "window_exceeded");
+    CHECK(rejection->at("allDone") == true);
+    CHECK(metrics()["active-output-keys"] == occupied["active-output-keys"]);
+
+    // The small viewer can join, receive, and finish while neither bulk viewer drains.
+    auto const shared = TileId::fromValue(window.front());
+    small.send(request(1, {window.front()}).dump());
+    REQUIRE(small.waitForRequestStatus(1));
+    source->release({shared});
+    REQUIRE(small.waitForDone(5s));
+    REQUIRE(small.error().empty());
+    CHECK(small.receivedTileCount() == 1);
+    CHECK(source->fillCount(shared) == 1);
+
+    // Keep only the last new key after a pan, and disconnect the other consumer
+    // without draining its HTTP outbox. No stale payload should survive the replacement.
+    auto const final = TileId::fromTileXY(count, 0, 10);
+    first.send(request(3, {window.back(), final.value()}).dump());
+    first.send(request(4, {final.value()}).dump());
+    REQUIRE(first.waitForRequestStatus(4));
+    slow.stop();
+    source->releaseAll();
+    REQUIRE(first.waitForDone(10s));
+    REQUIRE(first.error().empty());
+    CHECK(first.receivedTileCount() == 1);
+    CHECK(source->fillCount(final) == 1);
+
+    // A real browser includes dictionary offsets even with its final empty replacement.
+    auto const withdraw = R"({"requestId":5,"requests":[],"stringPoolOffsets":{}})";
+    first.send(withdraw);
+    small.send(withdraw);
+    REQUIRE(first.waitForRequestStatus(5));
+    REQUIRE(small.waitForRequestStatus(5));
+    auto const deadline = std::chrono::steady_clock::now() + 5s;
+    nlohmann::json idle;
+    do {
+        idle = metrics();
+        if (idle["request-window"]["reserved-credits"] ==
+                baseline["request-window"]["reserved-credits"] &&
+            idle["request-index-allocated-bytes"] == baseline["request-index-allocated-bytes"])
+            break;
+        std::this_thread::sleep_for(5ms);
+    } while (std::chrono::steady_clock::now() < deadline);
+    CHECK(
+        idle["request-window"]["reserved-credits"] ==
+        baseline["request-window"]["reserved-credits"]);
+    CHECK(idle["request-index-allocated-bytes"] == baseline["request-index-allocated-bytes"]);
+    first.stop();
+    small.stop();
 }
 
 TEST_CASE("Interactive aggregate status is sampled when sent", "[HttpDataSource][interactive-status]")
@@ -1844,13 +2023,10 @@ TEST_CASE("HttpDataSource", "[HttpDataSource]")
                 wsClient.stop();
             }
 
-            // Complete snapshots use a latest-wins mailbox. A deliberately
-            // expensive candidate keeps reconciliation busy while two small
-            // replacements arrive; the final replacement must become active.
-            // An intermediate may already have started before its successor
-            // reaches the mailbox and is canceled normally in that case.
+            // Occupy both control workers before sending valid windows. FIFO tasks
+            // make mailbox supersession deterministic without an oversized JSON fixture.
             {
-                constexpr size_t RepeatedTileCount = 250'000;
+                auto releaseControl = InteractiveControlTest::pause(service);
                 auto source = std::make_shared<BlockingInteractiveDataSource>(
                     "CoalescingInteractiveMap");
                 service.add(source);
@@ -1884,27 +2060,20 @@ TEST_CASE("HttpDataSource", "[HttpDataSource]")
                     }).dump();
                 };
 
-                auto repeatedIds = std::vector<int32_t>(
-                    RepeatedTileCount,
-                    kHttpTileIdValue);
-                conn->send(
-                    nlohmann::json::object({
-                        {"requestId", 800},
-                        {"requests", nlohmann::json::array({
-                            nlohmann::json::object({
-                                {"mapId", "UnknownCoalescingMap"},
-                                {"layerId", "BlockingLayer"},
-                                {"tileIds", std::move(repeatedIds)},
-                            }),
-                        })},
-                    }).dump(),
-                    drogon::WebSocketMessageType::Text);
+                conn->send(requestFor(kHttpTileIdValue, 800), drogon::WebSocketMessageType::Text);
                 conn->send(
                     requestFor(kSecondHttpTileIdValue, 801),
                     drogon::WebSocketMessageType::Text);
                 conn->send(
                     requestFor(kThirdHttpTileIdValue, 802),
                     drogon::WebSocketMessageType::Text);
+
+                auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+                while (supersededSnapshots() < supersededBefore + 2 &&
+                       std::chrono::steady_clock::now() < deadline)
+                    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                releaseControl.set_value();
+                REQUIRE(supersededSnapshots() >= supersededBefore + 2);
 
                 auto const finalTile = TileId::fromValue(kThirdHttpTileIdValue);
                 REQUIRE(source->waitForStarted({finalTile}, std::chrono::seconds(10)));

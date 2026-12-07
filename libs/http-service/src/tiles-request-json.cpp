@@ -16,17 +16,6 @@ namespace mapget::detail
 namespace
 {
 
-// Removed delivery-attempt fields remain inherited solely so protocol-3
-// envelopes fail loudly in the common per-request parser.
-constexpr std::array<std::string_view, 6> FilterFieldNames = {
-    "filterId",
-    "generation",
-    "deliveryEpoch",
-    "deliveryEpochs",
-    "channels",
-    "bindings",
-};
-
 /** Recognize the layer-name convention that permits the metadata tile-zero sentinel. */
 bool isMetadataSourceDataLayer(std::string_view layerId)
 {

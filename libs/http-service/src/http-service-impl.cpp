@@ -15,14 +15,6 @@
 namespace mapget
 {
 
-namespace
-{
-
-/** Two threads prevent one expensive client snapshot from blocking every session. */
-constexpr size_t INTERACTIVE_CONTROL_THREAD_COUNT = 2;
-
-}
-
 HttpService::Impl::Impl(HttpService& self, const HttpServiceConfig& config) : self_(self), config_(config)
 {
     // The C++ embedding API cannot bypass the same build restriction as the CLI.

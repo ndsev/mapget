@@ -758,6 +758,35 @@ it is not the client's retained viewport inventory. Repeating a key is
 idempotent while backend work is active, its frame is queued, or an unexpired
 handoff record represents bytes already placed in a payload response.
 
+The initial and subsequent `RequestContext` messages advertise a hard
+`requestWindow`, currently `{"maxPartitions":128,"maxBytes":1048576}`. The
+limit is **per replacement, across all groups and chunks**, not per map, filter
+or frame. Each listed partition costs one slot even if repeated; an empty
+group costs one. The byte limit counts UTF-8 request frames plus the cost of
+repeating map/layer/filter names across outputs and copying inherited filter
+definitions into groups. Roots, bindings and priorities are request metadata
+too. A viewport may cover many more partitions than fit in one window.
+
+Keep the remaining viewport locally. Send the highest-priority pending outputs
+that fit, retain still-needed in-flight keys on each replacement, and refill
+when payloads have been accepted by the client. A final `Status.allDone` is
+not proof that payloads have been installed. Send `"requests":[]` to withdraw
+all pending work; it does not require admission capacity.
+
+On rejection mapget leaves the last admitted snapshot in place, drops the
+whole candidate (including staged chunks), and sends a `Status` with that
+`requestId`, `allDone:true`, an empty `requests` array and an `admission` object:
+
+- `{"code":"window_exceeded"}`: shrink the snapshot before resending. Even
+  old clients using indexed chunks cannot submit a whole large viewport at once.
+- `{"code":"busy","retryAfterMs":250}`: the request fits, but capacity is in
+  use. After the delay retry only the **latest** desired window; the server
+  does not enqueue a rejected request.
+
+These are additive control JSON fields; the binary tile stream is unchanged.
+When talking to an older server without `requestWindow`, a client may still
+send bounded replacements.
+
 Mapget preserves overlapping active work, prunes omitted outputs, and starts
 only additions. Indexed `chunk` messages are staged and reconciled atomically
 after the final chunk. Omitting a handed-off key releases its bookkeeping; if

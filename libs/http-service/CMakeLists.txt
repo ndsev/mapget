@@ -33,6 +33,8 @@ add_library(mapget-http-service STATIC
   src/tiles-stream-encoding.h
   src/tiles-stream-encoding.cpp
   src/tiles-ws-request.h
+  src/interactive-window.h
+  src/interactive-window.cpp
   src/tiles-ws-request.cpp
   src/tiles-ws-session.h
   src/tiles-ws-session.cpp

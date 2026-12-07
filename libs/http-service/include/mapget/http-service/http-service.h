@@ -96,6 +96,10 @@ protected:
 
 private:
     friend class detail::TilesWsSession;
+    friend struct InteractiveControlTest;
+
+    /** Two control workers prevent a long reconciliation from blocking every session. */
+    static constexpr size_t INTERACTIVE_CONTROL_THREAD_COUNT = 2;
 
     /** Queue one interactive reconciliation away from Drogon's I/O threads. */
     [[nodiscard]] bool enqueueInteractiveControlTask(std::function<void()> task);

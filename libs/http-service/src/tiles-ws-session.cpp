@@ -1,4 +1,5 @@
 #include "tiles-ws-session.h"
+#include "interactive-window.h"
 
 #include "tiles-request-json.h"
 #include "tiles-stream-encoding.h"
@@ -28,6 +29,7 @@
 #include <functional>
 #include <limits>
 #include <map>
+#include <memory_resource>
 #include <mutex>
 #include <optional>
 #include <set>
@@ -75,6 +77,39 @@ struct TilesWsMetrics
     std::atomic<int64_t> obsoleteOwnerCallbacks{0};
 };
 
+/** Count the bytes actually requested by the session's output-key indices (not frame payloads). */
+class RequestIndexMemory final : public std::pmr::memory_resource
+{
+public:
+    std::atomic_size_t allocated{0};
+    std::atomic_size_t peak{0};
+
+private:
+    void* do_allocate(size_t bytes, size_t alignment) override
+    {
+        auto* p = std::pmr::new_delete_resource()->allocate(bytes, alignment);
+        auto const current = allocated.fetch_add(bytes, std::memory_order_relaxed) + bytes;
+        auto high = peak.load(std::memory_order_relaxed);
+        while (high < current &&
+               !peak.compare_exchange_weak(high, current, std::memory_order_relaxed)) {
+        }
+        return p;
+    }
+
+    void do_deallocate(void* p, size_t bytes, size_t alignment) override
+    {
+        std::pmr::new_delete_resource()->deallocate(p, bytes, alignment);
+        allocated.fetch_sub(bytes, std::memory_order_relaxed);
+    }
+
+    bool do_is_equal(std::pmr::memory_resource const& other) const noexcept override
+    {
+        return this == &other;
+    }
+};
+
+RequestIndexMemory gRequestIndexMemory;
+auto const gWindowBudget = std::make_shared<InteractiveWindowBudget>();
 TilesWsMetrics gTilesWsMetrics;
 std::mutex gTrackedSessionsMutex;
 std::vector<std::weak_ptr<class TilesWsSession>> gTrackedSessions;
@@ -145,6 +180,8 @@ std::vector<PartitionId> prioritiesWithin(
  */
 class TilesWsSession : public std::enable_shared_from_this<TilesWsSession>
 {
+    struct StagedRequest;
+
 public:
     /**
      * Bind one session to a weak socket and retained authorization value. The
@@ -348,27 +385,6 @@ public:
     }
 
     /**
-     * Replace only the supplied dictionary offsets under the writer lock. This
-     * changes future serialization state; already queued bytes are not re-encoded.
-     */
-    [[nodiscard]] bool applyStringPoolOffsetsPatch(const nlohmann::json& offsetsJson, std::string& errorMessage)
-    {
-        try {
-            auto parsedOffsets = parseStringPoolOffsetsJson(offsetsJson);
-            std::lock_guard lock(mutex_);
-            for (auto const& [stringPoolId, offset] : parsedOffsets) {
-                committedStringPoolOffsets_[stringPoolId] = offset;
-                writerOffsets_[stringPoolId] = offset;
-            }
-            return true;
-        }
-        catch (const std::exception& e) {
-            errorMessage = fmt::format("Invalid stringPoolOffsets: {}", e.what());
-            return false;
-        }
-    }
-
-    /**
      * Use a positive client ID or advance the automatic counter; supplied IDs need
      * not be unique. The websocket controller must serialize calls to this counter.
      */
@@ -388,100 +404,93 @@ public:
     }
 
     /** Stage indexed chunks and reconcile only one complete logical snapshot. */
-    void updateFromClientRequestMessage(nlohmann::json j, uint64_t requestId)
+    void updateFromClientRequestMessage(nlohmann::json j, uint64_t requestId, size_t wireBytes)
     {
-        if (j.contains("renewals")) {
-            {
-                std::lock_guard lock(mutex_);
-                stagedRequest_.reset();
-            }
-            rejectClientRequest(requestId, "renewals is not supported by protocol 4.0");
-            return;
-        }
-        ClientRequestChunk chunk;
+        std::optional<StagedRequest> completed;
         try {
-            chunk = parseClientRequestChunk(j);
+            if (j.contains("renewals"))
+                throw std::invalid_argument("renewals is not supported by protocol 4.0");
+            auto const chunk = parseClientRequestChunk(j);
+            std::unique_lock lock(mutex_);
+            if (cancelled_)
+                return;
+            if (chunk.index == 0) {
+                stagedRequest_.reset();
+            }
+            else if (
+                !stagedRequest_ || stagedRequest_->requestId != requestId ||
+                stagedRequest_->nextChunkIndex != chunk.index)
+            {
+                throw std::invalid_argument("Invalid request chunk sequence");
+            }
+
+            auto size = stagedRequest_ ? stagedRequest_->size : InteractiveWindowSize{};
+            auto lease = stagedRequest_ ? stagedRequest_->lease : nullptr;
+            auto const* defaults = stagedRequest_ ? &stagedRequest_->envelope : nullptr;
+            // An empty replacement must work even under pressure. Do not retain arbitrary
+            // envelope metadata for it, nor mistake an empty *partial chunk* for a withdrawal.
+            bool const withdraw = !stagedRequest_ && chunk.isLast && j.contains("requests") &&
+                j["requests"].is_array() && j["requests"].empty();
+            if (!withdraw) {
+                bool const fits = size.include(j, wireBytes, defaults);
+                if (!fits || !windowAccount_->tryCharge(lease, size.credits())) {
+                    stagedRequest_.reset();
+                    lock.unlock();
+                    rejectClientRequest(
+                        requestId,
+                        fits ? "Interactive admission is busy; retry the current window." :
+                               "Interactive request exceeds the advertised partition or metadata "
+                               "window.",
+                        fits ? "busy" : "window_exceeded");
+                    return;
+                }
+            }
+
+            // Offsets are connection-level acknowledgements, including on an empty
+            // withdrawal. Apply them once on admission, not replayed from the mailbox.
+            if (auto offsets = j.find("stringPoolOffsets"); offsets != j.end()) {
+                for (auto const& [pool, offset] : parseStringPoolOffsetsJson(*offsets)) {
+                    committedStringPoolOffsets_[pool] = offset;
+                    writerOffsets_[pool] = offset;
+                }
+                j.erase(offsets);
+            }
+            if (!stagedRequest_) {
+                j.erase("chunk");
+                stagedRequest_
+                    .emplace(StagedRequest{requestId, 1, std::move(j), size, std::move(lease)});
+            }
+            else {
+                for (auto& group : j.at("requests")) {
+                    detail::inheritFilterFields(group, j);
+                    stagedRequest_->envelope.at("requests").push_back(std::move(group));
+                }
+                stagedRequest_->size = size;
+                ++stagedRequest_->nextChunkIndex;
+            }
+            if (chunk.isLast) {
+                if (stagedRequest_->envelope["requests"].empty()) {
+                    stagedRequest_->envelope = {{"requests", nlohmann::json::array()}};
+                    stagedRequest_->lease.reset();
+                }
+                completed = std::move(stagedRequest_);
+                stagedRequest_.reset();
+            }
         }
-        catch (const std::exception& e) {
+        catch (std::exception const& e) {
             {
                 std::lock_guard lock(mutex_);
                 stagedRequest_.reset();
             }
-            rejectClientRequest(requestId, fmt::format("Invalid request chunk: {}", e.what()));
+            rejectClientRequest(requestId, e.what());
             return;
         }
-
-        if (!chunk.chunked) {
-            {
-                std::lock_guard lock(mutex_);
-                stagedRequest_.reset();
-            }
-            queueCompletedClientRequest(std::move(j), requestId);
-            return;
-        }
-
-        std::optional<nlohmann::json> completedEnvelope;
-        std::optional<std::string> errorMessage;
-        {
-            std::lock_guard lock(mutex_);
-            auto requestsIt = j.find("requests");
-            if (requestsIt == j.end() || !requestsIt->is_array()) {
-                stagedRequest_.reset();
-                errorMessage = "Missing or invalid 'requests' array in chunk.";
-            } else if (chunk.index == 0) {
-                auto envelope = j;
-                envelope.erase("chunk");
-                envelope["requests"] = nlohmann::json::array();
-                for (auto requestJson : *requestsIt) {
-                    detail::inheritFilterFields(requestJson, j);
-                    envelope["requests"].push_back(std::move(requestJson));
-                }
-                if (chunk.isLast) {
-                    completedEnvelope = std::move(envelope);
-                    stagedRequest_.reset();
-                } else {
-                    stagedRequest_ = StagedRequest{
-                        .requestId = requestId,
-                        .nextChunkIndex = 1,
-                        .envelope = std::move(envelope),
-                    };
-                }
-            } else if (!stagedRequest_ || stagedRequest_->requestId != requestId ||
-                       stagedRequest_->nextChunkIndex != chunk.index) {
-                const auto expectedRequestId = stagedRequest_ ? stagedRequest_->requestId : 0;
-                const auto expectedChunkIndex = stagedRequest_ ? stagedRequest_->nextChunkIndex : 0;
-                stagedRequest_.reset();
-                errorMessage = fmt::format(
-                    "Invalid request chunk sequence: expected chunk {} for request {}, got chunk {} for request {}.",
-                    expectedChunkIndex,
-                    expectedRequestId,
-                    chunk.index,
-                    requestId);
-            } else {
-                for (auto requestJson : *requestsIt) {
-                    detail::inheritFilterFields(requestJson, j);
-                    stagedRequest_->envelope["requests"].push_back(std::move(requestJson));
-                }
-                if (chunk.isLast) {
-                    completedEnvelope = std::move(stagedRequest_->envelope);
-                    stagedRequest_.reset();
-                } else {
-                    stagedRequest_->nextChunkIndex = chunk.index + 1;
-                }
-            }
-        }
-
-        if (errorMessage) {
-            rejectClientRequest(requestId, std::move(*errorMessage));
-            return;
-        }
-        if (completedEnvelope) {
-            queueCompletedClientRequest(std::move(*completedEnvelope), requestId);
-        }
+        if (completed)
+            queueCompletedClientRequest(std::move(*completed));
     }
 
     /** Publish the newest complete snapshot to the per-session reconciliation mailbox. */
-    void queueCompletedClientRequest(nlohmann::json requestJson, uint64_t requestId)
+    void queueCompletedClientRequest(StagedRequest request)
     {
         bool scheduleTask = false;
         {
@@ -497,9 +506,10 @@ public:
             auto const sequence = ++reconciliationSequence_;
             latestReconciliationSequence_.store(sequence, std::memory_order_release);
             pendingReconciliation_ = PendingReconciliation{
-                .requestId = requestId,
+                .requestId = request.requestId,
                 .sequence = sequence,
-                .envelope = std::move(requestJson),
+                .envelope = std::move(request.envelope),
+                .lease = std::move(request.lease),
             };
             if (!reconciliationTaskScheduled_) {
                 reconciliationTaskScheduled_ = true;
@@ -510,10 +520,16 @@ public:
             return;
         }
 
+        scheduleReconciliationTurn();
+    }
+
+    /** Put this connection at the back of the control queue, never once per viewport tile. */
+    void scheduleReconciliationTurn()
+    {
         auto weak = weak_from_this();
         if (service_.enqueueInteractiveControlTask([weak] {
                 if (auto self = weak.lock()) {
-                    self->drainCompletedClientRequests();
+                    self->reconcileOneWindow();
                 }
             }))
         {
@@ -526,62 +542,74 @@ public:
         pendingReconciliation_.reset();
     }
 
-    /** Reconcile one running candidate and then only the newest snapshot that replaced it. */
-    void drainCompletedClientRequests()
+    /** One turn per session: rapid viewport changes cannot monopolize a control worker. */
+    void reconcileOneWindow()
     {
-        while (true) {
-            std::optional<PendingReconciliation> candidate;
-            {
-                std::lock_guard lock(mutex_);
-                if (cancelled_) {
-                    pendingReconciliation_.reset();
-                    reconciliationTaskScheduled_ = false;
-                    return;
-                }
-                if (!pendingReconciliation_) {
-                    reconciliationTaskScheduled_ = false;
-                    return;
-                }
-                candidate = std::move(pendingReconciliation_);
+        std::optional<PendingReconciliation> candidate;
+        {
+            std::lock_guard lock(mutex_);
+            if (cancelled_) {
                 pendingReconciliation_.reset();
+                reconciliationTaskScheduled_ = false;
+                return;
             }
-            try {
-                updateFromClientRequest(
-                    candidate->envelope,
+            if (!pendingReconciliation_) {
+                reconciliationTaskScheduled_ = false;
+                return;
+            }
+            candidate = std::move(pendingReconciliation_);
+            pendingReconciliation_.reset();
+        }
+        try {
+            updateFromClientRequest(
+                candidate->envelope,
+                candidate->requestId,
+                candidate->sequence,
+                candidate->lease);
+        }
+        catch (std::exception const& e) {
+            // One malformed or failing candidate must not strand the
+            // mailbox's scheduled bit and block all later snapshots.
+            if (!shouldAbandonReconciliation(candidate->sequence)) {
+                rejectClientRequest(
                     candidate->requestId,
-                    candidate->sequence);
-            }
-            catch (std::exception const& e) {
-                // One malformed or failing candidate must not strand the
-                // mailbox's scheduled bit and block all later snapshots.
-                if (!shouldAbandonReconciliation(candidate->sequence)) {
-                    rejectClientRequest(
-                        candidate->requestId,
-                        fmt::format("Request reconciliation failed: {}", e.what()));
-                }
-            }
-            catch (...) {
-                if (!shouldAbandonReconciliation(candidate->sequence)) {
-                    rejectClientRequest(
-                        candidate->requestId,
-                        "Request reconciliation failed with an unknown exception.");
-                }
+                    fmt::format("Request reconciliation failed: {}", e.what()));
             }
         }
+        catch (...) {
+            if (!shouldAbandonReconciliation(candidate->sequence)) {
+                rejectClientRequest(
+                    candidate->requestId,
+                    "Request reconciliation failed with an unknown exception.");
+            }
+        }
+
+        {
+            std::lock_guard lock(mutex_);
+            if (!pendingReconciliation_ || cancelled_) {
+                reconciliationTaskScheduled_ = false;
+                return;
+            }
+        }
+        scheduleReconciliationTurn();
     }
 
     /** Report an invalid candidate snapshot without disturbing the active one. */
-    void rejectClientRequest(uint64_t requestId, std::string message)
+    void
+    rejectClientRequest(uint64_t requestId, std::string message, std::string_view admission = {})
     {
-        sendControlMessage(
-            TileLayerStream::MessageType::Status,
-            nlohmann::json::object({
-                {"type", "mapget.tiles.status"},
-                {"requestId", requestId},
-                {"allDone", true},
-                {"requests", nlohmann::json::array()},
-                {"message", std::move(message)},
-            }).dump());
+        nlohmann::json status = {
+            {"type", "mapget.tiles.status"},
+            {"requestId", requestId},
+            {"allDone", true},
+            {"requests", nlohmann::json::array()},
+            {"message", std::move(message)}};
+        if (!admission.empty()) {
+            status["admission"] = {{"code", admission}};
+            if (admission == "busy")
+                status["admission"]["retryAfterMs"] = 250;
+        }
+        sendControlMessage(TileLayerStream::MessageType::Status, status.dump());
     }
 
     /** Stop canceled or superseded request expansion before it can mutate active state. */
@@ -606,7 +634,8 @@ public:
     void updateFromClientRequest(
         const nlohmann::json& j,
         uint64_t requestId,
-        uint64_t sequence)
+        uint64_t sequence,
+        InteractiveWindowBudget::LeasePtr const& lease)
     {
         if (shouldAbandonReconciliation(sequence)) {
             return;
@@ -618,8 +647,8 @@ public:
         }
 
         std::vector<SnapshotRequest> snapshotRequests;
-        std::set<MapPartitionKey> nextPendingTileKeys;
-        std::map<MapPartitionKey, int64_t> nextTilePriorityRanks;
+        std::pmr::set<MapPartitionKey> nextPendingTileKeys{&gRequestIndexMemory};
+        std::pmr::map<MapPartitionKey, int64_t> nextTilePriorityRanks{&gRequestIndexMemory};
         FilterRegistrationState filterRegistrations;
         try {
             snapshotRequests.reserve(requestsIt->size());
@@ -745,27 +774,29 @@ public:
                 [&](FeatureLayerFilterTilesRequest::Ptr const& request)
                 { return !request || request->isDone() || !retainedFilterOutputs.contains(request); });
 
+            activeWindow_ = lease;
             requestId_ = requestId;
             requestInfos_.clear();
             requestStatuses_.clear();
             requestInfos_.reserve(snapshotRequests.size());
             requestStatuses_.resize(snapshotRequests.size(), RequestStatus::Success);
 
-            for (auto const& snapshot : snapshotRequests) {
+            for (auto& snapshot : snapshotRequests) {
                 requestInfos_.push_back(RequestInfo{
                     .mapId = snapshot.request.mapId,
                     .layerId = snapshot.request.layerId,
                     .noDataSourceReason = snapshot.context.noDataSourceReason_,
                     .admissionStatus = snapshot.context.status_,
-                    .pendingKeys = snapshot.pendingKeys,
+                    .pendingKeys = std::move(snapshot.pendingKeys),
                 });
                 if (snapshot.context.status_ != RequestStatus::Success) {
                     continue;
                 }
 
                 std::vector<PartitionId> additions;
-                additions.reserve(snapshot.pendingKeys.size());
-                for (auto const& key : snapshot.pendingKeys) {
+                auto const& pending = requestInfos_.back().pendingKeys;
+                additions.reserve(pending.size());
+                for (auto const& key : pending) {
                     if (activeTileOwners_.contains(key) || activeFilterOwners_.contains(key)) {
                         gTilesWsMetrics.suppressedActiveOutputs.fetch_add(
                             1,
@@ -865,6 +896,10 @@ public:
             pendingTileKeys_.clear();
             handoffRecords_.clear();
             filterRegistrations_.clear();
+            tilePriorityRanks_.clear();
+            requestInfos_.clear();
+            requestStatuses_.clear();
+            activeWindow_.reset();
             stagedRequest_.reset();
             pendingReconciliation_.reset();
             collectAllPullWaitersLocked(PullFrameResult::Status::Closed, pullDispatches);
@@ -873,16 +908,6 @@ public:
         // Abort in-flight requests (best-effort).
         abortRequests(std::move(requestsToAbort));
         abortFilterRequests(std::move(filterRequestsToAbort));
-
-        // Refresh locally cached statuses after aborting.
-        {
-            std::lock_guard lock(mutex_);
-            for (auto& status : requestStatuses_) {
-                if (status == RequestStatus::Open) {
-                    status = RequestStatus::Aborted;
-                }
-            }
-        }
 
         dispatchPullResults(std::move(pullDispatches));
         queueStatusMessage(std::move(reason));
@@ -907,7 +932,7 @@ private:
     {
         detail::ParsedLayerTilesRequest request;
         LayerRequestContext context;
-        std::vector<MapPartitionKey> pendingKeys;
+        std::pmr::vector<MapPartitionKey> pendingKeys;
     };
 
     /** Lightweight metadata emitted in status payloads for each logical request. */
@@ -917,7 +942,7 @@ private:
         std::string layerId;
         NoDataSourceReason noDataSourceReason = NoDataSourceReason::None;
         RequestStatus admissionStatus = RequestStatus::Success;
-        std::vector<MapPartitionKey> pendingKeys;
+        std::pmr::vector<MapPartitionKey> pendingKeys;
     };
 
     /**
@@ -936,6 +961,8 @@ private:
         uint64_t requestId = 0;
         uint64_t nextChunkIndex = 0;
         nlohmann::json envelope;
+        InteractiveWindowSize size;
+        InteractiveWindowBudget::LeasePtr lease;
     };
 
     /** Newest complete replacement snapshot awaiting control-thread reconciliation. */
@@ -944,6 +971,7 @@ private:
         uint64_t requestId = 0;
         uint64_t sequence = 0;
         nlohmann::json envelope;
+        InteractiveWindowBudget::LeasePtr lease;
     };
 
     /** One queued payload-pull frame plus output, dictionary and capacity bookkeeping. */
@@ -1148,10 +1176,10 @@ private:
     }
 
     /** Expand one parsed request into the output keys owned by the transport. */
-    [[nodiscard]] std::vector<MapPartitionKey>
+    [[nodiscard]] std::pmr::vector<MapPartitionKey>
     requestedTileKeys(detail::ParsedLayerTilesRequest const& request) const
     {
-        std::vector<MapPartitionKey> result;
+        std::pmr::vector<MapPartitionKey> result{&gRequestIndexMemory};
         if (request.filterRequest) {
             auto const tileIds = collectFilterPartitionIds(request);
             result.reserve(tileIds.size());
@@ -1249,7 +1277,10 @@ private:
                 }
             }
         });
-        request->onDone_ = [weak, weakRequest](RequestStatus status) {
+        // Charge the original window until this backend owner releases its request storage.
+        request->onDone_ = [weak, weakRequest, lease = activeWindow_](RequestStatus status)
+        {
+            (void)lease;
             if (auto self = weak.lock()) {
                 if (auto owner = weakRequest.lock()) {
                     self->onFilterRequestDone(owner, status);
@@ -1314,7 +1345,10 @@ private:
                     }
                 });
         }
-        request->onDone_ = [weak, weakRequest](RequestStatus status) {
+        // Charge the original window until this backend owner releases its request storage.
+        request->onDone_ = [weak, weakRequest, lease = activeWindow_](RequestStatus status)
+        {
+            (void)lease;
             if (auto self = weak.lock()) {
                 if (auto owner = weakRequest.lock()) {
                     self->onRequestDone(owner, status);
@@ -1364,15 +1398,17 @@ private:
     }
 
     /** Increment queued/sent reference counters for one canonical tile key. */
-    void
-    incrementFrameRefCount(std::map<MapPartitionKey, int64_t>& counts, const MapPartitionKey& key)
+    void incrementFrameRefCount(
+        std::pmr::map<MapPartitionKey, int64_t>& counts,
+        const MapPartitionKey& key)
     {
         counts[key] += 1;
     }
 
     /** Decrement queued/sent reference counters and erase exhausted entries. */
-    void
-    decrementFrameRefCount(std::map<MapPartitionKey, int64_t>& counts, const MapPartitionKey& key)
+    void decrementFrameRefCount(
+        std::pmr::map<MapPartitionKey, int64_t>& counts,
+        const MapPartitionKey& key)
     {
         auto it = counts.find(key);
         if (it == counts.end()) {
@@ -1794,6 +1830,10 @@ private:
             pendingTileKeys_.clear();
             handoffRecords_.clear();
             filterRegistrations_.clear();
+            tilePriorityRanks_.clear();
+            requestInfos_.clear();
+            requestStatuses_.clear();
+            activeWindow_.reset();
             stagedRequest_.reset();
             pendingReconciliation_.reset();
             collectAllPullWaitersLocked(PullFrameResult::Status::Closed, pullDispatches);
@@ -2172,12 +2212,17 @@ private:
             std::lock_guard lock(mutex_);
             requestId = requestId_;
         }
-        return nlohmann::json::object({
-            {"type", "mapget.tiles.request-context"},
-            {"requestId", requestId},
-            {"clientId", clientId_},
-            {"sourcesRevision", service_.sourceCatalogRevision()},
-        }).dump();
+        return nlohmann::json::object(
+                   {
+                       {"type", "mapget.tiles.request-context"},
+                       {"requestId", requestId},
+                       {"clientId", clientId_},
+                       {"sourcesRevision", service_.sourceCatalogRevision()},
+                       {"requestWindow",
+                        {{"maxPartitions", InteractiveWindowSize::MaxPartitions},
+                         {"maxBytes", InteractiveWindowSize::MaxBytes}}},
+                   })
+            .dump();
     }
 
     /** Build the JSON payload for `mapget.sources.changed`. */
@@ -2252,15 +2297,19 @@ private:
     std::vector<RequestStatus> requestStatuses_;
     std::vector<LayerTilesRequest::Ptr> activeRequests_;
     std::vector<FeatureLayerFilterTilesRequest::Ptr> activeFilterRequests_;
-    std::map<MapPartitionKey, LayerTilesRequest::Ptr> activeTileOwners_;
-    std::map<MapPartitionKey, FeatureLayerFilterTilesRequest::Ptr> activeFilterOwners_;
-    std::map<MapPartitionKey, RequestStatus> terminalOutputStatuses_;
-    std::set<MapPartitionKey> pendingTileKeys_;
-    std::map<MapPartitionKey, int64_t> tilePriorityRanks_;
-    std::map<MapPartitionKey, int64_t> queuedTileFrameRefCount_;
-    std::map<MapPartitionKey, HandoffRecord> handoffRecords_;
+    std::pmr::map<MapPartitionKey, LayerTilesRequest::Ptr> activeTileOwners_{&gRequestIndexMemory};
+    std::pmr::map<MapPartitionKey, FeatureLayerFilterTilesRequest::Ptr> activeFilterOwners_{
+        &gRequestIndexMemory};
+    std::pmr::map<MapPartitionKey, RequestStatus> terminalOutputStatuses_{&gRequestIndexMemory};
+    std::pmr::set<MapPartitionKey> pendingTileKeys_{&gRequestIndexMemory};
+    std::pmr::map<MapPartitionKey, int64_t> tilePriorityRanks_{&gRequestIndexMemory};
+    std::pmr::map<MapPartitionKey, int64_t> queuedTileFrameRefCount_{&gRequestIndexMemory};
+    std::pmr::map<MapPartitionKey, HandoffRecord> handoffRecords_{&gRequestIndexMemory};
     FilterRegistrationState filterRegistrations_;
     bool statusEmissionEnabled_ = false;
+    std::shared_ptr<InteractiveWindowBudget::Account> windowAccount_ =
+        std::make_shared<InteractiveWindowBudget::Account>(gWindowBudget);
+    InteractiveWindowBudget::LeasePtr activeWindow_;
     std::optional<StagedRequest> stagedRequest_;
     std::optional<PendingReconciliation> pendingReconciliation_;
     bool reconciliationTaskScheduled_ = false;
@@ -2453,15 +2502,6 @@ std::string tilesWsSessionClientId(const std::shared_ptr<TilesWsSession>& sessio
     return session ? session->clientId() : std::string{};
 }
 
-/** Apply client-reported dictionary offsets; this does not resume a canceled session. */
-bool tilesWsApplyStringPoolOffsetsPatch(
-    const std::shared_ptr<TilesWsSession>& session,
-    const nlohmann::json& offsetsJson,
-    std::string& errorMessage)
-{
-    return session && session->applyStringPoolOffsetsPatch(offsetsJson, errorMessage);
-}
-
 /** Allocate the request id used to correlate status frames with client updates. */
 uint64_t tilesWsAllocateRequestId(
     const std::shared_ptr<TilesWsSession>& session,
@@ -2474,10 +2514,11 @@ uint64_t tilesWsAllocateRequestId(
 void tilesWsUpdateFromClientRequestMessage(
     const std::shared_ptr<TilesWsSession>& session,
     nlohmann::json requestJson,
-    uint64_t requestId)
+    uint64_t requestId,
+    size_t wireBytes)
 {
     if (session) {
-        session->updateFromClientRequestMessage(std::move(requestJson), requestId);
+        session->updateFromClientRequestMessage(std::move(requestJson), requestId, wireBytes);
     }
 }
 
@@ -2547,8 +2588,12 @@ nlohmann::json tilesWebSocketMetricsSnapshotImpl()
         {"pending-controller-frames", pendingControllerFrames},
         {"pending-controller-bytes", pendingControllerBytes},
         {"pending-controller-allocated-bytes", nonNegative(gTilesWsMetrics.pendingAllocatedBytes)},
-        {"peak-pending-controller-allocated-bytes", nonNegative(gTilesWsMetrics.peakPendingAllocatedBytes)},
+        {"peak-pending-controller-allocated-bytes",
+         nonNegative(gTilesWsMetrics.peakPendingAllocatedBytes)},
         {"pending-pull-requests", pendingPullRequests},
+        {"request-window", gWindowBudget->statistics()},
+        {"request-index-allocated-bytes", gRequestIndexMemory.allocated.load()},
+        {"peak-request-index-allocated-bytes", gRequestIndexMemory.peak.load()},
         {"active-output-keys", activeOutputKeys},
         {"queued-output-keys", queuedOutputKeys},
         {"handoff-output-keys", handoffOutputKeys},
