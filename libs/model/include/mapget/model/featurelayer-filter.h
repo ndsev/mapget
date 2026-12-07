@@ -32,6 +32,8 @@ enum class FeatureLayerFilterScope : uint8_t {
     Attribute,
     Relation,
     Auto,
+    ShapePoint,
+    ShapePointAttribute,
 };
 
 NLOHMANN_JSON_SERIALIZE_ENUM(
@@ -41,6 +43,8 @@ NLOHMANN_JSON_SERIALIZE_ENUM(
         {FeatureLayerFilterScope::Attribute, "attribute"},
         {FeatureLayerFilterScope::Relation, "relation"},
         {FeatureLayerFilterScope::Auto, "auto"},
+        {FeatureLayerFilterScope::ShapePoint, "shapepoint"},
+        {FeatureLayerFilterScope::ShapePointAttribute, "shapepoint-attribute"},
     })
 
 /** Scalar request binding available as both a SIMFIL constant and overlay field. */
@@ -94,6 +98,13 @@ struct FeatureLayerStoredRelationOptions
     bool operator==(FeatureLayerStoredRelationOptions const&) const = default;
 };
 
+/** Select declared source measurements, not producer payload paths. */
+struct FeatureLayerPointSeriesOptions
+{
+    std::optional<std::string> attributeType_, attributeLayerType_, field_;
+    bool operator==(FeatureLayerPointSeriesOptions const&) const = default;
+};
+
 /** Definition of one ordered terminal result channel. */
 struct FeatureLayerFilterChannel
 {
@@ -131,6 +142,17 @@ struct FeatureLayerFilterChannel
 
     /** Required exactly when scope is Relation. */
     std::optional<FeatureLayerStoredRelationOptions> relation_;
+
+    std::optional<FeatureLayerPointSeriesOptions> pointSeries_;
+    [[nodiscard]] bool isShapePoint() const
+    {
+        return scope_ == FeatureLayerFilterScope::ShapePoint ||
+            scope_ == FeatureLayerFilterScope::ShapePointAttribute;
+    }
+
+    /** Validate projection and candidate-expansion options before any source partition is
+     * scheduled. */
+    [[nodiscard]] tl::expected<void, simfil::Error> validateScopeOptions() const;
 };
 
 /** One exact relation-traversal root, retained in stable request order. */

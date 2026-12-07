@@ -157,15 +157,21 @@ FeatureLayerFilterScope parseScope(nlohmann::json const& channel)
     }
     if (!found->is_string()) {
         throw std::runtime_error(
-            "channel.scope must be 'feature', 'attribute', 'relation', or 'auto'");
+            "channel.scope must be 'feature', 'attribute', 'relation', 'shapepoint', "
+            "'shapepoint-attribute', or 'auto'");
     }
     auto const value = found->get<std::string>();
     if (value == "feature") return FeatureLayerFilterScope::Feature;
     if (value == "attribute") return FeatureLayerFilterScope::Attribute;
     if (value == "relation") return FeatureLayerFilterScope::Relation;
+    if (value == "shapepoint-attribute")
+        return FeatureLayerFilterScope::ShapePointAttribute;
+    if (value == "shapepoint")
+        return FeatureLayerFilterScope::ShapePoint;
     if (value == "auto") return FeatureLayerFilterScope::Auto;
     throw std::runtime_error(
-        "channel.scope must be 'feature', 'attribute', 'relation', or 'auto'");
+        "channel.scope must be 'feature', 'attribute', 'relation', 'shapepoint', "
+        "'shapepoint-attribute', or 'auto'");
 }
 
 /** Read exactly three finite numbers, or use the supplied default when omission is allowed. */
@@ -263,7 +269,7 @@ FeatureLayerStoredRelationOptions parseRelation(
     return result;
 }
 
-/** Parse channel fields and geometry-name wildcards; cross-field invariants are checked later. */
+/** Parse channel fields and reject conflicting shape-point expansion options at the transport. */
 FeatureLayerFilterChannel parseChannel(
     nlohmann::json const& channelJson)
 {
@@ -337,6 +343,21 @@ FeatureLayerFilterChannel parseChannel(
         found != channelJson.end())
     {
         channel.relation_ = parseRelation(*found);
+    }
+    if (auto options = channelJson.find("pointSeries"); options != channelJson.end()) {
+        if (!options->is_object())
+            throw std::invalid_argument("channel.pointSeries must be an object");
+        for (auto const& [name, _] : options->items())
+            if (name != "attributeType" && name != "attributeLayerType" && name != "field")
+                throw std::invalid_argument("Unknown channel.pointSeries option: " + name);
+        channel.pointSeries_ = FeatureLayerPointSeriesOptions{
+            optionalString(*options, "attributeType", false),
+            optionalString(*options, "attributeLayerType", false),
+            optionalString(*options, "field", false)};
+    }
+    if (channel.isShapePoint() || channel.pointSeries_) {
+        if (auto valid = channel.validateScopeOptions(); !valid)
+            throw std::invalid_argument(valid.error().message);
     }
     return channel;
 }
@@ -693,6 +714,8 @@ std::string scopeToString(FeatureLayerFilterScope scope)
     case FeatureLayerFilterScope::Feature: return "feature";
     case FeatureLayerFilterScope::Attribute: return "attribute";
     case FeatureLayerFilterScope::Relation: return "relation";
+    case FeatureLayerFilterScope::ShapePoint: return "shapepoint";
+    case FeatureLayerFilterScope::ShapePointAttribute: return "shapepoint-attribute";
     case FeatureLayerFilterScope::Auto: return "auto";
     }
     return "feature";
@@ -857,6 +880,16 @@ nlohmann::json filterRequestToJson(
                  ? nlohmann::json(*channel.geometryName_)
                  : nlohmann::json("*")},
         });
+        if (channel.pointSeries_) {
+            auto& out = json["pointSeries"] = nlohmann::json::object();
+            auto const& opt = *channel.pointSeries_;
+            if (opt.attributeType_)
+                out["attributeType"] = *opt.attributeType_;
+            if (opt.attributeLayerType_)
+                out["attributeLayerType"] = *opt.attributeLayerType_;
+            if (opt.field_)
+                out["field"] = *opt.field_;
+        }
         if (channel.pointCloudMaxPoints_) json["pointCloudMaxPoints"] = *channel.pointCloudMaxPoints_;
         if (channel.schemaId_)
             json["schemaId"] = *channel.schemaId_;

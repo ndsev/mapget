@@ -34,11 +34,11 @@ support:
   alias for JSON Lines.
 
 Binary producers and consumers must use the same major/minor stream version.
-The current format, 6.3.0, changes static dictionary IDs to include schema enum
-`rawValue` and field-multiplicity metadata; readers reject older streams before interpreting their
-payload fields. Rebuild and deploy native servers, binary datasource clients
-and browser WASM together. Its schema artifacts use MapSchema codec 7 and
-SchemaPool codec 4, which likewise reject older encodings.
+Version 6.6 adds a sparse sample-locator column to feature subsets. Native
+services, binary datasource clients and browser WASM must agree on major/minor;
+6.5 frames are not silently reinterpreted. The new producer-level continuation
+declaration opts the affected MapSchema into codec 11; existing versioned
+artifacts do not acquire a new identity just to use the sample query scope.
 
 `/filter` JSON Lines interleaves status records with payload records. Select
 payloads by `type: "PartitionSubsetLayer"`; do not assume the first line is a
@@ -447,6 +447,13 @@ At most 4096 distinct canonical feature IDs are accepted per envelope. The
 service may load/cache the complete source tile internally, but only the named
 features cross this response boundary.
 
+The common binary header and service JSON identify the catalog provider by
+`sourceId`. A response restricted to feature IDs retains that provider, even
+if no requested feature exists. For a shape-point pick, request the recorded
+provider and partition, find the canonical feature ID, then look up the original
+geometry and vertex ordinals. A missing host or out-of-range ordinal yields no
+pick. Matching the provider does not prove that its data has not changed.
+
 `tileIdsByNextStage` and filter fields are rejected. Close the HTTP connection
 to cancel an in-flight stream.
 
@@ -500,24 +507,26 @@ Every channel has a unique `channelId` and a request scope:
 - `feature`: evaluate terminal feature rows;
 - `attribute`: expand each admitted feature into attribute/validity contexts;
 - `relation`: traverse stored relations;
+- `shapepoint` visits each original vertex of the selected source geometries.
+- `shapepoint-attribute` visits the declared measurement candidates at those vertices; its output channel still has terminal scope `shapepoint`.
 - `auto`: normalize `entryFilter` using `LayerSchema` and select feature or
   attribute scope before constructing the result.
 
 The returned channel stores one concrete terminal scope: `feature`,
-`attribute`, `relation`, or `group`.
+`attribute`, `relation`, `shapepoint`, or `group`.
 
 Candidate evaluation is deliberately split:
 
 1. `featureTypes`, geometry selectors, and `featureFilter` gate feature roots.
 2. Scope expansion creates the terminal candidate.
-3. `entryFilter` gates that feature, attribute-validity, or relation context.
+3. `entryFilter` gates the resulting feature, attribute-validity, relation, or original shape-point context.
 4. `featureFields` are evaluated on the owning feature; `entryFields` are
    evaluated on the terminal context.
 
 All filters and fields are schema-compiled in their actual context.
 `rewrite: true` only enables `LayerSchema::normalizeSearchQuery()` for
 `entryFilter`; `rewrite: false` does not disable ordinary schema compilation.
-Relation channels require `rewrite: false`.
+Relation and shape-point channels require `rewrite: false`.
 
 Prepared-search channels may include `schemaId` with the exact artifact identity used during client-side interpretation. The service checks it against the selected datasource before requesting any tiles. A mismatch rejects the request with a preparation-required diagnostic. These channels carry explicit predicates and scope with `rewrite: false`; the server compiles that meaning without selecting an alternative interpretation.
 
@@ -546,6 +555,91 @@ dictionary is an explicit materialization failure.
 
 `bindings` accepts null, boolean, signed integer, finite floating-point, and
 string values. Bindings are available as SIMFIL constants and overlay fields.
+
+<!-- mcp:
+title: "Filter shape-point contexts"
+keywords: ["shapepoint", "original vertex", "curvature", "slope", "$pointIndex", "$pointCount", "$heading", "$attributes"]
+-->
+### Shape-point contexts
+
+Set `scope` to `shapepoint` to query original vertices within a selected geometry.
+`geometryTypes` and `geometryName` select the **source geometry**. A line selector
+therefore returns point rows for its vertices. Omitting the name visits each
+matching geometry. Shape-point channels support feature and entry predicates
+and projections. Point-cloud sampling, grouping and relation options are incompatible.
+
+```json
+{
+  "channelId": "lane-curvature",
+  "scope": "shapepoint",
+  "featureTypes": ["Lane"],
+  "geometryTypes": 2,
+  "geometryName": "ADAS",
+  "entryFilter": "$pointIndex == 1",
+  "entryFields": ["$attributes.LaneAdasLayerWithGeo.CURVATURE.*.curvature"]
+}
+```
+
+The point context exposes the host through `$feature`, its selected geometry
+through `$geometry`, the geometry ordinal through `$geometryOrdinal` and the
+original vertex ordinal through `$pointIndex`.
+`$pointCount` is the number of original vertices in that geometry (or visible
+geometry slice), including coincident vertices. Use
+`$pointIndex == $pointCount - 1` to select its last vertex, not the last row
+that happened to pass a filter.
+
+`$heading` is the line's horizontal digitization direction in degrees clockwise
+from true north, in `[0, 360)`. At a bend it bisects the incoming and outgoing
+great-circle bearings at the vertex; at an endpoint it uses the one available direction.
+Neighbours come from the source geometry, even when filtered out. Equal
+horizontal positions are skipped regardless of altitude. Non-line geometries,
+isolated vertices and undefined tangents (such as a U-turn) yield `null`, not
+a made-up northward heading. Both fields are named lookups only: neither is
+traversed by a wildcard or added to every result row. Request either in
+`entryFields` for its ordered projection over HTTP or the interactive stream.
+
+`$attributes.<layer>.<name>.*` traverses the applicable attribute occurrences
+at that vertex. A datasource can publish measurements, units and sample
+provenance with a point-series declaration. Omit the entry filter to draw every
+original vertex and supply a fallback style for missing measurements.
+
+Each `shapePointEntries` row includes `featureId`, `geometryOrdinal`,
+`sourceGeometryType`, the optional `geometryName`, `pointIndex`, and the
+three-component `position`. Feature and entry projections retain their ordered
+slots and per-expression errors. Filtering preserves source order, repeated
+coordinates and the indices of geometry slices. The terminal row ordinal counts
+only retained vertices. Picking or inspecting a row uses its original geometry
+and vertex ordinals on the host from the local dependency's partition and provider.
+
+### One row per measurement
+
+```json
+{
+  "channelId": "lane-curvature-readings",
+  "scope": "shapepoint-attribute",
+  "featureTypes": ["Lane"],
+  "geometryName": "ADAS",
+  "pointSeries": {"attributeLayerType": "LaneAdasLayerWithGeo", "attributeType": "CURVATURE", "field": "curvature"},
+  "entryFields": ["$sample.value", "$sample.status", "$sample.contributors.*.recordIndex", "$heading"]
+}
+```
+
+`attributeLayerType` and `attributeType` are optional full-match regular
+expressions on the declared attribute layer and name; `field` is an exact
+decoded output name. Without `field`, each matching binding must expose
+exactly one distinct output field: ambiguous bindings report the available
+names and emit no rows. A nonmatching binding, absent optional field or vertex
+with no sample emits nothing. A status-only sample still has its own row.
+
+The entry context inherits the original vertex and adds named-only `$sample`,
+`$attribute` (the occurrence), `$name`, `$layer`, `$attributeIndex`,
+`$fieldName`, and `$candidateIndex`. A returned `shapePointEntries` row adds
+`"sampleLocator":{"attributeIndex":0,"fieldName":"curvature","candidateIndex":1}`.
+The candidate index is within that occurrence and field **at that vertex
+before the entry predicate**. Two equal readings are distinct. Interpret it
+with the row's source partition, host, geometry ordinal and point index.
+Ordinary vertex rows have no locator. The HTTP and interactive transports use
+the same definition and binary output.
 
 <!-- mcp:
 title: "Filter attribute contexts"
@@ -688,9 +782,9 @@ positive TTL, the subset does not expire. It also inherits source `info()` and
 contains:
 
 - ordered channels and their concrete scope/field schemas;
-- typed `FeatureEntry`, `AttributeValidityEntry`, `RelationEntry`, or
-  `GroupEntry` arrays;
-- source dependencies with `MapTileKey` and `sourceFeatureCount`;
+- typed `FeatureEntry`, `AttributeValidityEntry`, `RelationEntry`,
+  `ShapePointEntry` or `GroupEntry` arrays;
+- source dependencies with `sourceTileKey`, `sourceFeatureCount` and `sourceId`;
 - scalar `Filter/Entries/*#count` statistics and
   `Filter/Geometry/Vertices#count` for cheap pre-deserialization accounting;
 - aggregated issues and SIMFIL traces;
