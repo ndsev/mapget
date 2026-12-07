@@ -1061,6 +1061,21 @@ TEST_CASE(
     CHECK(small.receivedTileCount() == 1);
     CHECK(source->fillCount(shared) == 1);
 
+    // Sharing a tile is not required for progress. Allow just the leading bulk
+    // fills to release worker permits, never the tail of either 128-tile request.
+    auto const privateTile = TileId::fromTileXY(count + 1, 0, 10);
+    small.send(request(2, {privateTile.value()}).dump());
+    REQUIRE(small.waitForRequestStatus(2));
+    std::set<PartitionId> leadingTiles{privateTile};
+    for (size_t i = 0; i != 12; ++i)
+        leadingTiles.insert(TileId::fromValue(window.at(i)));
+    source->release(leadingTiles);
+    REQUIRE(small.waitForDone(5s));
+    REQUIRE(small.error().empty());
+    CHECK(small.receivedTileCount() == 2);
+    CHECK(source->fillCount(privateTile) == 1);
+    CHECK(source->fillCount(TileId::fromValue(window.back())) == 0);
+
     // Keep only the last new key after a pan, and disconnect the other consumer
     // without draining its HTTP outbox. No stale payload should survive the replacement.
     auto const final = TileId::fromTileXY(count, 0, 10);
