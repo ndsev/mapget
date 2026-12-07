@@ -475,6 +475,7 @@ parseFeatureReferenceJson(PartitionFeatureLayer& tile, nlohmann::json const& jso
 {
     std::string canonicalId;
     std::optional<std::string> externalMapId;
+    std::optional<std::string> externalType;
 
     if (json.is_string()) {
         canonicalId = json.get<std::string>();
@@ -511,8 +512,12 @@ parseFeatureReferenceJson(PartitionFeatureLayer& tile, nlohmann::json const& jso
         if (idIt == json.end() || !idIt->is_string())
             raiseImport(
                 "Feature references require a canonical local string or named `id` object.");
-        if (externalMapId && *externalMapId != tile.mapId())
-            raiseImport("Foreign feature references require `typeId` and named `id` parts.");
+        if (externalMapId && *externalMapId != tile.mapId()) {
+            auto type = json.find("typeId");
+            if (type == json.end() || !type->is_string() || type->get_ref<std::string const&>().empty())
+                raiseImport("Foreign feature references require a non-empty `typeId`.");
+            externalType = type->get<std::string>();
+        }
         canonicalId = idIt->get<std::string>();
     }
     else {
@@ -524,8 +529,13 @@ parseFeatureReferenceJson(PartitionFeatureLayer& tile, nlohmann::json const& jso
     ParsedFeatureReferenceJson parsed;
     std::string error;
     if (!parseFeatureIdString(canonicalId, *tile.layerInfo(), parsed.featureId_, &error)) {
+        if (externalType)
+            raiseImport(fmt::format(
+                "Could not resolve foreign string ID without a matching declared ID composition: {}", error));
         raiseImport(error);
     }
+    if (externalType && *externalType != parsed.featureId_.typeId_)
+        raiseImport("Foreign feature reference `typeId` does not match the canonical string ID.");
     parsed.externalMapId_ = std::move(externalMapId);
     return parsed;
 }

@@ -1,4 +1,5 @@
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/matchers/catch_matchers_string.hpp>
 
 #include <chrono>
 #include <filesystem>
@@ -399,7 +400,10 @@ TEST_CASE(
       "features": [{
         "type": "Feature",
         "geometry": null,
-        "relations": [{"name": "target", "target": "Target.7"}]
+        "relations": [
+          {"name": "target", "target": "Target.7"},
+          {"name": "foreign", "target": {"mapId": "Remote", "typeId": "Target", "id": "Target.8"}}
+        ]
       }]
     })json"_json;
     REQUIRE_NOTHROW(tile->fromJson(input, GeoJsonImportOptions{.strict_ = false}));
@@ -409,6 +413,34 @@ TEST_CASE(
     REQUIRE(output["features"][0]["typeId"] == "Road");
     REQUIRE(output["features"][0]["id"] == "Road.0");
     REQUIRE(output["features"][0]["relations"][0]["target"] == "Target.7");
+    CHECK(output["features"][0]["relations"][1]["target"] ==
+          R"json({"mapId":"Remote","typeId":"Target","id":{"targetId":8}})json"_json);
+}
+
+TEST_CASE("Foreign GeoJSON string IDs require a matching declared identity", "[GeoJsonImport]")
+{
+    auto tile = makeTile(131073, makeRoadLayerInfo());
+    auto input = R"json({"type":"FeatureCollection","features":[{
+        "type":"Feature","typeId":"Road","id":"Road.77.X.1","geometry":null,
+        "relations":[{"name":"link","target":{"mapId":"Remote","typeId":"Road","id":"Road.88.DE%2EBY.7"}}]
+    }]})json"_json;
+    auto& target = input["features"][0]["relations"][0]["target"];
+    SECTION("Percent-encoded parts are decoded and exported by name") {
+        REQUIRE_NOTHROW(tile->fromJson(input));
+        CHECK(tile->toJson()["features"][0]["relations"][0]["target"] ==
+              R"json({"mapId":"Remote","typeId":"Road","id":{"tileId":88,"regionId":"DE.BY","roadId":7}})json"_json);
+    }
+    SECTION("The type must be declared") {
+        target["typeId"] = "Undeclared";
+        target["id"] = "Undeclared.7";
+        REQUIRE_THROWS_WITH(tile->fromJson(input),
+            Catch::Matchers::ContainsSubstring("matching declared ID composition"));
+    }
+    SECTION("The declared type agrees with the canonical ID") {
+        target["typeId"] = "Other";
+        REQUIRE_THROWS_WITH(tile->fromJson(input),
+            Catch::Matchers::ContainsSubstring("does not match the canonical string ID"));
+    }
 }
 
 TEST_CASE(
