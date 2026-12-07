@@ -90,7 +90,8 @@ void DataSourceRegistry::compose(std::vector<RegisteredDataSource::Ptr>& sources
                 owners.push_back(owner);
             metadata.mapFormat_ = {};
             metadata.schemaId_.clear();
-            metadata.setMapSchema(MapSchema::compose(std::move(format), owners));
+            metadata.setMapSchema(MapSchema::compose(
+                std::move(format), owners, MapSchema::IdentityPolicy::BaseWithAddOns));
             replacement->info = std::make_shared<DataSourceInfo const>(std::move(metadata));
         }
         else if (metadata.layers_.size() != replacement->nativeInfo->layers_.size()) {

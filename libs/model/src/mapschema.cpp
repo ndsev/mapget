@@ -2600,7 +2600,10 @@ std::span<TypeId const> MapSchema::schemaRemap(std::string_view sourceIdentity) 
     return found->second;
 }
 
-MapSchema::ConstPtr MapSchema::compose(MapFormat format, std::span<ConstPtr const> inputs)
+MapSchema::ConstPtr MapSchema::compose(
+    MapFormat format,
+    std::span<ConstPtr const> inputs,
+    IdentityPolicy identityPolicy)
 {
     format = MapFormat::fromJson(format.toJson());
     if (inputs.empty() || inputs.size() > 256)
@@ -2615,17 +2618,18 @@ MapSchema::ConstPtr MapSchema::compose(MapFormat format, std::span<ConstPtr cons
     }
     if (owners.size() == 1 && owners.front()->format() == format)
         return owners.front();
-    auto key = "compose-v1:" + format.toJson().dump();
+    auto key = "compose-v1:" + std::to_string(static_cast<int>(identityPolicy)) + ":" +
+        format.toJson().dump();
     for (auto const& owner : owners)
         key += ":" + std::string(owner->schemaId());
     // Do not share this cache key with the native reader: decoded artifacts have
     // the same content identity but deliberately no producer translation tables.
     return getOrBuild(
         std::move(key),
-        [format = std::move(format), owners = std::move(owners)]
+        [format = std::move(format), owners = std::move(owners), identityPolicy]
         {
             auto result = std::make_shared<MapSchema>(format);
-            Impl::CompositionBuilder(*result->schema_, owners).build();
+            Impl::CompositionBuilder(*result->schema_, owners).build(identityPolicy);
             result->finalize();
             return result;
         });

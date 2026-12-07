@@ -208,9 +208,13 @@ no available target layer, yet still be encoded in a same-map relation or validi
 Layers declare only what they actually produce, using `newFeature(name)` with a
 registered identity, or `newFeature(info)` to register and produce in one call.
 Different layers can provide different payload schemas for the same identity.
-Same-name compositions must agree in part names, ordering, datatypes and
-optional/synthetic flags; conflicting definitions fail, including during legacy
-import and add-on composition. Description-only differences reuse the first prose.
+Same-name identities must agree in their ordered compositions. A datasource
+add-on may instead use a subset of the base's compositions for a shared type:
+each composition must match the part names, order, datatypes and optional/synthetic
+flags exactly. The published schema keeps the base's primary ID, its alternatives
+and its top-level ID fields; the add-on's addressing fields are not feature data.
+Types introduced only by add-ons still require exact identities across contributors.
+Description-only differences reuse the first prose.
 `LayerSchema::getTypeInfo()` and `LayerInfo::getTypeInfo()` forward to the map-wide
 inventory. They do **not** establish production or routing eligibility; use
 `LayerSchema::producesFeatureType()` or `featureTypes()` for that.
