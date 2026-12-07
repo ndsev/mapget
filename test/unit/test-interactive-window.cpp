@@ -65,7 +65,7 @@ TEST_CASE(
     auto budget = std::make_shared<InteractiveWindowBudget>(120, 24);
     auto slow = std::make_shared<InteractiveWindowBudget::Account>(budget);
     auto other = std::make_shared<InteractiveWindowBudget::Account>(budget);
-    auto small = std::make_shared<InteractiveWindowBudget::Account>(budget);
+    auto smallAccount = std::make_shared<InteractiveWindowBudget::Account>(budget);
     InteractiveWindowBudget::LeasePtr active, running, mailbox, extra, otherWindow, smallWindow;
     auto reserved = [&]
     {
@@ -81,7 +81,7 @@ TEST_CASE(
     CHECK_FALSE(extra);
     REQUIRE_FALSE(
         other->tryCharge(otherWindow, 17));  // rejected growth leaves the old lease intact
-    REQUIRE(small->tryCharge(smallWindow, 8));
+    REQUIRE(smallAccount->tryCharge(smallWindow, 8));
     CHECK(reserved() == 120);
 
     // Stage -> mailbox -> backend references are ownership transfers, not three

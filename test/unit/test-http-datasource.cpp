@@ -983,12 +983,12 @@ TEST_CASE(
 
     auto layer = source->info().getLayer("BlockingLayer");
     WsTilesClient first(service.port(), layer), slow(service.port(), layer, false),
-        small(service.port(), layer);
+        smallViewer(service.port(), layer);
     auto metrics = detail::tilesWebSocketMetricsSnapshot;
     auto const baseline = metrics();
     REQUIRE(first.connect(true));
     REQUIRE(slow.connect(true, "/tiles"));  // legacy route has the same hard admission boundary
-    REQUIRE(small.connect(true));
+    REQUIRE(smallViewer.connect(true));
     REQUIRE(first.waitForClientId(5s));
     auto const limits = first.requestWindow();
     auto const count = limits.at("maxPartitions").get<size_t>();
@@ -1053,26 +1053,26 @@ TEST_CASE(
 
     // The small viewer can join, receive, and finish while neither bulk viewer drains.
     auto const shared = TileId::fromValue(window.front());
-    small.send(request(1, {window.front()}).dump());
-    REQUIRE(small.waitForRequestStatus(1));
+    smallViewer.send(request(1, {window.front()}).dump());
+    REQUIRE(smallViewer.waitForRequestStatus(1));
     source->release({shared});
-    REQUIRE(small.waitForDone(5s));
-    REQUIRE(small.error().empty());
-    CHECK(small.receivedTileCount() == 1);
+    REQUIRE(smallViewer.waitForDone(5s));
+    REQUIRE(smallViewer.error().empty());
+    CHECK(smallViewer.receivedTileCount() == 1);
     CHECK(source->fillCount(shared) == 1);
 
     // Sharing a tile is not required for progress. Allow just the leading bulk
     // fills to release worker permits, never the tail of either 128-tile request.
     auto const privateTile = TileId::fromTileXY(count + 1, 0, 10);
-    small.send(request(2, {privateTile.value()}).dump());
-    REQUIRE(small.waitForRequestStatus(2));
+    smallViewer.send(request(2, {privateTile.value()}).dump());
+    REQUIRE(smallViewer.waitForRequestStatus(2));
     std::set<PartitionId> leadingTiles{privateTile};
     for (size_t i = 0; i != 12; ++i)
         leadingTiles.insert(TileId::fromValue(window.at(i)));
     source->release(leadingTiles);
-    REQUIRE(small.waitForDone(5s));
-    REQUIRE(small.error().empty());
-    CHECK(small.receivedTileCount() == 2);
+    REQUIRE(smallViewer.waitForDone(5s));
+    REQUIRE(smallViewer.error().empty());
+    CHECK(smallViewer.receivedTileCount() == 2);
     CHECK(source->fillCount(privateTile) == 1);
     CHECK(source->fillCount(TileId::fromValue(window.back())) == 0);
 
@@ -1092,9 +1092,9 @@ TEST_CASE(
     // A real browser includes dictionary offsets even with its final empty replacement.
     auto const withdraw = R"({"requestId":5,"requests":[],"stringPoolOffsets":{}})";
     first.send(withdraw);
-    small.send(withdraw);
+    smallViewer.send(withdraw);
     REQUIRE(first.waitForRequestStatus(5));
-    REQUIRE(small.waitForRequestStatus(5));
+    REQUIRE(smallViewer.waitForRequestStatus(5));
     auto const deadline = std::chrono::steady_clock::now() + 5s;
     nlohmann::json idle;
     do {
@@ -1110,7 +1110,7 @@ TEST_CASE(
         baseline["request-window"]["reserved-credits"]);
     CHECK(idle["request-index-allocated-bytes"] == baseline["request-index-allocated-bytes"]);
     first.stop();
-    small.stop();
+    smallViewer.stop();
 }
 
 TEST_CASE("Interactive aggregate status is sampled when sent", "[HttpDataSource][interactive-status]")
