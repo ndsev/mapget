@@ -632,21 +632,20 @@ void Service::Impl::launchDataSourceConstruction(
                 }
                 catch (std::exception const& error) {
                     if (isCurrentConstruction(generation)) {
-                        markCatalogConstructionFailed(
-                            generation,
-                            fmt::format(
-                                "Exception while making datasource at index {}: {}",
-                                configIndex,
-                                error.what()));
+                        auto message = fmt::format(
+                            "Exception while making datasource at index {}: {}",
+                            configIndex,
+                            error.what());
+                        log().error("{}", message);
+                        markCatalogConstructionFailed(generation, std::move(message));
                     }
                 }
                 catch (...) {
                     if (isCurrentConstruction(generation)) {
-                        markCatalogConstructionFailed(
-                            generation,
-                            fmt::format(
-                                "Unknown exception while making datasource at index {}.",
-                                configIndex));
+                        auto message = fmt::format(
+                            "Unknown exception while making datasource at index {}.", configIndex);
+                        log().error("{}", message);
+                        markCatalogConstructionFailed(generation, std::move(message));
                     }
                 }
                 finish();
