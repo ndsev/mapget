@@ -38,8 +38,9 @@ struct GeoJsonImportOptions
  *
  * Depending on `options`, this either expects mapget's JSON profile or
  * performs best-effort adaptation from generic GeoJSON. The layer must also have
- * no ID prefix. Features/geometry precede shared sequences, relations, properties
- * and attribute validities so compact references can resolve their dependencies.
+ * no ID prefix. Features/geometry precede shared sequences, each feature's relations
+ * and properties, then attribute validities. Best-effort import warns and skips
+ * invalid relations, remapping property references to their surviving targets.
  * Errors throw after any preceding mutations; discard the target on failure.
  * GeometryCollection expansion is one level; nested collections are unsupported.
  */

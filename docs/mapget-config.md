@@ -605,6 +605,12 @@ composition. The importer normalizes the string to named parts. A
 reference-only identity declaration is sufficient; it does not have to be a
 feature type produced by that datasource.
 
+These datasources skip individual invalid relations and report a tile warning
+with the owning feature and relation. Geometry, properties and valid
+relations remain available. A property reference to a skipped relation is
+imported as null; references to surviving relations keep their original
+targets. Strict model imports still reject invalid relations.
+
 Declare the actual feature types and ID parts in `dataSourceInfo`, for example:
 
 ```yaml

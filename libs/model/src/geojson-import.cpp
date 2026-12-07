@@ -18,6 +18,7 @@
 #include <chrono>
 #include <limits>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -183,6 +184,40 @@ void validateIdPartValue(FeatureIdentity::Part idPart, std::variant<int64_t, std
     return json.is_object() && json.size() == 1 && json.contains("$mapgetRelation");
 }
 
+[[nodiscard]] uint32_t relationReferenceIndex(nlohmann::json const& index)
+{
+    if (!index.is_number_integer())
+        raiseImport("$mapgetRelation must be encoded as an integer.");
+    if (!index.is_number_unsigned() && index.get<int64_t>() < 0)
+        raiseImport("$mapgetRelation must not be negative.");
+    auto const ordinal = index.get<uint64_t>();
+    if (ordinal >= Relation::InvalidFeatureRelationIndex)
+        raiseImport("$mapgetRelation exceeds the supported relation-reference range.");
+    return static_cast<uint32_t>(ordinal);
+}
+
+/** Rewrite property references from input ordinals after omitting invalid relations.
+ * Preserve nested positions, replacing only references to omitted relations with null.
+ */
+void remapRelationReferences(nlohmann::json& json, std::vector<uint32_t> const& ordinals)
+{
+    if (isRelationReferenceJson(json)) {
+        auto& index = json.at("$mapgetRelation");
+        auto const original = relationReferenceIndex(index);
+        if (original < ordinals.size()) {
+            if (ordinals[original] == Relation::InvalidFeatureRelationIndex)
+                json = nullptr;
+            else
+                index = ordinals[original];
+        }
+        return;
+    }
+    if (json.is_structured()) {
+        for (auto& child : json)
+            remapRelationReferences(child, ordinals);
+    }
+}
+
 /** Recursively check whether generic JSON import needs mapget-specific
  * relation-reference handling.
  */
@@ -217,25 +252,8 @@ void validateIdPartValue(FeatureIdentity::Part idPart, std::variant<int64_t, std
         if (!feature) {
             raiseImport("$mapgetRelation can only be imported inside feature properties.");
         }
-        auto const& relationIndexJson = json.at("$mapgetRelation");
-        if (!relationIndexJson.is_number_integer() && !relationIndexJson.is_number_unsigned()) {
-            raiseImport("$mapgetRelation must be encoded as an integer.");
-        }
-        uint64_t relationIndex = 0;
-        if (relationIndexJson.is_number_unsigned()) {
-            relationIndex = relationIndexJson.get<uint64_t>();
-        }
-        else {
-            auto const signedIndex = relationIndexJson.get<int64_t>();
-            if (signedIndex < 0) {
-                raiseImport("$mapgetRelation must not be negative.");
-            }
-            relationIndex = static_cast<uint64_t>(signedIndex);
-        }
-        if (relationIndex >= Relation::InvalidFeatureRelationIndex) {
-            raiseImport("$mapgetRelation exceeds the supported relation-reference range.");
-        }
-        auto relation = feature->getRelation(static_cast<uint32_t>(relationIndex));
+        auto const relationIndex = relationReferenceIndex(json.at("$mapgetRelation"));
+        auto relation = feature->getRelation(relationIndex);
         if (!relation) {
             raiseImport(fmt::format("Feature has no relation at index {}.", relationIndex));
         }
@@ -948,22 +966,14 @@ struct DeferredAttributeValidity
     nlohmann::json validityJson_;
 };
 
-/** Defer relation import until feature IDs, host geometry and shared
- * AttrPointSequence definitions exist.
+/** Once features and shared point sequences exist, import each feature's
+ * relations before its properties can reference them by ordinal.
  */
-struct DeferredRelation
+struct DeferredFeatureFields
 {
     model_ptr<Feature> feature_;
-    nlohmann::json relationJson_;
-};
-
-/** Defer property import until top-level relations are available for
- * `$mapgetRelation` references.
- */
-struct DeferredProperties
-{
-    model_ptr<Feature> feature_;
-    nlohmann::json propertiesJson_;
+    nlohmann::json const* relations_;
+    nlohmann::json const* properties_;
 };
 
 /** Import one attribute payload object, excluding deferred validity handling. */
@@ -1180,6 +1190,57 @@ void importRelation(
     }
 
     feature->addRelation(relation);
+}
+
+/** Recover only relation-local data errors. The relation is attached to the
+ * feature by importRelation only after all of its fields have been decoded.
+ */
+std::vector<uint32_t> importRelations(
+    PartitionFeatureLayer& tile,
+    DeferredFeatureFields const& fields,
+    GeoJsonImportOptions const& options,
+    AttrPointSequenceRegistry const& attrPointSequences)
+{
+    if (!fields.relations_)
+        return {};
+    if (!fields.relations_->is_array())
+        raiseImport("Feature relations must be encoded as an array.");
+
+    std::vector<uint32_t> ordinals;
+    uint32_t originalOrdinal = 0;
+    uint32_t nextOrdinal = 0;
+    for (auto const& json : *fields.relations_) {
+        auto skip = [&](std::exception const& error) {
+            if (options.strict_)
+                throw;
+            if (ordinals.empty()) {
+                for (uint32_t i = 0; i < originalOrdinal; ++i)
+                    ordinals.push_back(i);
+            }
+            auto name = json.is_object() ? json.find("name") : json.end();
+            tile.addWarning(fmt::format(
+                "Skipped relation {} '{}' on feature '{}': {}",
+                originalOrdinal,
+                name != json.end() && name->is_string() ? name->get_ref<std::string const&>() : "",
+                fields.feature_->id()->toString(),
+                error.what()));
+            ordinals.push_back(Relation::InvalidFeatureRelationIndex);
+        };
+        try {
+            importRelation(tile, fields.feature_, json, options, attrPointSequences);
+            if (!ordinals.empty())
+                ordinals.push_back(nextOrdinal);
+            ++nextOrdinal;
+        }
+        catch (std::runtime_error const& error) {
+            skip(error);
+        }
+        catch (nlohmann::json::exception const& error) {
+            skip(error);
+        }
+        ++originalOrdinal;
+    }
+    return ordinals;
 }
 
 /** Resolve one geometry by stable feature-local ordinal. */
@@ -1408,8 +1469,7 @@ void importGeoJson(
     }
 
     std::vector<DeferredAttributeValidity> deferredValidities;
-    std::vector<DeferredRelation> deferredRelations;
-    std::vector<DeferredProperties> deferredProperties;
+    std::vector<DeferredFeatureFields> deferredFields;
 
     uint32_t fallbackFeatureIndex = 0;
     for (auto const& featureJson : geoJson.at("features")) {
@@ -1471,43 +1531,32 @@ void importGeoJson(
         if (propertiesIt != featureJson.end() && attributesIt != featureJson.end()) {
             raiseImport("Feature must not contain both 'properties' and its 'attributes' alias.");
         }
-        if (propertiesIt != featureJson.end() || attributesIt != featureJson.end()) {
-            // `attributes` is accepted as an import-only alias; JSON export stays
-            // GeoJSON-compatible and emits the canonical `properties` key.
-            deferredProperties.push_back(DeferredProperties{
+        // `attributes` is an import-only alias for the canonical `properties` key.
+        auto properties = propertiesIt != featureJson.end() ? propertiesIt : attributesIt;
+        auto relations = featureJson.find("relations");
+        if (relations != featureJson.end() || properties != featureJson.end())
+            deferredFields.push_back({
                 feature,
-                propertiesIt != featureJson.end() ? *propertiesIt : *attributesIt});
-        }
-        if (featureJson.contains("relations")) {
-            deferredRelations.push_back(DeferredRelation{feature, featureJson.at("relations")});
-        }
+                relations != featureJson.end() ? &*relations : nullptr,
+                properties != featureJson.end() ? &*properties : nullptr});
     }
 
     // Shared interwoven types must exist before relation or attribute
     // validities resolve their compact sequence references.
     auto attrPointSequences = importAttrPointSequences(tile, geoJson);
 
-    // All target IDs are now present, and relation validities can resolve shared
-    // sequence definitions. Feature-local relation ordinals must exist before properties
-    // import relation tokens.
-    for (auto& deferred : deferredRelations) {
-        if (!deferred.relationJson_.is_array()) {
-            raiseImport("Feature relations must be encoded as an array.");
+    for (auto const& fields : deferredFields) {
+        auto ordinals = importRelations(tile, fields, options, attrPointSequences);
+        if (!fields.properties_)
+            continue;
+        if (ordinals.empty()) {
+            importProperties(tile, fields.feature_, *fields.properties_, options, deferredValidities);
         }
-        for (auto const& relationJson : deferred.relationJson_) {
-            importRelation(tile, deferred.feature_, relationJson, options, attrPointSequences);
+        else {
+            auto properties = *fields.properties_;
+            remapRelationReferences(properties, ordinals);
+            importProperties(tile, fields.feature_, properties, options, deferredValidities);
         }
-    }
-
-    // Properties are imported after relations so nested `$mapgetRelation`
-    // tokens can resolve to the owning feature's canonical relation objects.
-    for (auto& deferred : deferredProperties) {
-        importProperties(
-            tile,
-            deferred.feature_,
-            deferred.propertiesJson_,
-            options,
-            deferredValidities);
     }
 
     // Attribute validities may reference local features and property import creates the attributes.

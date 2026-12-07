@@ -443,6 +443,54 @@ TEST_CASE("Foreign GeoJSON string IDs require a matching declared identity", "[G
     }
 }
 
+TEST_CASE("Best-effort GeoJSON import preserves valid relations and property references", "[GeoJsonImport]")
+{
+    auto tile = makeTile(131073, makeRoadLayerInfo());
+    auto input = R"json({"type":"FeatureCollection","features":[{
+        "type":"Feature","typeId":"Road","id":"Road.77.X.1",
+        "geometry":{"type":"LineString","coordinates":[[11,48],[12,48]]},
+        "relations":[
+            {"name":"before","target":"Road.77.X.2"},
+            {"name":"unknown","target":{"mapId":"Remote","typeId":"Undeclared","id":"Undeclared.3"}},
+            {"name":"after","target":{"mapId":"Remote","typeId":"Road","id":"Road.77.X.3"}},
+            {"name":4,"target":"Road.77.X.2"}
+        ],
+        "properties":{
+            "name":"Surviving road",
+            "links":[{"$mapgetRelation":0},{"$mapgetRelation":1},{"nested":{"$mapgetRelation":2}}],
+            "layer":{"routing":{"other":{"target":{"$mapgetRelation":2}}}}
+        }
+    },{
+        "type":"Feature","typeId":"Road","id":"Road.77.X.2","geometry":null
+    }]})json"_json;
+
+    SECTION("Strict mode still rejects the invalid foreign target") {
+        REQUIRE_THROWS_WITH(tile->fromJson(input),
+            Catch::Matchers::ContainsSubstring("matching declared ID composition"));
+    }
+    SECTION("Best-effort mode skips bad relations and retains both features") {
+        REQUIRE_NOTHROW(tile->fromJson(input, {.strict_ = false}));
+        REQUIRE(tile->warnings().size() == 2);
+        CHECK_THAT(tile->warnings()[0], Catch::Matchers::ContainsSubstring(
+            "Skipped relation 1 'unknown' on feature 'Road.77.X.1'"));
+        CHECK_THAT(tile->warnings()[1], Catch::Matchers::ContainsSubstring(
+            "Skipped relation 3 '' on feature 'Road.77.X.1'"));
+        auto output = tile->toJson();
+        REQUIRE(output["features"].size() == 2);
+        auto const& feature = output["features"][0];
+        REQUIRE(feature["geometry"]["type"] == "LineString");
+        REQUIRE(feature["relations"].size() == 2);
+        CHECK(feature["relations"][0]["target"] == "Road.77.X.2");
+        CHECK(feature["relations"][1]["target"] ==
+            R"json({"mapId":"Remote","typeId":"Road","id":{"tileId":77,"regionId":"X","roadId":3}})json"_json);
+        CHECK(feature["properties"]["name"] == "Surviving road");
+        CHECK(feature["properties"]["links"] ==
+            R"json([{"$mapgetRelation":0},null,{"nested":{"$mapgetRelation":1}}])json"_json);
+        CHECK(feature["properties"]["layer"]["routing"]["other"]["target"] ==
+            R"json({"$mapgetRelation":1})json"_json);
+    }
+}
+
 TEST_CASE(
     "PartitionFeatureLayer GeoJSON import accepts attributes as properties alias",
     "[GeoJsonImport]")
