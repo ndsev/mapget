@@ -421,7 +421,7 @@ TEST_CASE("Foreign GeoJSON string IDs require a matching declared identity", "[G
 {
     auto tile = makeTile(131073, makeRoadLayerInfo());
     auto input = R"json({"type":"FeatureCollection","features":[{
-        "type":"Feature","typeId":"Road","id":"Road.77.X.1","geometry":null,
+        "type":"Feature","typeId":"Road","id":"Road.77.X.1","tileId":77,"regionId":"X","roadId":1,"geometry":null,
         "relations":[{"name":"link","target":{"mapId":"Remote","typeId":"Road","id":"Road.88.DE%2EBY.7"}}]
     }]})json"_json;
     auto& target = input["features"][0]["relations"][0]["target"];
@@ -447,7 +447,7 @@ TEST_CASE("Best-effort GeoJSON import preserves valid relations and property ref
 {
     auto tile = makeTile(131073, makeRoadLayerInfo());
     auto input = R"json({"type":"FeatureCollection","features":[{
-        "type":"Feature","typeId":"Road","id":"Road.77.X.1",
+        "type":"Feature","typeId":"Road","id":"Road.77.X.1","tileId":77,"regionId":"X","roadId":1,
         "geometry":{"type":"LineString","coordinates":[[11,48],[12,48]]},
         "relations":[
             {"name":"before","target":"Road.77.X.2"},
@@ -461,7 +461,7 @@ TEST_CASE("Best-effort GeoJSON import preserves valid relations and property ref
             "layer":{"routing":{"other":{"target":{"$mapgetRelation":2}}}}
         }
     },{
-        "type":"Feature","typeId":"Road","id":"Road.77.X.2","geometry":null
+        "type":"Feature","typeId":"Road","id":"Road.77.X.2","tileId":77,"regionId":"X","roadId":2,"geometry":null
     }]})json"_json;
 
     SECTION("Strict mode still rejects the invalid foreign target") {
