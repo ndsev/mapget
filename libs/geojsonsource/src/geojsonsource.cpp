@@ -253,6 +253,16 @@ struct ParsedHttpUrl
     return *decodedBody;
 }
 
+[[nodiscard]] std::string decodeFetchedGeoJson(std::string body)
+{
+    if (!looksLikeGzip(body))
+        return body;
+    auto decoded = gunzip(body);
+    if (!decoded)
+        raise("Failed to decompress a fetched GeoJSON response.");
+    return std::move(*decoded);
+}
+
 [[nodiscard]] std::optional<DataSourceInfo> loadConfiguredDataSourceInfo(
     std::optional<nlohmann::json> const& inlineJson,
     std::string const& location,
@@ -271,7 +281,7 @@ struct ParsedHttpUrl
 
     nlohmann::json infoJson;
     if (looksLikeHttpUrl(location)) {
-        auto body = fetchText ? fetchText(location) : fetchHttpTextOnce(location);
+        auto body = fetchText ? decodeFetchedGeoJson(fetchText(location)) : fetchHttpTextOnce(location);
         infoJson = parseStructuredDocument(body, location);
     }
     else
@@ -1084,7 +1094,7 @@ std::string GeoJsonEndpointSource::fetchTileBody(int32_t tileId, std::string_vie
 {
     auto url = renderTileUrl(tileId, layerId);
     if (fetchText_)
-        return fetchText_(url);
+        return decodeFetchedGeoJson(fetchText_(url));
 
     auto parsedUrl = splitHttpUrl(url);
     auto client = impl_->acquireClient(parsedUrl.origin);
