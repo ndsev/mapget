@@ -558,7 +558,7 @@ public:
     struct SchemaKey
     {
         simfil::SchemaType type;
-        SchemaKey(simfil::SchemaType const& root) : type(root.retain()) {}
+        explicit SchemaKey(simfil::SchemaType const& root) : type(root.retain()) {}
         auto operator<=>(SchemaKey const& other) const
         {
             return std::pair{type.pool(), type.id()} <=>
@@ -1166,6 +1166,14 @@ private:
         // against one feature type can fail even when another type is valid.
         std::set<std::pair<Scope, ExpressionEvaluator::SchemaKey>> rejectedPointFilterSchemas_;
         std::unique_ptr<SampleBindings> sampleBindings_;
+
+        bool rejectsPointSchema(Scope scope, simfil::SchemaType const& schema) const
+        {
+            // Successful channels need no pool lease just to check an empty rejection cache.
+            return !rejectedPointFilterSchemas_.empty() &&
+                rejectedPointFilterSchemas_
+                    .contains({scope, ExpressionEvaluator::SchemaKey{schema}});
+        }
     };
 
     using FeatureIdCacheKey = std::pair<simfil::Model const*, uint32_t>;
@@ -1313,7 +1321,8 @@ void FeatureLayerFilterRequest::SourceEvaluation::rejectFilterCandidate(
         occurrences);
     if (failure.compilation_) {
         if (channel.definition_.isShapePoint()) {
-            channel.rejectedPointFilterSchemas_.emplace(scope, rootSchema);
+            channel.rejectedPointFilterSchemas_
+                .emplace(scope, ExpressionEvaluator::SchemaKey{rootSchema});
             return;
         }
         channel.filterCompilationFailed_ = true;
@@ -2241,7 +2250,7 @@ void FeatureLayerFilterRequest::SourceEvaluation::scanFeature(
         auto& channel = channels_[channelIndex];
         if (!channel.active_ || channel.filterCompilationFailed_ ||
             !featureTypeAllowed(feature, channel) ||
-            channel.rejectedPointFilterSchemas_.contains({Scope::Feature, featureSchema}))
+            channel.rejectsPointSchema(Scope::Feature, featureSchema))
         {
             continue;
         }
@@ -2372,7 +2381,7 @@ struct FeatureLayerFilterRequest::SourceEvaluation::PointScan
         pointSchema = source.sourceLayer_.layerSchema()->shapePointQueryType(feature->typeId());
         if (!definition.entryFilter_)
             return true;
-        if (channel.rejectedPointFilterSchemas_.contains({Scope::ShapePoint, *pointSchema}))
+        if (channel.rejectsPointSchema(Scope::ShapePoint, *pointSchema))
             return false;
         auto terminal =
             source.evaluator_->selectsTerminalPoint(*definition.entryFilter_, *pointSchema);
@@ -2504,7 +2513,7 @@ struct FeatureLayerFilterRequest::SourceEvaluation::PointScan
         simfil::SchemaType const& schema,
         std::optional<ShapePointSampleLocator> const& locator)
     {
-        if (bySample && channel.rejectedPointFilterSchemas_.contains({Scope::ShapePoint, schema}))
+        if (bySample && channel.rejectsPointSchema(Scope::ShapePoint, schema))
             return true;
         ExpressionEvaluator::ValueCache pointEvaluations;
         if (definition.entryFilter_) {

@@ -98,11 +98,9 @@ Json exportMember(T const& value, std::function<void(size_t)> const& reserve = {
         auto result = Json::object();
         point_schema::members(
             value,
-            [&result, &reserve](std::string_view key, auto const& member)
+            [&result, &reserve]<class Member>(std::string_view key, Member const& member)
             {
-                if constexpr (
-                    std::is_same_v<T, PointSeries> &&
-                    std::is_same_v<std::decay_t<decltype(member)>, bool>)
+                if constexpr (std::is_same_v<T, PointSeries> && std::is_same_v<Member, bool>)
                     if (key == "occurrenceContinuations" && !member)
                         return;  // Keep the interchange projection stable for older declarations.
                 result[key] = exportMember(member, reserve);
@@ -455,7 +453,8 @@ class MapSchema::Impl::PointBuilder
         bool required = false;
         bool multimap = false;
         Edge() = default;
-        Edge(TypeId id, Role role = Role::Data, bool required = false)
+        explicit Edge(TypeId id) : Edge(id, Role::Data) {}
+        Edge(TypeId id, Role role, bool required = false)
             : types{id}, role(role), required(required)
         {
         }
@@ -468,10 +467,176 @@ class MapSchema::Impl::PointBuilder
     };
     using Sites = std::map<std::string, std::map<std::string, Site, std::less<>>, std::less<>>;
 
+    // Generated edges and physical accessor walks draw on the same per-build budget.
+    class WorkBudget
+    {
+        size_t used_ = 0;
+
+    public:
+        void charge(size_t n = 1)
+        {
+            if (constexpr size_t limit = 16 * 1024 * 1024; n > limit - used_)
+                throw std::length_error("Point schema validation work budget exceeded.");
+            used_ += n;
+        }
+    };
+
+    /** Resolves declaration operands against the producer's physical schema only.
+     * Generated query fields and their private type IDs are never valid inputs here. */
+    class RawOperands
+    {
+        Impl const& graph_;
+        WorkBudget& budget_;
+
+        struct LeafWalk
+        {
+            Nodes result;
+            std::set<TypeId> done;
+            std::set<TypeId> active;
+            bool discovery;
+        };
+
+        void visitLeaf(LeafWalk& sets, TypeId id)
+        {
+            budget_.charge();
+            if (!graph_.valid(id) || graph_.data(id).flags) {
+                if (sets.discovery)
+                    return;
+                invalid("unknown or derived type in a raw accessor");
+            }
+            if (sets.done.contains(id))
+                return;
+            if (sets.active.size() == 128 || !sets.active.insert(id).second) {
+                if (sets.discovery)
+                    return;
+                invalid("cyclic or excessive alternatives in a raw accessor");
+            }
+            auto type = graph_.pool.schemaType(id);
+            if (!type.alternatives().empty()) {
+                for (auto child : type.alternatives())
+                    visitLeaf(sets, child);
+            }
+            else if (Schema::kindNameId(type.kind()) != Schema::kindNameId(Kind::Null))
+                sets.result.push_back(id);
+            sets.active.erase(id);
+            sets.done.insert(id);
+        }
+
+    public:
+        RawOperands(Impl const& graph, WorkBudget& budget) : graph_(graph), budget_(budget) {}
+
+        /** Expand choice arms, never arrays or wildcard/context edges. A null arm means absence. */
+        Nodes leaves(Nodes const& roots, bool discovery = false)
+        {
+            LeafWalk sets{.discovery = discovery};
+            for (auto id : roots)
+                visitLeaf(sets, id);
+            unique(sets.result);
+            return std::move(sets.result);
+        }
+
+        /** Paths are literal object members. A named choice may select its arm while locating
+         * records; once a record is selected every possible element must support its operands.
+         */
+        Nodes follow(Nodes ids, Path const& path, bool selectChoice = false)
+        {
+            std::set<Nodes> positions{std::move(ids)};
+            for (auto const& key : path) {
+                std::set<Nodes> next;
+                for (auto const& position : positions) {
+                    bool matched = false;
+                    for (auto id : leaves(position)) {
+                        budget_.charge();
+                        auto type = graph_.pool.schemaType(id);
+                        auto field = type.field(key);
+                        if (!field && selectChoice && only(type, Value::Object))
+                            continue;
+                        if (!only(type, Value::Object) || !field || field.name() != key ||
+                            field.role() == Role::Context || field.multimap() ||
+                            field.types().empty())
+                            invalid("unresolved or non-scalar traversal at " + key);
+                        auto types = field.types();
+                        budget_.charge(types.size());
+                        next.emplace(types.begin(), types.end());
+                        matched = true;
+                    }
+                    // A named arm can discriminate a choice. Once two arms have matched,
+                    // a valid tail in one must not hide a broken accessor in the other.
+                    if (!matched)
+                        invalid("no declaration for path member " + key);
+                }
+                positions = std::move(next);
+            }
+            ids.clear();
+            for (auto const& position : positions) {
+                auto resolved = leaves(position);
+                ids.insert(ids.end(), resolved.begin(), resolved.end());
+            }
+            unique(ids);
+            if (ids.empty())
+                invalid("raw path has no concrete target");
+            return ids;
+        }
+
+        Nodes elements(Nodes const& arrays)
+        {
+            Nodes result;
+            for (auto id : leaves(arrays)) {
+                auto type = graph_.pool.schemaType(id);
+                auto items = type.elements();
+                if (!only(type, Value::Array) || items.empty())
+                    invalid("expected a typed array of records or column values");
+                budget_.charge(items.size());
+                result.insert(result.end(), items.begin(), items.end());
+            }
+            return follow(std::move(result), {});
+        }
+
+        /** Use the literal domain when it is known. A broader integer domain (e.g. uint8 for a
+         * bit width) still requires a runtime check; only an impossible domain fails publication.
+         */
+        void numeric(
+            Nodes const& ids,
+            bool integral,
+            std::optional<Bound> minimum = {},
+            std::optional<Bound> maximum = {})
+        {
+            for (auto id : ids) {
+                auto type = graph_.pool.schemaType(id);
+                if (!only(type, Value::Int) && (integral || !only(type, Value::Float)))
+                    invalid(
+                        integral ? "expected an integer operand" : "expected a numeric operand");
+                if (auto d = type.numericDomain()) {
+                    if ((minimum && d->maximum && less(*d->maximum, *minimum)) ||
+                        (maximum && d->minimum && less(*maximum, *d->minimum)))
+                        invalid("numeric operand is outside its declared bounds");
+                }
+            }
+        }
+
+        /** The widest possible bound across arms; an unbounded arm prevents an absence proof. */
+        std::optional<Bound> outerBound(Nodes const& ids, bool upper) const
+        {
+            std::optional<Bound> result;
+            for (auto id : ids) {
+                auto domain = graph_.pool.schemaType(id).numericDomain();
+                if (!domain)
+                    return {};
+                auto const& bound = upper ? domain->maximum : domain->minimum;
+                if (!bound)
+                    return {};
+                if (!result || (upper ? less(*result, *bound) : less(*bound, *result)))
+                    result = bound;
+            }
+            return result;
+        }
+    };
+
     Impl& graph_;
     MapSchema& pool_;
     bool verify_;
-    size_t work_ = 0;
+    WorkBudget budget_;
+    RawOperands operands_{graph_, budget_};
     PointQueryPool* view_ = nullptr;
     std::map<std::string, TypeId, std::less<>> generated_;
     std::set<TypeId> used_;
@@ -482,13 +647,6 @@ class MapSchema::Impl::PointBuilder
     TypeId path_ = 0;
     std::map<TypeId, Nodes> markerSamples_;
 
-    void charge(size_t n = 1)
-    {
-        if (constexpr size_t limit = 16 * 1024 * 1024; n > limit - work_)
-            throw std::length_error("Point schema validation work budget exceeded.");
-        work_ += n;
-    }
-
     TypeId raw(TypeId id) const { return view_ ? view_->raw(id) : id; }
 
     Nodes raw(Nodes ids) const
@@ -497,142 +655,6 @@ class MapSchema::Impl::PointBuilder
             for (auto& id : ids)
                 id = view_->raw(id);
         return ids;
-    }
-
-    struct LeafWalk
-    {
-        Nodes result;
-        std::set<TypeId> done;
-        std::set<TypeId> active;
-        bool discovery;
-    };
-
-    void visitLeaf(LeafWalk& sets, TypeId id)
-    {
-        charge();
-        if (!graph_.valid(id) || graph_.data(id).flags) {
-            if (sets.discovery)
-                return;
-            invalid("unknown or derived type in a raw accessor");
-        }
-        if (sets.done.contains(id))
-            return;
-        if (sets.active.size() == 128 || !sets.active.insert(id).second) {
-            if (sets.discovery)
-                return;
-            invalid("cyclic or excessive alternatives in a raw accessor");
-        }
-        auto type = pool_.schemaType(id);
-        if (!type.alternatives().empty()) {
-            for (auto child : type.alternatives())
-                visitLeaf(sets, child);
-        }
-        else if (Schema::kindNameId(type.kind()) != Schema::kindNameId(Kind::Null))
-            sets.result.push_back(id);
-        sets.active.erase(id);
-        sets.done.insert(id);
-    }
-
-    /** Expand choice arms, never arrays or wildcard/context edges. A null arm means absence. */
-    Nodes leaves(Nodes const& roots, bool discovery = false)
-    {
-        LeafWalk sets{.discovery = discovery};
-        for (auto id : roots)
-            visitLeaf(sets, id);
-        unique(sets.result);
-        return std::move(sets.result);
-    }
-
-    /** Paths are literal object members. A named choice may select its arm while locating
-     * records; once a record is selected every possible element must support its operands.
-     */
-    Nodes follow(Nodes ids, Path const& path, bool selectChoice = false)
-    {
-        std::set<Nodes> positions{std::move(ids)};
-        for (auto const& key : path) {
-            std::set<Nodes> next;
-            for (auto const& position : positions) {
-                bool matched = false;
-                for (auto id : leaves(position)) {
-                    charge();
-                    auto type = pool_.schemaType(id);
-                    auto field = type.field(key);
-                    if (!field && selectChoice && only(type, Value::Object))
-                        continue;
-                    if (!only(type, Value::Object) || !field || field.name() != key ||
-                        field.role() == Role::Context || field.multimap() || field.types().empty())
-                        invalid("unresolved or non-scalar traversal at " + key);
-                    auto types = field.types();
-                    charge(types.size());
-                    next.emplace(types.begin(), types.end());
-                    matched = true;
-                }
-                // A named arm can discriminate a choice. Once two arms have matched,
-                // a valid tail in one must not hide a broken accessor in the other.
-                if (!matched)
-                    invalid("no declaration for path member " + key);
-            }
-            positions = std::move(next);
-        }
-        ids.clear();
-        for (auto const& position : positions) {
-            auto resolved = leaves(position);
-            ids.insert(ids.end(), resolved.begin(), resolved.end());
-        }
-        unique(ids);
-        if (ids.empty())
-            invalid("raw path has no concrete target");
-        return ids;
-    }
-
-    Nodes elements(Nodes const& arrays)
-    {
-        Nodes result;
-        for (auto id : leaves(arrays)) {
-            auto type = pool_.schemaType(id);
-            auto items = type.elements();
-            if (!only(type, Value::Array) || items.empty())
-                invalid("expected a typed array of records or column values");
-            charge(items.size());
-            result.insert(result.end(), items.begin(), items.end());
-        }
-        return follow(std::move(result), {});
-    }
-
-    /** Use the literal domain when it is known. A broader integer domain (e.g. uint8 for a
-     * bit width) still requires a runtime check; only an impossible domain fails publication.
-     */
-    void numeric(
-        Nodes const& ids,
-        bool integral,
-        std::optional<Bound> minimum = {},
-        std::optional<Bound> maximum = {})
-    {
-        for (auto id : ids) {
-            auto type = pool_.schemaType(id);
-            if (!only(type, Value::Int) && (integral || !only(type, Value::Float)))
-                invalid(integral ? "expected an integer operand" : "expected a numeric operand");
-            if (auto d = type.numericDomain()) {
-                if ((minimum && d->maximum && less(*d->maximum, *minimum)) ||
-                    (maximum && d->minimum && less(*maximum, *d->minimum)))
-                    invalid("numeric operand is outside its declared bounds");
-            }
-        }
-    }
-
-    /** The widest possible bound across arms; an unbounded arm prevents an absence proof. */
-    std::optional<Bound> outerBound(Nodes const& ids, bool upper) const
-    {
-        std::optional<Bound> result;
-        for (auto id : ids) {
-            auto domain = pool_.schemaType(id).numericDomain();
-            auto bound = domain ? (upper ? domain->maximum : domain->minimum) : std::nullopt;
-            if (!bound)
-                return {};
-            if (!result || (upper ? less(*result, *bound) : less(*bound, *result)))
-                result = bound;
-        }
-        return result;
     }
 
     /** A closed generated node is verified against its producer-derived fields on read.
@@ -677,7 +699,7 @@ class MapSchema::Impl::PointBuilder
         std::string_view unit = {},
         bool open = false)
     {
-        charge(1 + fields.size() + items.size());
+        budget_.charge(1 + fields.size() + items.size());
         auto [pos, inserted] = generated_.try_emplace(key, 0);
         if (!inserted && used_.contains(pos->second))
             return pos->second;
@@ -734,13 +756,13 @@ class MapSchema::Impl::PointBuilder
     Fields fieldsOf(Nodes const& types)
     {
         Fields result;
-        for (auto id : leaves(types, true)) {
+        for (auto id : operands_.leaves(types, true)) {
             if (!only(pool_.schemaType(id), Value::Object))
                 continue;
             pool_.schemaType(id).forEachField(
                 [&](auto const& f)
                 {
-                    charge(1 + f.types().size());
+                    budget_.charge(1 + f.types().size());
                     auto& edge = result[std::string(f.name())];
                     edge.role = f.role();
                     edge.multimap |= f.multimap();
@@ -786,7 +808,7 @@ class MapSchema::Impl::PointBuilder
                     auto owns = [&](TypeId t)
                     {
                         for (auto const& site : graph_.ownerSites(graph_.data(t).owners)) {
-                            charge();
+                            budget_.charge();
                             if ((!site.featureLayer ||
                                  graph_.name(site.featureLayer) == featureLayer) &&
                                 graph_.name(site.feature) == featureName &&
@@ -798,7 +820,7 @@ class MapSchema::Impl::PointBuilder
                     };
                     bool named = owns(id);
                     if (!named)
-                        for (auto arm : leaves({id}, true))
+                        for (auto arm : operands_.leaves({id}, true))
                             named |= owns(arm);
                     if (named) {
                         // Keep the whole physical edge: a second target may not have a
@@ -823,11 +845,11 @@ class MapSchema::Impl::PointBuilder
     void requireStoredTags(Nodes const& attributes)
     {
         // Follow stored Attribute positions, not a virtual marker or a record's own field.
-        for (auto id : follow(attributes, {"validity"})) {
+        for (auto id : operands_.follow(attributes, {"validity"})) {
             Nodes entries{id};
             if (only(pool_.schemaType(id), Value::Array))
-                entries = elements(entries);
-            for (auto tag : follow(entries, {"tag"}))
+                entries = operands_.elements(entries);
+            for (auto tag : operands_.follow(entries, {"tag"}))
                 if (!only(pool_.schemaType(tag), Value::String))
                     invalid("taggedValidity requires stored string tags");
         }
@@ -840,10 +862,10 @@ class MapSchema::Impl::PointBuilder
         std::optional<std::string_view>& axisUnit)
     {
         if (axis != Position::Kind::VertexMeasure) {
-            numeric(ids, axis != Position::Kind::Distance, int64_t{0}, upper);
+            operands_.numeric(ids, axis != Position::Kind::Distance, int64_t{0}, upper);
             return;
         }
-        numeric(ids, false);  // An M coordinate can have a negative origin.
+        operands_.numeric(ids, false);  // An M coordinate can have a negative origin.
         for (auto id : ids)
             if (auto d = pool_.schemaType(id).numericDomain(); d && !d->unit.empty()) {
                 if (axisUnit && *axisUnit != d->unit)
@@ -867,11 +889,11 @@ class MapSchema::Impl::PointBuilder
         std::optional<Bound> upper;
         if (axis == Position::Kind::Fraction) {
             auto bits = p.bits_.empty() ?
-                follow(attributes, p.bitsFromAttribute_, true) :
+                operands_.follow(attributes, p.bitsFromAttribute_, true) :
                 operand(p.bits_);
-            numeric(bits, true, int64_t{1}, int64_t{63});
+            operands_.numeric(bits, true, int64_t{1}, int64_t{63});
             unsigned maxBits = 63;
-            if (auto width = outerBound(bits, true); width && less(*width, int64_t{63}))
+            if (auto width = operands_.outerBound(bits, true); width && less(*width, int64_t{63}))
                 maxBits = std::visit([](auto n) { return static_cast<unsigned>(n); }, *width);
             upper = (uint64_t{1} << maxBits) - 1;
             }
@@ -881,13 +903,13 @@ class MapSchema::Impl::PointBuilder
                 checkStation(ids, axis, upper, axisUnit);
             };
             if (axis == Position::Kind::VertexMeasure)
-                station(elements(follow(attributes, p.vertexMeasures_, true)));
+                station(operands_.elements(operands_.follow(attributes, p.vertexMeasures_, true)));
             station(start);
             if (p.kind_ == Position::Kind::Interval) {
                 auto end = operand(p.end_);
                 station(end);
-                auto first = outerBound(start, false);
-                auto last = outerBound(end, true);
+                auto first = operands_.outerBound(start, false);
+                auto last = operands_.outerBound(end, true);
                 if (first && last &&
                     (less(*last, *first) ||
                      ((!p.includeStart_ || !p.includeEnd_) && !less(*first, *last))))
@@ -916,11 +938,11 @@ class MapSchema::Impl::PointBuilder
             !only(type, Value::Bytes) && !type.isBitmask())
             invalid("point output is not a declared scalar: " + field.name_);
         if (codec || linear || !field.unit_.empty())
-            numeric({id}, codec && !codec->codes_.empty());
+            operands_.numeric({id}, codec && !codec->codes_.empty());
         auto domain = type.numericDomain();
-        auto u = !field.unit_.empty() ? std::string_view(field.unit_) :
-            domain                    ? domain->unit :
-                                        std::string_view{};
+        std::string_view u = field.unit_;
+        if (u.empty() && domain)
+            u = domain->unit;
         if (shape.unit && *shape.unit != u)
             invalid("conflicting physical units for " + field.name_);
         shape.unit = std::string(u);
@@ -929,8 +951,8 @@ class MapSchema::Impl::PointBuilder
             shape.transformed |= domain->scale != 1 || domain->offset != 0;
         // A shared table must be viable for every selected encoded scalar type.
         if (codec && domain && !codec->codes_.empty()) {
-            numeric({id}, true, {}, codec->codes_.front().raw_);
-            numeric({id}, true, codec->codes_.back().raw_);
+            operands_.numeric({id}, true, {}, codec->codes_.front().raw_);
+            operands_.numeric({id}, true, codec->codes_.back().raw_);
         }
     }
 
@@ -972,9 +994,9 @@ class MapSchema::Impl::PointBuilder
         Nodes const& attributes,
         TypeId feature)
     {
-        auto branches = elements(follow(attributes, s.branches_, true));
-        auto target = follow(branches, s.branchTarget_);
-        auto host = follow({feature}, s.hostTarget_);
+        auto branches = operands_.elements(operands_.follow(attributes, s.branches_, true));
+        auto target = operands_.follow(branches, s.branchTarget_);
+        auto host = operands_.follow({feature}, s.hostTarget_);
         auto kind = [this](TypeId id)
         {
             auto t = pool_.schemaType(id);
@@ -991,7 +1013,7 @@ class MapSchema::Impl::PointBuilder
         for (auto id : target)
             if (kind(id) != expected)
                 invalid("incompatible referenced profile target type");
-        auto local = follow(branches, s.branchRecords_);
+        auto local = operands_.follow(branches, s.branchRecords_);
         records.insert(records.end(), local.begin(), local.end());
         unique(records);
         return target;
@@ -1002,20 +1024,20 @@ class MapSchema::Impl::PointBuilder
     std::map<std::string, Output, std::less<>>
     outputs(LayerSchema const& layer, PointSeries const& s, Nodes const& attributes, TypeId feature)
     {
-        auto records = follow(attributes, s.records_, true);
+        auto records = operands_.follow(attributes, s.records_, true);
         Nodes alternatives;
         if (!s.branches_.empty())
             alternatives = addReferencedRecords(records, s, attributes, feature);
         if (!s.parallel_)
-            records = elements(records);
+            records = operands_.elements(records);
         else
             for (auto id : records)
                 if (!only(pool_.schemaType(id), Value::Object))
                     invalid("parallel records require an object of columns");
         auto operand = [this, &records, &s](Path const& path)
         {
-            auto result = follow(records, path);
-            return s.parallel_ ? elements(result) : result;
+            auto result = operands_.follow(records, path);
+            return s.parallel_ ? operands_.elements(result) : result;
         };
         checkAxisOperands(s, attributes, operand);
         if (!s.alternative_.empty()) {
@@ -1063,16 +1085,16 @@ class MapSchema::Impl::PointBuilder
                       Role::Data,
                       true}},
                     {"value", out.physical},
-                    {"status", string_},
-                    {"lower", number_},
-                    {"upper", number_},
-                    {"unit", string_}};
+                    {"status", Edge{string_}},
+                    {"lower", Edge{number_}},
+                    {"upper", Edge{number_}},
+                    {"unit", Edge{string_}}};
                 if (series->occurrenceContinuations_)
-                    candidate["continuation"] = string_;
+                    candidate["continuation"] = Edge{string_};
                 if (!out.alternative.empty())
                     candidate["alternative"].types = raw(std::move(out.alternative));
                 auto value = node(sampleKey, Kind::Object, std::move(candidate));
-                samples[name] = node(sampleKey + "/list", Kind::Array, {}, {value});
+                samples[name] = Edge{node(sampleKey + "/list", Kind::Array, {}, {value})};
                 if (!view_ && !series->markerTag_.empty())
                     markerFields[name] = samples[name];
                 if (fields)
@@ -1083,7 +1105,7 @@ class MapSchema::Impl::PointBuilder
             auto marker = node(key + "/marker-samples", Kind::Object, std::move(markerFields));
             // Some tiles annotate a union Attribute, others its selected physical arm.
             // The shared attribute-query root must include all *possible* named uses.
-            auto attrs = leaves(site.attributes);
+            auto attrs = operands_.leaves(site.attributes);
             attrs.insert(attrs.end(), site.attributes.begin(), site.attributes.end());
             unique(attrs);
             bool bound = false;
@@ -1110,7 +1132,7 @@ class MapSchema::Impl::PointBuilder
         fields["$attributeIndex"] = {integer_, Role::Data, true};
         fields["$layer"] = {string_, Role::Data, true};
         fields["$name"] = {string_, Role::Data, true};
-        fields["$layerId"] = integer_;
+        fields["$layerId"] = Edge{integer_};
         fields["$validities"] = {indices_, Role::Data, true};
         auto hide = [&](std::string_view name)
         {
@@ -1153,7 +1175,7 @@ class MapSchema::Impl::PointBuilder
         }
         fields["$samples"] = {sampleTypes(key, layer, site, feature, &fields), Role::Context};
         auto open = std::ranges::any_of(
-            leaves(site.attributes, true),
+            operands_.leaves(site.attributes, true),
             [&](TypeId id) { return pool_.schemaType(id).open(); });
         return node(key, Kind::Object, std::move(fields), {}, {}, open);
     }
@@ -1619,7 +1641,18 @@ public:
  * recent slots across this module also own their views, while their sources exist. */
 struct MapSchema::Impl::PointViewSlot
 {
-    std::weak_ptr<PointQueryPool> live;  // Protected by the source's pointQueryMutex.
+    // Lookup, construction and publication must run under the owning source's pointQueryMutex.
+    std::shared_ptr<PointQueryPool> current() const { return live_.lock(); }
+
+    template <class Build>
+    std::shared_ptr<PointQueryPool> getOrBuild(Build const& build)
+    {
+        if (auto existing = current())
+            return existing;
+        auto created = build();
+        live_ = created;
+        return created;
+    }
 
     static void
     touch(std::shared_ptr<PointViewSlot> const& slot, std::shared_ptr<PointQueryPool> const& view)
@@ -1653,6 +1686,7 @@ struct MapSchema::Impl::PointViewSlot
     }
 
 private:
+    std::weak_ptr<PointQueryPool> live_;
     std::shared_ptr<PointQueryPool> warm_;
 };
 
@@ -1679,14 +1713,16 @@ simfil::SchemaType MapSchema::Impl::pointQueryType(
         if (it == pointViews.end() || it->first != key)
             it = pointViews.emplace_hint(it, key, std::make_shared<PointViewSlot>());
         slot = it->second;
-        view = slot->live.lock();
-        if (!view) {
-            PointBuilder builder(*pool.schema_, false);
-            view = builder.query(
-                layer, std::string(feature), layer.featureSchema(feature),
-                expanded == pointRoots.end() ? TypeId{} : expanded->second);
-            slot->live = view;
-        }
+        view = slot->getOrBuild(
+            [this, &layer, feature, expanded]
+            {
+                PointBuilder builder(*pool.schema_, false);
+                return builder.query(
+                    layer,
+                    std::string(feature),
+                    layer.featureSchema(feature),
+                    expanded == pointRoots.end() ? TypeId{} : expanded->second);
+            });
     }
     PointViewSlot::touch(slot, view);
     if (!samples)
@@ -1717,7 +1753,7 @@ void MapSchema::Impl::accountPointViews(MemoryUsageBreakdown& memory, Json* coun
     size_t live = 0;
     size_t liveTypes = 0;
     for (auto const& [_, item] : pointViews) {
-        if (auto view = item->live.lock()) {
+        if (auto view = item->current()) {
             usage += view->usage_;
             liveTypes += view->typeCount();
             ++live;
@@ -1787,39 +1823,45 @@ void MapSchema::Impl::mergePointDeclarations(size_t index, point_schema::Declara
     }
 }
 
+namespace
+{
+template <class T>
+void accountPointMember(simfil::MemoryUsage& memory, T const& value)
+{
+    if constexpr (std::is_same_v<T, std::string>)
+        memory += stringMemoryUsage(value);
+    else if constexpr (requires { value.capacity(); }) {
+        memory += vectorMemoryUsage(value);
+        for (auto const& item : value)
+            accountPointMember(memory, item);
+    }
+    else if constexpr (requires { value.has_value(); }) {
+        if (value)
+            accountPointMember(memory, *value);
+    }
+    else if constexpr (!std::is_arithmetic_v<T> && !std::is_enum_v<T>)
+        point_schema::members(
+            value,
+            [&memory](auto, auto const& member) { accountPointMember(memory, member); });
+}
+}  // namespace
+
 void MapSchema::Impl::pointMemoryUsage(MemoryUsageBreakdown& out) const
 {
     simfil::MemoryUsage memory{};
-    auto visit = [&](auto&& self, auto const& value) -> void
+    auto accountMap = [&memory]<class Map>(Map const& entries)
     {
-        using T = std::decay_t<decltype(value)>;
-        if constexpr (std::is_same_v<T, std::string>)
-            memory += stringMemoryUsage(value);
-        else if constexpr (requires { value.capacity(); }) {
-            memory += vectorMemoryUsage(value);
-            for (auto const& item : value)
-                self(self, item);
-        }
-        else if constexpr (requires { value.has_value(); }) {
-            if (value)
-                self(self, *value);
-        }
-        else if constexpr (!std::is_arithmetic_v<T> && !std::is_enum_v<T>)
-            point_schema::members(value, [&self](auto, auto const& member) { self(self, member); });
-    };
-    auto accountMap = [&](auto const& entries)
-    {
-        auto bytes = entries.size() * sizeof(typename std::decay_t<decltype(entries)>::value_type);
+        auto bytes = entries.size() * sizeof(typename Map::value_type);
         memory += simfil::MemoryUsage{bytes, bytes + entries.size() * 3 * sizeof(void*)};
     };
     accountMap(pointRoots);
     accountMap(pointDeclarations);
     for (auto const& [index, entries] : pointDeclarations) {
-        visit(visit, entries.series);
+        accountPointMember(memory, entries.series);
         accountMap(entries.codecs);
         for (auto const& [name, codec] : entries.codecs) {
-            visit(visit, name);
-            visit(visit, codec);
+            accountPointMember(memory, name);
+            accountPointMember(memory, codec);
         }
     }
     out.add("point-schemas", memory);
