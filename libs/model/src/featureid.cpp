@@ -126,9 +126,8 @@ void appendTypedKeyValue(
         return;
 
     std::visit(
-        [&](auto const& scalar)
+        [&result, name]<class T>(T const& scalar)
         {
-            using T = std::decay_t<decltype(scalar)>;
             if constexpr (std::is_same_v<T, simfil::ByteArray> || std::is_same_v<T, simfil::Bitmask>)
                 raiseFmt("FeatureId part '{}' must be an integer or string.", name);
             else if constexpr (!std::is_same_v<T, std::monostate> && !std::is_same_v<T, double>)

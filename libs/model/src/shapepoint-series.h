@@ -149,6 +149,7 @@ private:
     std::map<PointSeries::Path const*, std::vector<simfil::StringId>> paths_;
     [[nodiscard]] simfil::SchemaType
     valueType(Index const&, uint32_t, PointSeries::Field const&) const;
+    void bindRecordIndex(Index&) const;
     void selectBranch(Index&) const;
     [[nodiscard]] uint32_t recordCount(Node const&) const;
     void bindStoredMarkers(Index&) const;

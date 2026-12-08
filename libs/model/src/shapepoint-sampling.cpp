@@ -52,9 +52,8 @@ static std::string specialStatus(simfil::SchemaType const& type, point_schema::B
         {
             if (named.role != simfil::SchemaType::NamedValue::Role::Special)
                 return;
-            auto matches = [&code](auto const& namedCode)
+            auto matches = [&code]<class T>(T const& namedCode)
             {
-                using T = std::decay_t<decltype(namedCode)>;
                 if constexpr (std::is_arithmetic_v<T> && !std::is_same_v<T, bool>)
                     return !point_schema::less(code, namedCode) &&
                         !point_schema::less(namedCode, code);
@@ -354,8 +353,7 @@ private:
         // Snap a rounded distance to one nearby station, never merge two distinct encoded
         // fractions.
         bool before = right != records.begin() && Axis::near((right - 1)->station, at_);
-        bool after = right != records.end() && Axis::near(right->station, at_);
-        if (before == after)
+        if (bool after = right != records.end() && Axis::near(right->station, at_); before == after)
             return records.end();
         return before ? right - 1 : right;
     }
@@ -391,8 +389,8 @@ private:
 
     bool usesVertexKeys() const
     {
-        return kind_ == Kind::VertexIndex || kind_ == Kind::LogicalIndex ||
-            kind_ == Kind::TaggedValidity;
+        using enum PointSeries::Position::Kind;
+        return kind_ == VertexIndex || kind_ == LogicalIndex || kind_ == TaggedValidity;
     }
 
     double distance(double station) const
@@ -466,9 +464,9 @@ Node SeriesReader::explain(Sample const& sample, PointSeries::Field const& field
     if (sample.upper.has_value())
         add("upper", Context::scalar(*sample.upper));
     std::visit(
-        [&](auto const& key)
+        [&add]<class Key>(Key const& key)
         {
-            if constexpr (!std::is_same_v<std::decay_t<decltype(key)>, std::monostate>)
+            if constexpr (!std::is_same_v<Key, std::monostate>)
                 add("alternative", Context::scalar(key));
         },
         sample.alternative);

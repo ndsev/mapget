@@ -32,13 +32,13 @@ int compareReal(I integer, double real)
 inline bool less(Bound const& a, Bound const& b)
 {
     return std::visit(
-        [](auto x, auto y)
+        []<class X, class Y>(X x, Y y)
         {
-            if constexpr (std::is_integral_v<decltype(x)> && std::is_integral_v<decltype(y)>)
+            if constexpr (std::is_integral_v<X> && std::is_integral_v<Y>)
                 return std::cmp_less(x, y);
-            else if constexpr (std::is_integral_v<decltype(x)>)
+            else if constexpr (std::is_integral_v<X>)
                 return compareReal(x, y) < 0;
-            else if constexpr (std::is_integral_v<decltype(y)>)
+            else if constexpr (std::is_integral_v<Y>)
                 return compareReal(y, x) > 0;
             else
                 return x < y;

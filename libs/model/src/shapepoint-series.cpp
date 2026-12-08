@@ -91,8 +91,7 @@ int RecordIndexes::Fraction::compare(double at) const
         remainder *= 2;  // source widths <= 63, so this cannot overflow
         at *= 2.;
         bool sourceBit = remainder >= denominator;
-        bool vertexBit = at >= 1.;
-        if (sourceBit != vertexBit)
+        if (bool vertexBit = at >= 1.; sourceBit != vertexBit)
             return sourceBit ? 1 : -1;
         if (sourceBit) {
             remainder -= denominator;
@@ -367,7 +366,7 @@ void SeriesReader::orderRecords(RecordIndexes::Table::Continuation& continuation
             throw PointQueryError(
                 "Linear point records are not monotone within their "
                 "continuation.");
-        std::stable_sort(records.begin(), records.end(), before);
+        std::ranges::stable_sort(records, before);
     }
     if (decl_.position_.kind_ == Kind::Interval) {
         auto end = -std::numeric_limits<double>::infinity();
@@ -384,44 +383,44 @@ void SeriesReader::orderRecords(RecordIndexes::Table::Continuation& continuation
 SeriesReader::Index const& SeriesReader::index() const
 {
     select();
-    std::call_once(
-        indexed_,
-        [this]
-        {
-            auto& idx = index_;
-            if (!idx.records || idx.records->type() == ValueType::Null)
-                return;  // inactive choice arm
-            if (decl_.position_.kind_ == Kind::Dense && decl_.alternative_.empty())
-                return;
-            auto width = decl_.position_.bitsFromAttribute_.empty() ?
-                0 :
-                integer(read(occurrence_, decl_.position_.bitsFromAttribute_)).value_or(-1);
-            auto logical = decl_.position_.kind_ == Kind::LogicalIndex ||
-                (decl_.position_.kind_ == Kind::Interval &&
-                 decl_.position_.intervalAxis_ == Kind::LogicalIndex);
-            auto tagged = decl_.position_.kind_ == Kind::TaggedValidity;
-            // A shared raw array does not imply shared logical sequences or stored anchors.
-            RecordIndexes::NodeKey owner{};
-            if (logical || tagged)
-                owner = {occurrence_->borrowedModel(), occurrence_->addr().value_};
-            auto table = axis_->indexes->get(
-                {{idx.records->borrowedModel(), idx.records->addr().value_}, &decl_, width, owner});
-            std::call_once(
-                table->built,
-                [this, &idx, &table]
-                {
-                    auto groups = groupRecords(idx);
-                    uint32_t work = 0;
-                    for (auto& [_, continuation] : groups)
-                        orderRecords(continuation, work);
-                    // Failed or cancelled builds publish nothing; call_once can retry safely.
-                    table->alternatives = std::move(groups);
-                    ++axis_->recordIndexes;
-                    axis_->recordsIndexed += idx.count;
-                });
-            idx.table = std::move(table);
-        });
+    std::call_once(indexed_, [this] { bindRecordIndex(index_); });
     return index_;
+}
+
+// A retained reader binds once to the shared, geometry-qualified raw index.
+void SeriesReader::bindRecordIndex(Index& idx) const
+{
+    if (!idx.records || idx.records->type() == ValueType::Null)
+        return;  // inactive choice arm
+    if (decl_.position_.kind_ == Kind::Dense && decl_.alternative_.empty())
+        return;
+    auto width = decl_.position_.bitsFromAttribute_.empty() ?
+        0 :
+        integer(read(occurrence_, decl_.position_.bitsFromAttribute_)).value_or(-1);
+    auto logical = decl_.position_.kind_ == Kind::LogicalIndex ||
+        (decl_.position_.kind_ == Kind::Interval &&
+         decl_.position_.intervalAxis_ == Kind::LogicalIndex);
+    auto tagged = decl_.position_.kind_ == Kind::TaggedValidity;
+    // A shared raw array does not imply shared logical sequences or stored anchors.
+    RecordIndexes::NodeKey owner{};
+    if (logical || tagged)
+        owner = {occurrence_->borrowedModel(), occurrence_->addr().value_};
+    auto table = axis_->indexes->get(
+        {{idx.records->borrowedModel(), idx.records->addr().value_}, &decl_, width, owner});
+    std::call_once(
+        table->built,
+        [this, &idx, &table]
+        {
+            auto groups = groupRecords(idx);
+            uint32_t work = 0;
+            for (auto& [_, continuation] : groups)
+                orderRecords(continuation, work);
+            // Failed or cancelled builds publish nothing; call_once can retry safely.
+            table->alternatives = std::move(groups);
+            ++axis_->recordIndexes;
+            axis_->recordsIndexed += idx.count;
+        });
+    idx.table = std::move(table);
 }
 
 model_ptr<AttrPointSequence> const& SeriesReader::sequence() const

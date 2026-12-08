@@ -1099,7 +1099,7 @@ struct AttributeImport
     std::vector<DeferredMarkerTail>& tails;
 };
 
-static std::span<nlohmann::json const>
+std::span<nlohmann::json const>
 storedValidityEntries(nlohmann::json const& json, bool multimap, Attribute& attribute)
 {
     auto it = json.find("validity");
@@ -1114,7 +1114,7 @@ storedValidityEntries(nlohmann::json const& json, bool multimap, Attribute& attr
     return entries;
 }
 
-static size_t firstProjectedSlot(
+size_t firstProjectedSlot(
     PartitionFeatureLayer const& tile,
     model_ptr<Feature> const& hostFeature,
     std::string_view layerName,
@@ -1252,7 +1252,7 @@ void importAttributeLayerObject(
     }
 }
 
-static void importProperty(
+void importProperty(
     PartitionFeatureLayer& tile,
     model_ptr<Feature> feature,
     std::string const& key,

@@ -149,13 +149,13 @@ struct AttributeValidityView::State
     }
 
     /** All readers share one numbering: stored validity rows first, then record-derived markers. */
-    Layout const& layout() const
+    Layout const& layout()
     {
         std::call_once(prepared, [this] { markers = buildLayout(); });
         return markers;
     }
 
-    model_ptr<Validity> at(uint32_t index) const
+    model_ptr<Validity> at(uint32_t index)
     {
         auto const& list = layout();
         if (index >= list.size)
@@ -217,8 +217,8 @@ struct AttributeValidityView::State
 
 private:
     // layout() builds into a temporary and publishes once. Readers only see the complete layout.
-    mutable std::once_flag prepared;
-    mutable Layout markers;
+    std::once_flag prepared;
+    Layout markers;
 };
 
 AttributeValidityView
