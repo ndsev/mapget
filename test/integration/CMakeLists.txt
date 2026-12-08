@@ -49,11 +49,11 @@ set_tests_properties(test-location-wof PROPERTIES LABELS integration TIMEOUT 120
 # add_wheel_test installs the selected local wheel with --no-deps. Ask pip to
 # satisfy that installed distribution's requirements, using the sibling math
 # checkout when available. No test needs a second list of runtime dependencies.
-set(mapget_test_packages "mapget==${MAPGET_VERSION}")
+set(MAPGET_INSTALL_WHEEL_DEPS -f "python -m pip install mapget==${MAPGET_VERSION}")
 if (EXISTS "${MAPGET_NDSMATH_PYTHON_DIR}/pyproject.toml")
-  string(APPEND mapget_test_packages " ${MAPGET_NDSMATH_PYTHON_DIR}")
+  set(MAPGET_INSTALL_WHEEL_DEPS -f
+    "python ${CMAKE_CURRENT_LIST_DIR}/install-test-wheel-deps.py mapget==${MAPGET_VERSION} ${MAPGET_NDSMATH_PYTHON_DIR}")
 endif()
-set(MAPGET_INSTALL_WHEEL_DEPS -f "python -m pip install ${mapget_test_packages}")
 
 add_wheel_test(test-local-example
   WORKING_DIRECTORY
