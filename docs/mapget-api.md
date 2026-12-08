@@ -599,8 +599,10 @@ when a budget or materialization error occurs. Source-owned string pools are
 never extended by projection; an object field name absent from the destination
 dictionary is an explicit materialization failure.
 
-`bindings` accepts null, boolean, signed integer, finite floating-point, and
-string values. Bindings are available as SIMFIL constants and overlay fields.
+`bindings` accepts null, boolean, signed 64-bit integer, finite floating-point,
+and string values. For example, the integer `9223372036854775807` is accepted;
+`9223372036854775808` is rejected rather than wrapped to a negative number.
+Bindings are available as SIMFIL constants and overlay fields.
 
 <!-- mcp:
 title: "Filter shape-point contexts"

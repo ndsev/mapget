@@ -9,6 +9,7 @@
 #include <future>
 #include <iostream>
 #include <iterator>
+#include <limits>
 #include <map>
 #include <mutex>
 #include <optional>
@@ -1080,6 +1081,20 @@ TEST_CASE(
     CHECK_THROWS(detail::parseRestFilterEnvelopeJson(invalid));
 
     SyncHttpClient http("127.0.0.1", service.port());
+    constexpr auto maxSigned = std::numeric_limits<int64_t>::max();
+    for (auto outside : {uint64_t(maxSigned) + 1, std::numeric_limits<uint64_t>::max()}) {
+        auto outOfRange = request;
+        outOfRange["bindings"]["bound"] = outside;
+        auto [result, rejected] = http.postJson("/filter", outOfRange.dump());
+        REQUIRE(result == drogon::ReqResult::Ok);
+        REQUIRE(rejected);
+        CHECK(rejected->statusCode() == drogon::k400BadRequest);
+        CHECK(
+            rejected->body().find("binding 'bound' exceeds signed 64-bit range") !=
+            std::string_view::npos);
+    }
+    request["bindings"]["bound"] = uint64_t(maxSigned);
+    request["channels"][0]["entryFields"].push_back("bound");
     auto [status, response] = http.postJson("/filter", request.dump());
     REQUIRE(status == drogon::ReqResult::Ok);
     REQUIRE(response);
@@ -1100,6 +1115,7 @@ TEST_CASE(
     REQUIRE(row->sampleLocator());
     CHECK(*row->sampleLocator() == ShapePointSampleLocator{0, "curvature", 1});
     CHECK(row->values()->toJson().at(1) == Json::array({1}));
+    CHECK(row->values()->toJson().at(3) == Json::array({maxSigned}));
 
     request.erase("responseType");
     request["filterId"] = "sample-parity";

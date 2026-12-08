@@ -369,7 +369,7 @@ FeatureLayerFilterBinding parseBinding(
 {
     if (value.is_null()) return std::monostate{};
     if (value.is_boolean()) return value.get<bool>();
-    if (value.is_number_integer()) return value.get<int64_t>();
+    // nlohmann's integer predicate also accepts unsigned values.
     if (value.is_number_unsigned()) {
         auto const raw = value.get<uint64_t>();
         if (raw >
@@ -382,6 +382,8 @@ FeatureLayerFilterBinding parseBinding(
         }
         return static_cast<int64_t>(raw);
     }
+    if (value.is_number_integer())
+        return value.get<int64_t>();
     if (value.is_number_float()) {
         auto const number = value.get<double>();
         if (!std::isfinite(number)) {
