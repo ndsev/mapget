@@ -1,4 +1,5 @@
 #include "test-http-service-fixture.h"
+#include "utility.h"
 #if MAPGET_WITH_MCP
 #include "../../libs/http-service/src/mcp-mapget-tools.h"
 #endif
@@ -1047,8 +1048,11 @@ TEST_CASE(
         }));
     std::weak_ptr<MapSchema const> retired = effective;
     effective.reset();
+    CHECK_FALSE(retired.expired());  // The caller's catalog snapshot still owns the schema.
     catalog.sources.clear();
-    CHECK(retired.expired());
+    // The detached composer may still be releasing the promise that published this graph.
+    REQUIRE_NOTHROW(test::waitForCondition(
+        [&retired] { return retired.expired(); }, std::chrono::seconds(2)));
 }
 
 TEST_CASE("Remote datasource initialization resolves schema before exposing metadata", "[HttpSchema][HttpDataSource]")

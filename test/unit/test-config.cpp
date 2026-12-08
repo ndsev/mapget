@@ -32,6 +32,7 @@
 
 namespace fs = std::filesystem;
 using namespace mapget;
+using mapget::test::waitForCondition;
 
 TEST_CASE("Temporary config directories are private and exclusively owned", "[DataSourceConfig][temporary-directory]")
 {
@@ -194,18 +195,6 @@ void waitForUpdate(std::future<void>& future)
         throw std::runtime_error("Timeout waiting for configuration update.");
     }
     log().trace("Update future ready");
-}
-
-template<typename Predicate>
-void waitForCondition(Predicate pred, std::chrono::milliseconds timeout = std::chrono::seconds(30))
-{
-    auto start = std::chrono::steady_clock::now();
-    while (!pred()) {
-        if (std::chrono::steady_clock::now() - start > timeout) {
-            throw std::runtime_error("Timeout waiting for condition.");
-        }
-        std::this_thread::sleep_for(std::chrono::milliseconds(10));
-    }
 }
 
 /** Stable per-instance metadata and cooperative fills for reload/cache regressions. */
