@@ -125,7 +125,7 @@ public:
                             throw;
                         }
                         catch (PointQueryError const& error) {
-                            errors.push_back({&contract, error});
+                            errors.emplace_back(&contract, error);
                         }
                     }
                 }
@@ -215,7 +215,7 @@ public:
             member(
                 "$attributeIndex",
                 [self] { return Context::scalar(int64_t(self->occurrence_->index)); });
-            if (occurrence_->layerId)
+            if (occurrence_->layerId.has_value())
                 member(
                     "$layerId",
                     [self] { return Context::scalar(int64_t(*self->occurrence_->layerId)); });
@@ -296,7 +296,8 @@ public:
             ShapePointView::SampleError const& onError,
             std::function<bool(Id, Node const&, Node const&, uint32_t)> const& visit)
         {
-            Node occurrenceNode, sampleFields;
+            Node occurrenceNode;
+            Node sampleFields;
             for (auto const& [id, _] : projections_) {
                 auto name = *strings_->resolve(id);
                 if (select && !select(occurrence_->layer, occurrence_->attr->name(), name))

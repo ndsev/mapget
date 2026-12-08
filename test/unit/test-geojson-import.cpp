@@ -156,11 +156,11 @@ std::vector<model_ptr<Attribute>> storedProfiles(PartitionFeatureLayer& tile)
     REQUIRE(feature);
     std::vector<model_ptr<Attribute>> result;
     feature->attributeLayers()->forEachLayer(
-        [&](auto name, auto const& layer)
+        [&result](auto name, auto const& layer)
         {
             if (name == "measurements") {
                 layer->forEachAttribute(
-                    [&](auto const& attr)
+                    [&result](auto const& attr)
                     {
                         if (attr->name() == "profile")
                             result.push_back(attr);
@@ -198,7 +198,7 @@ std::shared_ptr<LayerInfo> profileSchema(PointSeries::Position::Kind axis)
     auto info = std::make_shared<LayerInfo>();
     info->layerId_ = "GeoJsonAny";
     DataSourceInfo source;
-    source.layers_.emplace(info->layerId_, info);
+    source.layers_.try_emplace(info->layerId_, info);
     source.setMapSchema(map);
     return source.getLayer(info->layerId_);
 }
@@ -813,7 +813,7 @@ TEST_CASE(
         REQUIRE_THROWS(makeTile(131073, info)
                            ->fromJson(profileDocument(nlohmann::json::array({profile, absent}))));
     }
-    for (auto options :
+    for (auto const& options :
          {GeoJsonImportOptions{},
           GeoJsonImportOptions{.strict_ = false, .objectPropertiesAsAttributeLayers_ = true}})
     {

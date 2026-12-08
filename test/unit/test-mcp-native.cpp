@@ -197,6 +197,7 @@ class NativeMarkerSource final : public NativeSource
     PartitionFeatureLayer::Ptr lane_ = test::shapePointLane(false, "adas-measurement-point");
 
 public:
+    using NativeSource::fill;
     NativeMarkerSource()
     {
         metadata.layers_.clear();

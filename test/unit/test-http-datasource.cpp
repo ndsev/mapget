@@ -1024,6 +1024,7 @@ TEST_CASE(
     class SampleSource final : public DataSource
     {
     public:
+        using DataSource::fill;
         SampleSource()
         {
             auto fixture = test::shapePointLane(true);
@@ -1085,8 +1086,8 @@ TEST_CASE(
     REQUIRE(response->statusCode() == drogon::k200OK);
     PartitionSubsetLayer::Ptr rest;
     TileLayerStream::Reader reader(
-        [&](auto const&, auto const&) { return layer; },
-        [&](auto&& partition)
+        [&layer](auto const&, auto const&) { return layer; },
+        [&rest](auto const& partition)
         { rest = std::dynamic_pointer_cast<PartitionSubsetLayer>(partition); });
     reader.read(std::string(response->body()));
     REQUIRE(rest);
@@ -1798,8 +1799,8 @@ TEST_CASE("HttpDataSource", "[HttpDataSource]")
                 REQUIRE(resp->statusCode() == drogon::k200OK);
                 PartitionSubsetLayer::Ptr rest;
                 TileLayerStream::Reader reader(
-                    [&](auto const&, auto const&) { return layerInfo; },
-                    [&](auto&& tile)
+                    [&layerInfo](auto const&, auto const&) { return layerInfo; },
+                    [&rest](auto const& tile)
                     { rest = std::dynamic_pointer_cast<PartitionSubsetLayer>(tile); });
                 reader.read(std::string(resp->body()));
                 REQUIRE(rest);

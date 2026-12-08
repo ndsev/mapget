@@ -1432,11 +1432,11 @@ void MapSchema::Impl::pointValue(S& s, T& value, size_t& memory)
             value,
             point_schema::maxCount<typename T::value_type>,
             memory,
-            [&](auto& archive, auto& item) { pointValue(archive, item, memory); });
+            [this, &memory](auto& archive, auto& item) { pointValue(archive, item, memory); });
     else
         point_schema::members(
             value,
-            [&](std::string_view key, auto& member)
+            [this, &s, &value, &memory](std::string_view key, auto& member)
             {
                 if constexpr (std::is_same_v<T, PointSeries>) {
                     if (key == "occurrenceContinuations" && wireVersion < ContinuationVersion)
@@ -2796,7 +2796,9 @@ MemoryUsageBreakdown MapSchema::memoryUsage() const
 void MapSchema::Impl::summarize()
 {
     auto counts = pool.schemaStatistics();
-    size_t producedCount = 0, pointHostCount = 0, relationCount = 0;
+    size_t producedCount = 0;
+    size_t pointHostCount = 0;
+    size_t relationCount = 0;
     for (auto const& layer : layers) {
         producedCount += featureRoots(layer).size();
         if (LayerType(layer.type) == LayerType::Features)

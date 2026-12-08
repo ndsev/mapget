@@ -62,7 +62,7 @@ bool equalMembers(T const& a, T const& b, bool selectorOnly = false)
     else {
         bool equal = true;
         point_schema::memberPointers<T>(
-            [&](std::string_view key, auto member)
+            [&equal, selectorOnly, &a, &b](std::string_view key, auto member)
             {
                 if (equal && !(selectorOnly && key == "fields"))
                     equal = equalMembers(a.*member, b.*member);
@@ -98,7 +98,7 @@ Json exportMember(T const& value, std::function<void(size_t)> const& reserve = {
         auto result = Json::object();
         point_schema::members(
             value,
-            [&](std::string_view key, auto const& member)
+            [&result, &reserve](std::string_view key, auto const& member)
             {
                 if constexpr (
                     std::is_same_v<T, PointSeries> &&
@@ -152,7 +152,7 @@ void importMember(Json const& json, T& value)
         size_t known = 0;
         point_schema::members(
             value,
-            [&](auto key, auto& member)
+            [&json, &known](auto key, auto& member)
             {
                 if (auto it = json.find(key); it != json.end()) {
                     importMember(*it, member);
@@ -209,9 +209,10 @@ void checkCodec(std::string const& name, PointSeries::Codec const& codec)
         if (last && *last >= code.raw_)
             invalid("duplicate or unordered raw code in " + name);
         last = code.raw_;
-        if ((code.value_ && (!code.status_.empty() || code.lower_ || code.upper_)) ||
-            (!code.value_ && code.status_.empty()) ||
-            (code.lower_ && code.upper_ && *code.lower_ > *code.upper_))
+        if ((code.value_.has_value() &&
+             (!code.status_.empty() || code.lower_.has_value() || code.upper_.has_value())) ||
+            (!code.value_.has_value() && code.status_.empty()) ||
+            (code.lower_.has_value() && code.upper_.has_value() && *code.lower_ > *code.upper_))
             invalid("invalid physical value, status or bounds in " + name);
     }
 }
@@ -450,7 +451,11 @@ class MapSchema::Impl::PointBuilder
     PointQueryPool* view_ = nullptr;
     std::map<std::string, TypeId, std::less<>> generated_;
     std::set<TypeId> used_;
-    TypeId integer_ = 0, number_ = 0, string_ = 0, indices_ = 0, path_ = 0;
+    TypeId integer_ = 0;
+    TypeId number_ = 0;
+    TypeId string_ = 0;
+    TypeId indices_ = 0;
+    TypeId path_ = 0;
     std::map<TypeId, Nodes> markerSamples_;
 
     void charge(size_t n = 1)
@@ -475,7 +480,8 @@ class MapSchema::Impl::PointBuilder
     Nodes leaves(Nodes const& roots, bool discovery = false)
     {
         Nodes result;
-        std::set<TypeId> done, active;
+        std::set<TypeId> done;
+        std::set<TypeId> active;
         auto visit = [&](auto&& self, TypeId id) -> void
         {
             charge();
@@ -626,9 +632,9 @@ class MapSchema::Impl::PointBuilder
                 row.attributeCode || row.annotations || !type.typeName().empty() ||
                 type.nullable() || type.enumValueCount() || !type.directEnumSymbols().empty())
                 invalid("unexpected generated type metadata: " + key);
-            type.forEachFieldAlias([&](auto, auto)
+            type.forEachFieldAlias([&key](auto, auto)
                                    { invalid("unexpected generated field alias: " + key); });
-            type.forEachNamedValue([&](auto const&)
+            type.forEachNamedValue([&key](auto const&)
                                    { invalid("unexpected generated literal: " + key); });
             if (type.kind() != kind || type.open() != open || type.baseType() ||
                 !type.alternatives().empty() || type.composition() != Composition::None ||
@@ -636,7 +642,7 @@ class MapSchema::Impl::PointBuilder
                 invalid("invalid generated type shape: " + key);
             size_t count = 0;
             type.forEachDirectField(
-                [&](auto const& field)
+                [&fields, &key, &count](auto const& field)
                 {
                     auto it = fields.find(field.name());
                     if (it == fields.end() ||
@@ -770,7 +776,8 @@ class MapSchema::Impl::PointBuilder
 
     struct Output
     {
-        Nodes raw, alternative;
+        Nodes raw;
+        Nodes alternative;
         Edge physical;
         std::string unit;
     };
@@ -865,7 +872,8 @@ class MapSchema::Impl::PointBuilder
             if (p.kind_ == Position::Kind::Interval) {
                 auto end = operand(p.end_);
                 station(end);
-                auto first = outerBound(start, false), last = outerBound(end, true);
+                auto first = outerBound(start, false);
+                auto last = outerBound(end, true);
                 if (first && last &&
                     (less(*last, *first) ||
                      ((!p.includeStart_ || !p.includeEnd_) && !less(*first, *last))))
@@ -894,7 +902,9 @@ class MapSchema::Impl::PointBuilder
                     codec->codes_,
                     [](auto const& code) { return code.value_.has_value(); }))
                 invalid("linear interpolation requires ordinary numeric codec values");
-            bool onlyIntegers = true, transformed = codec || linear, differentUnit = false;
+            bool onlyIntegers = true;
+            bool transformed = codec || linear;
+            bool differentUnit = false;
             std::optional<std::string> unit;
             for (auto id : out.raw) {
                 auto type = pool_.schemaType(id);
@@ -950,7 +960,8 @@ class MapSchema::Impl::PointBuilder
         TypeId feature,
         Fields* fields)
     {
-        Fields samples, markerFields;
+        Fields samples;
+        Fields markerFields;
         for (auto series : site.series) {
             for (auto& [name, out] : outputs(layer, *series, site.attributes, feature)) {
                 auto sampleKey = childKey(key + "/sample", name);
@@ -1323,7 +1334,8 @@ public:
             view->setFieldRequired(parent, key, true);
         };
         auto attributes = view->schemaType(root).field("$attributes").type();
-        std::set<TypeId> generalCandidates, generalOccurrences;
+        std::set<TypeId> generalCandidates;
+        std::set<TypeId> generalOccurrences;
         for (auto const& series : layer.pointSeries()) {
             if (series.featureType_ != name)
                 continue;
@@ -1491,7 +1503,8 @@ struct MapSchema::Impl::PointViewSlot
         // and a warm slot cannot prolong either its source or its dictionary.
         static std::mutex mutex;
         static std::array<std::weak_ptr<PointViewSlot>, 2> recent;
-        std::shared_ptr<PointViewSlot> first, second;
+        std::shared_ptr<PointViewSlot> first;
+        std::shared_ptr<PointViewSlot> second;
         std::shared_ptr<PointQueryPool> retired;
         {
             std::lock_guard lock(mutex);
@@ -1576,11 +1589,12 @@ void MapSchema::Impl::accountPointViews(MemoryUsageBreakdown& memory, Json* coun
 {
     std::lock_guard lock(pointQueryMutex);
     simfil::MemoryUsage usage;
-    size_t live = 0, types = 0;
+    size_t live = 0;
+    size_t liveTypes = 0;
     for (auto const& [_, item] : pointViews) {
         if (auto view = item->live.lock()) {
             usage += view->usage_;
-            types += view->typeCount();
+            liveTypes += view->typeCount();
             ++live;
         }
     }
@@ -1593,7 +1607,7 @@ void MapSchema::Impl::accountPointViews(MemoryUsageBreakdown& memory, Json* coun
               5 * sizeof(void*))});
     if (counts) {
         (*counts)["livePointQueryViews"] = live;
-        (*counts)["livePointQueryTypes"] = types;
+        (*counts)["livePointQueryTypes"] = liveTypes;
     }
 }
 
@@ -1661,7 +1675,7 @@ void MapSchema::Impl::pointMemoryUsage(MemoryUsageBreakdown& out) const
                 self(self, *value);
         }
         else if constexpr (!std::is_arithmetic_v<T> && !std::is_enum_v<T>)
-            point_schema::members(value, [&](auto, auto const& member) { self(self, member); });
+            point_schema::members(value, [&self](auto, auto const& member) { self(self, member); });
     };
     auto accountMap = [&](auto const& entries)
     {

@@ -858,7 +858,7 @@ TEST_CASE(
     auto filtered = std::make_shared<FeatureLayerFilterTilesRequest>(
         "FilterMap", "Road", std::vector<PartitionId>{firstTile()}, filterDefinition());
     PartitionSubsetLayer::Ptr output;
-    filtered->onFilterResult([&](auto layer) { output = std::move(layer); });
+    filtered->onFilterResult([&output](auto layer) { output = std::move(layer); });
     REQUIRE(service.request(filtered));
     filtered->wait();
     REQUIRE(output);
@@ -3172,7 +3172,7 @@ TEST_CASE("Filter outputs preserve warnings even when no features match", "[feat
     auto request = std::make_shared<FeatureLayerFilterTilesRequest>("FilterMap", "Road",
         std::vector<TileId>{firstTile()}, filter);
     TileSubsetLayer::Ptr output;
-    request->onFilterResult([&](auto layer) { output = std::move(layer); });
+    request->onFilterResult([&output](auto layer) { output = std::move(layer); });
     REQUIRE(service.request(request));
     request->wait();
     REQUIRE(request->getStatus() == RequestStatus::Success);

@@ -84,7 +84,7 @@ template <class T, class F>
 void members(T& value, F&& field)
 {
     memberPointers<std::remove_const_t<T>>(
-        [&](auto key, auto member) { field(key, value.*member); });
+        [&field, &value](auto key, auto member) { field(key, value.*member); });
 }
 
 // Bounds apply to both the generated declaration API and length-prefixed artifact input.

@@ -248,7 +248,9 @@ public:
     struct SampleData
     {
         MODEL_COLUMN_TYPE(16);
-        uint32_t row_, attributeIndex_, candidateIndex_;
+        uint32_t row_;
+        uint32_t attributeIndex_;
+        uint32_t candidateIndex_;
         simfil::StringId field_;
         uint16_t reserved_ = 0;
     };
@@ -557,7 +559,9 @@ public:
     {
         friend class TileSubsetChannel;
         simfil::ModelNode::Ptr channel_;
-        simfil::ModelNodeAddress featureId_, values_, errors_;
+        simfil::ModelNodeAddress featureId_;
+        simfil::ModelNodeAddress values_;
+        simfil::ModelNodeAddress errors_;
     };
 
     class ShapePointGeometry

@@ -1517,7 +1517,7 @@ nlohmann::json TileSubsetChannel::toJson() const
     if (scope() == Scope::ShapePoint) {
         result["shapePointEntries"] = nlohmann::json::array();
         forEachShapePointEntry(
-            [&](auto const& entry)
+            [&result](auto const& entry)
             {
                 result["shapePointEntries"].push_back(entry->toJson());
                 return true;
@@ -1669,9 +1669,8 @@ PartitionSubsetLayer::PartitionSubsetLayer(
     serializer.container(
         dependencyWire,
         input.size(),
-        [&](auto& nested, DependencyWire& dependency) {
-            readWriteDependencyWire(nested, dependency, input.size());
-        });
+        [&input](auto& nested, DependencyWire& dependency)
+        { readWriteDependencyWire(nested, dependency, input.size()); });
     std::vector<IssueWire> issueWire;
     serializer.container(
         issueWire,
@@ -1800,9 +1799,8 @@ TileSubsetLayerMetadata PartitionSubsetLayer::readMetadata(
     serializer.container(
         dependencyWire,
         input.size() / 5,
-        [&](auto& nested, DependencyWire& dependency) {
-            readWriteDependencyWire(nested, dependency, input.size());
-        });
+        [&input](auto& nested, DependencyWire& dependency)
+        { readWriteDependencyWire(nested, dependency, input.size()); });
     std::vector<IssueWire> issueWire;
     serializer.container(
         issueWire,
@@ -1922,7 +1920,7 @@ TileSubsetDependency const* PartitionSubsetLayer::localSourceDependency() const
         [&](auto const& dependency) {
             return dependency.sourceTileKey_ == outputKey;
         });
-    return found == dependencies_.end() ? nullptr : &*found;
+    return found == dependencies_.end() ? nullptr : std::to_address(found);
 }
 
 std::optional<uint32_t> PartitionSubsetLayer::localSourceFeatureCount() const

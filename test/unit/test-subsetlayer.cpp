@@ -140,7 +140,8 @@ TEST_CASE("All subset scopes preserve row-local projection errors on the wire", 
     auto encoded = stream.str();
     auto decoded = std::make_shared<PartitionSubsetLayer>(
         std::vector<uint8_t>(encoded.begin(), encoded.end()),
-        [&](auto const&, auto const&) { return info; }, [&](auto const&) { return strings; });
+        [&info](auto const&, auto const&) { return info; },
+        [&strings](auto const&) { return strings; });
     CHECK(decoded->toJson() == subset->toJson());
     CHECK(strings->size() == dictionarySize);
     decoded->at(1)->forEachAttributeValidityEntry([&](auto const& entry) {
@@ -224,11 +225,14 @@ TEST_CASE(
     REQUIRE(restricted->write(wire));
     auto encoded = wire.str();
     std::vector<uint8_t> bytes(encoded.begin(), encoded.end());
-    auto metadata = [&](auto const&, auto const&) { return info; };
+    auto metadata = [&info](auto const&, auto const&)
+    {
+        return info;
+    };
     PartitionLayer header(bytes, metadata);
     CHECK(header.sourceId() == source->sourceId());
     auto decoded = std::make_shared<
-        PartitionFeatureLayer>(bytes, metadata, [&](auto const&) { return strings; });
+        PartitionFeatureLayer>(bytes, metadata, [&strings](auto const&) { return strings; });
     CHECK(decoded->toServiceJson().at("sourceId") == source->sourceId());
     REQUIRE(decoded->find("Road.1"));
     CHECK(decoded->find("Road.1")->toJson() == clone->toJson());
@@ -289,7 +293,8 @@ TEST_CASE(
     subset->setGeometryAnchor({11.0, 48.0, 0.0});
     auto id = subset->newFeatureId("Road", {{"roadId", int64_t{7}}});
     auto const canonicalId = id->toString();
-    std::vector<std::string> hostFields{"roadId"}, pointFields{"curvature", "slope"};
+    std::vector<std::string> hostFields{"roadId"};
+    std::vector<std::string> pointFields{"curvature", "slope"};
     auto channel =
         subset->newChannel("vertex", Scope::ShapePoint, 2, "ADAS", hostFields, pointFields);
     std::array hostSlots{projectedScalar(*subset, int64_t{7})};
@@ -317,8 +322,8 @@ TEST_CASE(
     auto const encoded = stream.str();
     auto decoded = std::make_shared<PartitionSubsetLayer>(
         std::vector<uint8_t>(encoded.begin(), encoded.end()),
-        [&](auto const&, auto const&) { return info; },
-        [&](auto const&) { return strings; });
+        [&info](auto const&, auto const&) { return info; },
+        [&strings](auto const&) { return strings; });
     auto rows = decoded->at(0);
     REQUIRE(rows->shapePointEntryCount() == 2);
     CHECK(rows->entryCount() == 2);
@@ -579,7 +584,7 @@ TEST_CASE("PartitionSubsetLayer owns channel schemas and typed entries", "[test.
     size_t identityBytes = 0;
     auto identity = PartitionSubsetLayer::readFilterIdentity(
         bytes,
-        [&](auto const&, auto const&) { return info; },
+        [&info](auto const&, auto const&) { return info; },
         &identityBytes);
     REQUIRE(identity.filterId_ == "styled-roads");
     REQUIRE(identity.generation_ == 7);
@@ -589,7 +594,7 @@ TEST_CASE("PartitionSubsetLayer owns channel schemas and typed entries", "[test.
     size_t metadataBytes = 0;
     auto metadata = PartitionSubsetLayer::readMetadata(
         bytes,
-        [&](auto const&, auto const&) { return info; },
+        [&info](auto const&, auto const&) { return info; },
         &metadataBytes);
     REQUIRE(metadata.identity_ == identity);
     REQUIRE(metadata.dependencies_ == subset->dependencies());
@@ -600,8 +605,8 @@ TEST_CASE("PartitionSubsetLayer owns channel schemas and typed entries", "[test.
 
     auto parsed = std::make_shared<PartitionSubsetLayer>(
         bytes,
-        [&](auto const&, auto const&) { return info; },
-        [&](auto const&) { return strings; });
+        [&info](auto const&, auto const&) { return info; },
+        [&strings](auto const&) { return strings; });
     REQUIRE(parsed->filterId() == subset->filterId());
     REQUIRE(parsed->generation() == subset->generation());
     REQUIRE(parsed->timestamp() == source->timestamp());
@@ -624,7 +629,7 @@ TEST_CASE("PartitionSubsetLayer owns channel schemas and typed entries", "[test.
 
     PartitionSubsetLayer::Ptr streamed;
     TileLayerStream::Reader reader(
-        [&](auto const&, auto const&) { return info; },
+        [&info](auto const&, auto const&) { return info; },
         [&](PartitionLayer::Ptr layer)
         { streamed = std::dynamic_pointer_cast<PartitionSubsetLayer>(std::move(layer)); });
     reader.read(framedBytes);
@@ -681,8 +686,8 @@ TEST_CASE(
     auto const serialized = output.str();
     auto parsed = std::make_shared<PartitionSubsetLayer>(
         std::vector<uint8_t>(serialized.begin(), serialized.end()),
-        [&](auto const&, auto const&) { return info; },
-        [&](auto const&) { return strings; });
+        [&info](auto const&, auto const&) { return info; },
+        [&strings](auto const&) { return strings; });
     auto parsedEntry = model_ptr<AttributeValidityEntry>{};
     REQUIRE_FALSE(parsed->at(0)->forEachAttributeValidityEntry(
         [&](auto const& candidate) {

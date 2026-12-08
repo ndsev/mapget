@@ -134,7 +134,8 @@ uint32_t wireVersion(std::vector<uint8_t> const& data)
 {
     using Adapter = bitsery::InputBufferAdapter<std::vector<uint8_t>>;
     bitsery::Deserializer<Adapter> reader(Adapter(data.begin(), data.end()));
-    uint32_t magic = 0, version = 0;
+    uint32_t magic = 0;
+    uint32_t version = 0;
     reader.value4b(magic);
     reader.value4b(version);
     REQUIRE(magic == 0x4843534d);  // MSCH
@@ -146,8 +147,10 @@ std::vector<uint8_t> rewriteArtifact(std::vector<uint8_t> const& data, auto muta
 {
     using Adapter = bitsery::InputBufferAdapter<std::vector<uint8_t>>;
     bitsery::Deserializer<Adapter> reader(Adapter(data.begin(), data.end()));
-    uint32_t magic = 0, version = 0;
-    std::string id, payload;
+    uint32_t magic = 0;
+    uint32_t version = 0;
+    std::string id;
+    std::string payload;
     reader.value4b(magic);
     reader.value4b(version);
     reader.text1b(id, 128);
@@ -172,7 +175,7 @@ TEST_CASE(
     "[mapschema][pointseries]")
 {
     Profile f;
-    auto s = f.series();
+    auto s = Profile::series();
     s.measure_ = PointSeries::Measure::Wgs84Planar2D;
     s.assignmentMeasure_ = PointSeries::Measure::GeographicMetres;
     s.sampling_ = PointSeries::Sampling::Linear;
@@ -188,7 +191,7 @@ TEST_CASE(
     s.alternative_ = {"key"};
     s.fields_.push_back({"kilometresPerHour", {"rawSpeed"}, {}, {}});
     f.layer->addPointSeries(s);
-    f.layer->addPointCodec("decode", f.codec());
+    f.layer->addPointCodec("decode", Profile::codec());
     f.map->finalize();
     auto binary = bytes(*f.map);
     auto decoded = MapSchema::read(binary, f.map->schemaId());
@@ -273,7 +276,7 @@ TEST_CASE(
         CHECK(map->checkForErrors().empty());
     }
     CHECK_THROWS(f.layer->addPointSeries(s));
-    CHECK_THROWS(f.layer->addPointCodec("decode", f.codec()));
+    CHECK_THROWS(f.layer->addPointCodec("decode", Profile::codec()));
 }
 
 TEST_CASE(
@@ -281,8 +284,8 @@ TEST_CASE(
     "[mapschema][pointseries]")
 {
     Profile f;
-    auto s = f.series();
-    auto c = f.codec();
+    auto s = Profile::series();
+    auto c = Profile::codec();
     SECTION("wrong use site, even when the same raw attribute is reachable")
     {
         s.attributeLayer_ = "other";
@@ -297,11 +300,12 @@ TEST_CASE(
     }
     SECTION("path must not implicitly descend through an array")
     {
-        s.records_.push_back("rawSpeed");
+        s.records_.emplace_back("rawSpeed");
     }
     SECTION("a matching choice arm with a malformed tail cannot be skipped")
     {
-        auto ok = f.map->newObjectType(), bad = f.map->newObjectType();
+        auto ok = f.map->newObjectType();
+        auto bad = f.map->newObjectType();
         ok.addField("profile", f.payload);
         bad.addField("profile", f.map->newObjectType());
         auto choice = f.map->newCompositionType(Type::Composition::OneOf);
@@ -447,7 +451,7 @@ TEST_CASE(
     "[mapschema][pointseries]")
 {
     Profile f;
-    auto s = f.series();
+    auto s = Profile::series();
     s.parallel_ = true;
     s.records_ = {"attributeValue"};
     s.position_.field_ = {"positions"};
@@ -457,7 +461,7 @@ TEST_CASE(
     f.payload.addField("readings", column);
     auto dense = s;
     dense.parallel_ = false;
-    dense.records_.push_back("readings");
+    dense.records_.emplace_back("readings");
     dense.fields_ = {{"dense", {}, {}, {}}};
     dense.position_ = {};
     f.layer->addPointSeries(s);
@@ -481,11 +485,12 @@ TEST_CASE(
     "Composition preserves canonical marker remaps and rebuilds site-qualified point views",
     "[mapschema][pointseries]")
 {
-    Profile a, b;
-    auto descriptor = a.series();
+    Profile a;
+    Profile b;
+    auto descriptor = Profile::series();
     descriptor.position_ = {.kind_ = PointSeries::Position::Kind::TaggedValidity};
     descriptor.markerTag_ = "speed-anchor";
-    auto codec = a.codec();
+    auto codec = Profile::codec();
     a.layer->addPointCodec("decode", codec);
     a.layer->addPointSeries(descriptor);
     a.map->finalize();
@@ -570,10 +575,11 @@ TEST_CASE(
     "One extension can specialize just one of two uses of the same physical attribute",
     "[mapschema][pointseries]")
 {
-    Profile base, extension;
+    Profile base;
+    Profile extension;
     base.map->finalize();  // Both use sites start as ordinary covering occurrences.
-    extension.layer->addPointSeries(extension.series());
-    extension.layer->addPointCodec("decode", extension.codec());
+    extension.layer->addPointSeries(Profile::series());
+    extension.layer->addPointCodec("decode", Profile::codec());
     extension.map->finalize();
     REQUIRE(extension.layer->pointSeries().front().markerTag_.empty());
     auto overlay = extension.layer->attributeQuerySchema("Road", extension.attr.id());
@@ -605,7 +611,8 @@ TEST_CASE(
         auto host = merged->schemaType(layer->featureSchema("Road"));
         REQUIRE(attribute(host) == attribute(host, "other", "UNSAMPLED"));
         auto root = layer->shapePointQueryType("Road");
-        auto sampled = occurrence(root), ordinary = occurrence(root, "other", "UNSAMPLED");
+        auto sampled = occurrence(root);
+        auto ordinary = occurrence(root, "other", "UNSAMPLED");
         REQUIRE(sampled);
         REQUIRE(ordinary);
         CHECK(sampled != ordinary);
@@ -642,7 +649,8 @@ TEST_CASE(
         f.map->finalize();
         return f.map;
     };
-    auto small = make(1), wide = make(256);
+    auto small = make(1);
+    auto wide = make(256);
     // The producer has more names/edges but no extra payload types.
     CHECK(wide->typeCount() == small->typeCount());
     auto before = bytes(*wide);
@@ -661,8 +669,8 @@ TEST_CASE(
             CHECK(use.field("condition").type().kind() == Kind::Bool);
             CHECK(use.field("$validities").type().itemType().kind() == Kind::Int);
         }
-        auto metres = occurrenceList(root, "rules", "m"),
-             feet = occurrenceList(root, "rules", "ft");
+        auto metres = occurrenceList(root, "rules", "m");
+        auto feet = occurrenceList(root, "rules", "ft");
         REQUIRE(metres.itemType());
         REQUIRE(feet.itemType());
         CHECK(metres != feet);
@@ -709,8 +717,8 @@ TEST_CASE(
              .role = Type::NamedValue::Role::Special,
              .meaning = Type::NamedValue::Meaning::Unknown});
         f.attr.addField("distance", cm);
-        f.layer->addPointSeries(f.series());
-        f.layer->addPointCodec("decode", f.codec());
+        f.layer->addPointSeries(Profile::series());
+        f.layer->addPointCodec("decode", Profile::codec());
         for (unsigned i = 0; i < 12; ++i) {
             auto name = "Other" + std::to_string(i);
             (void)f.layer->newFeature({name, {{{"key", {}, IdPartDataType::U32}}}});
@@ -768,9 +776,9 @@ TEST_CASE(
     auto source = [](std::string field) -> MapSchema::ConstPtr
     {
         Profile f;
-        auto series = f.series();
+        auto series = Profile::series();
         series.fields_.front().name_ = std::move(field);
-        f.layer->addPointCodec("decode", f.codec());
+        f.layer->addPointCodec("decode", Profile::codec());
         f.layer->addPointSeries(std::move(series));
         f.map->finalize();
         return f.map;
@@ -789,7 +797,9 @@ TEST_CASE(
     {
         return map->statistics().at("counts").at("livePointQueryViews").get<size_t>();
     };
-    auto a = source("firstSpeed"), b = source("secondSpeed"), c = source("thirdSpeed");
+    auto a = source("firstSpeed");
+    auto b = source("secondSpeed");
+    auto c = source("thirdSpeed");
     auto reader = query(a);
     REQUIRE(reader);
     auto original = reader.pool()->weak_from_this();
@@ -828,10 +838,10 @@ TEST_CASE(
     "[mapschema][pointseries]")
 {
     Profile fresh;
-    auto series = fresh.series();
+    auto series = Profile::series();
     series.markerTag_ = "speed-anchor";
     fresh.layer->addPointSeries(series);
-    fresh.layer->addPointCodec("decode", fresh.codec());
+    fresh.layer->addPointCodec("decode", Profile::codec());
     fresh.map->finalize();
     REQUIRE(wireVersion(bytes(*fresh.map)) == 10);
     MapSchema::ConstPtr old;
@@ -867,11 +877,11 @@ TEST_CASE(
     SECTION("V9 marker-free compact declarations keep their original identity")
     {
         Profile legacy;
-        auto row = legacy.series();
+        auto row = Profile::series();
         row.attributeLayer_ = "other";
         row.attribute_ = "UNSAMPLED";
         legacy.layer->addPointSeries(row);
-        legacy.layer->addPointCodec("decode", legacy.codec());
+        legacy.layer->addPointCodec("decode", Profile::codec());
         legacy.map->finalize();
         auto data = rewriteArtifact(bytes(*legacy.map), [](auto& version, auto& payload) {
             REQUIRE(version == 10);
@@ -916,7 +926,7 @@ TEST_CASE(
     "[mapschema][pointseries]")
 {
     Profile f;
-    auto first = f.series();
+    auto first = Profile::series();
     first.markerTag_ = "speed-anchor";
     auto other = first;
     other.attributeLayer_ = "other";
@@ -925,7 +935,7 @@ TEST_CASE(
     other.markerTag_ = "limit-anchor";
     f.layer->addPointSeries(first);
     f.layer->addPointSeries(other);
-    f.layer->addPointCodec("decode", f.codec());
+    f.layer->addPointCodec("decode", Profile::codec());
     f.map->finalize();
     auto restored = MapSchema::read(bytes(*f.map));
     for (auto map : {MapSchema::ConstPtr(f.map), restored}) {
@@ -974,17 +984,18 @@ TEST_CASE(
     "[mapschema][pointseries]")
 {
     Profile f;
-    auto single = f.map->newObjectType(), other = f.map->newObjectType();
+    auto single = f.map->newObjectType();
+    auto other = f.map->newObjectType();
     single.addField("anchors", f.map->schemaType(f.map->arrayOf(f.record.id())));
     other.addField("constant", f.integer);
     auto choice = f.map->newCompositionType(Type::Composition::OneOf);
     choice.addAlternative(other);
     choice.addAlternative(single);
     f.payload.addField("profile", choice);
-    auto s = f.series();
+    auto s = Profile::series();
     s.records_ = {"attributeValue", "profile", "anchors"};
     f.layer->addPointSeries(s);
-    f.layer->addPointCodec("decode", f.codec());
+    f.layer->addPointCodec("decode", Profile::codec());
     f.map->finalize();
     auto restored = MapSchema::read(bytes(*f.map));
     auto root = restored->layer("Roads")->shapePointQueryType("Road");
@@ -996,7 +1007,7 @@ TEST_CASE(
     "[mapschema][pointseries]")
 {
     Profile f;
-    auto series = f.series();
+    auto series = Profile::series();
     auto value = f.map->schemaType(f.map->addSchema(Kind::Float)).asScalar();
     value.setNumericDomain({.unit = "m", .minimum = -20., .maximum = -1.});
     series.position_.kind_ = PointSeries::Position::Kind::VertexMeasure;
@@ -1056,7 +1067,7 @@ TEST_CASE(
     auto publish = [&]
     {
         f.layer->addPointSeries(series);
-        f.layer->addPointCodec("decode", f.codec());
+        f.layer->addPointCodec("decode", Profile::codec());
         f.map->finalize();
     };
     if (!valid) {
@@ -1082,7 +1093,7 @@ TEST_CASE(
     "[mapschema][pointseries]")
 {
     Profile f;
-    auto s = f.series();
+    auto s = Profile::series();
     using K = PointSeries::Position::Kind;
     s.position_ = {.kind_ = K::TaggedValidity};
     s.markerTag_ = "survey-station";
@@ -1153,7 +1164,7 @@ TEST_CASE(
     f.payload.addField("observations", f.map->schemaType(f.map->arrayOf(record.id())));
     s.records_ = {"attributeValue", "observations"};
     f.layer->addPointSeries(s);
-    f.layer->addPointCodec("decode", f.codec());
+    f.layer->addPointCodec("decode", Profile::codec());
     f.map->finalize();
     auto data = bytes(*f.map);
     REQUIRE(wireVersion(data) == 10);
@@ -1186,14 +1197,17 @@ TEST_CASE("A stored tag selects one record layout per owner and target geometry"
           "[mapschema][pointseries]")
 {
     Profile f;
-    auto a = f.series();
+    auto a = Profile::series();
     a.position_ = {.kind_ = PointSeries::Position::Kind::TaggedValidity};
     a.markerTag_ = "station";
     a.geometryName_ = "axis";
     auto b = a;
     b.fields_.front().name_ = "limit";  // Distinct outputs alone do not disambiguate a stored row.
     bool conflict = true;
-    SECTION("identical named target") {}
+    SECTION("identical named target") {
+        REQUIRE(a.geometryName_.has_value());
+        CHECK(b.geometryName_ == a.geometryName_);
+    }
     SECTION("two unqualified selectors")
     {
         a.geometryName_.reset();
@@ -1224,12 +1238,12 @@ TEST_CASE("A stored tag selects one record layout per owner and target geometry"
     }
     SECTION("a generated marker does not read the stored slot")
     {
-        b.position_ = f.series().position_;
+        b.position_ = Profile::series().position_;
         conflict = false;
     }
     f.layer->addPointSeries(a);
     f.layer->addPointSeries(b);
-    f.layer->addPointCodec("decode", f.codec());
+    f.layer->addPointCodec("decode", Profile::codec());
     if (conflict)
         CHECK_THROWS_AS(f.map->finalize(), std::invalid_argument);
     else {
@@ -1242,10 +1256,10 @@ TEST_CASE(
     "Malformed marker declarations do not partially import a layer", "[mapschema][pointseries]")
 {
     Profile f;
-    auto s = f.series();
+    auto s = Profile::series();
     s.markerTag_ = "speed-anchor";
     f.layer->addPointSeries(s);
-    f.layer->addPointCodec("decode", f.codec());
+    f.layer->addPointCodec("decode", Profile::codec());
     f.map->finalize();
     auto good = f.layer->toJsonSchema();
     auto bad = good;
@@ -1279,10 +1293,10 @@ TEST_CASE(
     "[mapschema][pointseries]")
 {
     Profile f;
-    auto s = f.series();
+    auto s = Profile::series();
     s.markerTag_ = "speed-marker";
     f.layer->addPointSeries(s);
-    f.layer->addPointCodec("decode", f.codec());
+    f.layer->addPointCodec("decode", Profile::codec());
     f.map->finalize();
     auto reject = [](std::vector<uint8_t> const& data, auto mutate)
     {

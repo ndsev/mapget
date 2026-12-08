@@ -98,7 +98,7 @@ void generate(std::filesystem::path const& directory, bool samples)
     writeModel(directory, "subset.bin", *subset);
     TileLayerStream::StringPoolOffsetMap offsets;
     TileLayerStream::Writer writer(
-        [&](std::string bytes, auto kind)
+        [&directory](std::string bytes, auto kind)
         {
             if (kind == TileLayerStream::MessageType::StringPool) {
                 openOutput(directory, "dictionary.frame").write(bytes.data(), bytes.size());

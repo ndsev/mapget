@@ -2926,10 +2926,12 @@ void PartitionFeatureLayer::cloneFeatureGeometries(
     auto host = context.targetFeature_;
     std::unordered_map<uint32_t, uint32_t> existing;
     if (auto attached = host->geomOrNull()) {
-        attached->forEachGeometry([&](auto const& geometry) {
-            ++existing[geometry->addr().value_];
-            return true;
-        });
+        attached->forEachGeometry(
+            [&existing](auto const& geometry)
+            {
+                ++existing[geometry->addr().value_];
+                return true;
+            });
     }
     geometries->forEachGeometry([&](auto const& geometry) {
         // Merged feature views may expose a node owned by a different layer.

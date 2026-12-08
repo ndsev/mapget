@@ -118,7 +118,7 @@ def exercise(source, port):
     # vertex was filtered out. Its local dependency identifies the source above.
     vertices = mapget.FilterChannel(
         "vertices", mapget.FilterScope.SHAPE_POINT,
-        entry_filter="$pointIndex == 1", entry_fields=["$pointIndex"])
+        entry_filter="$pointIndex == 1", entry_fields=["$pointIndex", "unregisteredPointFunction()"])
     point_request = mapget.FilterRequest(
         source.MAP, source.LAYER, partitions, "road-end", 1, [vertices],
         source_id=layer.source_id())
@@ -126,7 +126,10 @@ def exercise(source, port):
     row, = points[0].shape_point_entries()
     assert row.feature_id().to_string() == canonical_id
     assert (row.geometry_ordinal(), row.point_index()) == (0, 1)
-    assert row.values().to_dict() == [[1]]
+    assert row.values().to_dict() == [[1], []]
+    error, = row.value_errors()
+    assert (error.expression_index, error.stage) == (1, "compilation")
+    assert error.message
     assert points[0].shape_point_entry_at(1) is None
     assert points.dependencies() == [{
         "source_tile_key": source_key, "source_feature_count": 1, "source_id": provider}]

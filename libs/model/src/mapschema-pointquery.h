@@ -47,7 +47,7 @@ public:
             pending.push_back(type.baseType().id());
             enqueue(type.elements());
             enqueue(type.alternatives());
-            type.forEachDirectField([&](auto const& field) { enqueue(field.types()); });
+            type.forEachDirectField([&enqueue](auto const& field) { enqueue(field.types()); });
         }
         for (size_t i = 1; i < reuse.size(); ++i) {
             auto kind = simfil::SchemaType::kindNameId(owner.schemaType(TypeId(i)).kind());
@@ -99,7 +99,8 @@ public:
         }
     }
 
-    TypeId root_ = 0, sampleRoot_ = 0;
+    TypeId root_ = 0;
+    TypeId sampleRoot_ = 0;
     using SampleSite = std::tuple<std::string, std::string, std::string>;
     std::map<SampleSite, TypeId> sampleSites_;
     std::string sourceIdentity_;

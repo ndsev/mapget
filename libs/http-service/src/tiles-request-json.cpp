@@ -881,7 +881,7 @@ nlohmann::json filterRequestToJson(
                  : nlohmann::json("*")},
         });
         if (channel.pointSeries_) {
-            auto& out = json["pointSeries"] = nlohmann::json::object();
+            auto out = nlohmann::json::object();
             auto const& opt = *channel.pointSeries_;
             if (opt.attributeType_)
                 out["attributeType"] = *opt.attributeType_;
@@ -889,6 +889,7 @@ nlohmann::json filterRequestToJson(
                 out["attributeLayerType"] = *opt.attributeLayerType_;
             if (opt.field_)
                 out["field"] = *opt.field_;
+            json["pointSeries"] = std::move(out);
         }
         if (channel.pointCloudMaxPoints_) json["pointCloudMaxPoints"] = *channel.pointCloudMaxPoints_;
         if (channel.schemaId_)

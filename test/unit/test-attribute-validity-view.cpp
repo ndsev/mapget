@@ -73,7 +73,7 @@ struct Profile
         map->finalize();
         info->layerId_ = "Paths";
         DataSourceInfo catalog;
-        catalog.layers_.emplace("Paths", info);
+        catalog.layers_.try_emplace("Paths", info);
         catalog.setMapSchema(map);
         info = catalog.getLayer("Paths");
         tile = std::make_shared<PartitionFeatureLayer>(

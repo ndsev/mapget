@@ -83,8 +83,8 @@ TEST_CASE("Rebinding feature IDs preserves the streamed dictionary", "[model][st
     auto client = std::make_shared<TileLayerStream::StringPoolCache>();
     PartitionLayer::Ptr received;
     TileLayerStream::Reader reader(
-        [&](auto, auto layer) { return layer == "Road" ? roadInfo : laneInfo; },
-        [&](auto layer) { received = std::move(layer); },
+        [&roadInfo, &laneInfo](auto, auto layer) { return layer == "Road" ? roadInfo : laneInfo; },
+        [&received](auto layer) { received = std::move(layer); },
         client);
 
     auto stream = [&](auto info, std::string_view type, std::string_view idPart)
@@ -97,7 +97,7 @@ TEST_CASE("Rebinding feature IDs preserves the streamed dictionary", "[model][st
 
         auto offsets = client->stringPoolOffsets();
         std::string bytes;
-        TileLayerStream::Writer writer([&](auto frame, auto) { bytes += frame; }, offsets);
+        TileLayerStream::Writer writer([&bytes](auto frame, auto) { bytes += frame; }, offsets);
         writer.write(tile);
         reader.read(bytes);
         REQUIRE(received);

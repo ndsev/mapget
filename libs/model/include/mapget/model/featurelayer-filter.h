@@ -101,7 +101,9 @@ struct FeatureLayerStoredRelationOptions
 /** Select declared source measurements, not producer payload paths. */
 struct FeatureLayerPointSeriesOptions
 {
-    std::optional<std::string> attributeType_, attributeLayerType_, field_;
+    std::optional<std::string> attributeType_;
+    std::optional<std::string> attributeLayerType_;
+    std::optional<std::string> field_;
     bool operator==(FeatureLayerPointSeriesOptions const&) const = default;
 };
 

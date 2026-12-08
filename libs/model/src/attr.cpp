@@ -48,7 +48,8 @@ std::optional<std::string> Attribute::pointSeriesContinuation(uint32_t ordinal) 
         auto row = records->at(i);
         if (!row || row->size() != 2)
             throw PointQueryError("Malformed occurrence continuation record.");
-        auto index = row->at(0), target = row->at(1);
+        auto index = row->at(0);
+        auto target = row->at(1);
         if (!index || !target || index->type() != simfil::ValueType::Int ||
             target->type() != simfil::ValueType::String)
             throw PointQueryError("Invalid occurrence continuation identity.");

@@ -93,8 +93,6 @@ struct AttributeValidityView::State
     model_ptr<MultiValidity> stored;
     LayerSchema::Ptr schema;  // Pins the readers' declarations, even after the view is copied.
     std::span<PointSeries const> declarations;
-    mutable std::once_flag prepared;
-    mutable Layout markers;
 
     /** Build the row numbering shared by size(), at() and markerSamples(). Only the
      * schema declarations for this attribute attachment can contribute rows. Keep
@@ -189,7 +187,7 @@ struct AttributeValidityView::State
                 double distance = type == Validity::RelativeLengthOffset ?
                     offset * length :
                     std::clamp(offset, 0., length);
-                if (auto v = axis.vertexAt(distance, measure))
+                if (auto v = axis.vertexAt(distance, measure); v.has_value())
                     vertex = *v;
             }
         }
@@ -209,6 +207,11 @@ struct AttributeValidityView::State
             measure == PointSeries::Measure::Wgs84Planar2D,
             explicitPosition);
     }
+
+private:
+    // layout() builds into a temporary and publishes once. Readers only see the complete layout.
+    mutable std::once_flag prepared;
+    mutable Layout markers;
 };
 
 AttributeValidityView

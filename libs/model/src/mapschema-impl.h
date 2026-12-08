@@ -228,8 +228,14 @@ struct MapSchema::Impl
     std::map<std::pair<size_t, StringId>, TypeId> pointRoots;
     // New artifacts use per-host views unless a contributor has expanded type IDs to remap.
     bool expandedPointTypes = false;
+
+private:
+    // pointQueryType() and accountPointViews() use this same lock for weak-slot lookup and
+    // traversal.
     mutable std::mutex pointQueryMutex;
     mutable std::map<std::pair<size_t, StringId>, std::shared_ptr<PointViewSlot>> pointViews;
+
+public:
     TypeId pointResultAny = 0;
     simfil::SchemaType pointQueryType(
         LayerSchema const&,

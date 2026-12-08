@@ -75,9 +75,11 @@ private:
     AttributeValidityView() = default;
     [[nodiscard]] simfil::ModelNode::Ptr publicNode() const;
     [[nodiscard]] PartitionFeatureLayer const& model() const;
-    simfil::ModelNode::Ptr node_, host_;
+    simfil::ModelNode::Ptr node_;
+    simfil::ModelNode::Ptr host_;
     model_ptr<MultiValidity> stored_;
-    simfil::StringId layerKey_, nameKey_;
+    simfil::StringId layerKey_;
+    simfil::StringId nameKey_;
     std::string unknownLayer_;
     std::shared_ptr<State> state_;
 };

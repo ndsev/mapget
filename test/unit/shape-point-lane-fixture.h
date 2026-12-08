@@ -84,7 +84,7 @@ inline PartitionFeatureLayer::Ptr shapePointLane(
     DataSourceInfo catalog;
     auto info = std::make_shared<LayerInfo>();
     info->layerId_ = "Lane";
-    catalog.layers_.emplace("Lane", info);
+    catalog.layers_.try_emplace("Lane", info);
     catalog.setMapSchema(map);
     auto strings = std::make_shared<StringPool>("shape-point-fixture-pool");
     auto source = std::make_shared<PartitionFeatureLayer>(

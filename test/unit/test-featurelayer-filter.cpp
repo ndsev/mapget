@@ -802,7 +802,7 @@ TEST_CASE(
         }},
     };
     size_t polls = 0;
-    auto result = request.filterSource(*source, true, {}, [&] { return ++polls >= 2; });
+    auto result = request.filterSource(*source, true, {}, [&polls] { return ++polls >= 2; });
     REQUIRE(result);
     auto count = result->layer_->at(0)->shapePointEntryCount();
     CHECK(polls >= 2);
@@ -893,8 +893,8 @@ TEST_CASE(
     auto source = test::shapePointLane(true);
     auto request = test::shapePointLaneRequest();
     auto& fields = request.channels_.front().entryFields_;
-    fields.push_back("$attributes.LaneAdasLayerWithGeo.CURVATURE.*");
-    fields.push_back("$pointIndex");
+    fields.emplace_back("$attributes.LaneAdasLayerWithGeo.CURVATURE.*");
+    fields.emplace_back("$pointIndex");
     auto result = request.filter(*source);
     REQUIRE(result);
     auto row = (*result)->at(0)->shapePointEntryAt(0);

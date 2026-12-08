@@ -47,7 +47,7 @@ nlohmann::json exportLayer(simfil::ModelNode const& node, AttributeLayer const& 
 {
     auto result = nlohmann::json::object();
     auto isMultiMap = false;
-    if (auto layerId = storage.id()) {
+    if (auto layerId = storage.id(); layerId.has_value()) {
         result[std::string{AttributeLayer::InstanceIdField}] = *layerId;
     }
 
