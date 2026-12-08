@@ -112,6 +112,28 @@ Json exportMember(T const& value, std::function<void(size_t)> const& reserve = {
 }
 
 template <class T>
+void importMember(Json const&, T&);
+
+template <class T>
+void importDeclarationObject(Json const& json, T& value)
+{
+    if (!json.is_object())
+        invalid("expected a declaration object");
+    size_t known = 0;
+    point_schema::members(
+        value,
+        [&json, &known](auto key, auto& member)
+        {
+            if (auto it = json.find(key); it != json.end()) {
+                importMember(*it, member);
+                ++known;
+            }
+        });
+    if (known != json.size())
+        invalid("unrecognized declaration member");
+}
+
+template <class T>
 void importMember(Json const& json, T& value)
 {
     if constexpr (std::is_enum_v<T>) {
@@ -147,20 +169,24 @@ void importMember(Json const& json, T& value)
             importMember(json[i], value[i]);
     }
     else {
-        if (!json.is_object())
-            invalid("expected a declaration object");
-        size_t known = 0;
-        point_schema::members(
-            value,
-            [&json, &known](auto key, auto& member)
-            {
-                if (auto it = json.find(key); it != json.end()) {
-                    importMember(*it, member);
-                    ++known;
-                }
-            });
-        if (known != json.size())
-            invalid("unrecognized declaration member");
+        importDeclarationObject(json, value);
+    }
+}
+
+template <class T>
+void checkMember(T const&);
+
+template <class T>
+void checkElements(T const& value)
+{
+    if (value.size() > point_schema::maxCount<typename T::value_type>)
+        invalid("declaration array is too long");
+    for (auto const& item : value) {
+        if constexpr (std::is_same_v<typename T::value_type, std::string>) {
+            if (item.empty())
+                invalid("empty field name in path");
+        }
+        checkMember(item);
     }
 }
 
@@ -185,14 +211,7 @@ void checkMember(T const& value)
             checkMember(*value);
     }
     else if constexpr (requires { value.capacity(); }) {
-        if (value.size() > point_schema::maxCount<typename T::value_type>)
-            invalid("declaration array is too long");
-        for (auto const& item : value) {
-            if constexpr (std::is_same_v<typename T::value_type, std::string>)
-                if (item.empty())
-                    invalid("empty field name in path");
-            checkMember(item);
-        }
+        checkElements(value);
     }
     else if constexpr (!std::is_arithmetic_v<T>)
         point_schema::members(value, [](auto, auto const& member) { checkMember(member); });
@@ -227,16 +246,8 @@ auto seriesKey(PointSeries const& series)
     return std::tuple_cat(ownerKey(series), std::tie(series.fields_.front().name_));
 }
 
-void checkSeries(PointSeries const& s)
+void checkPosition(PointSeries const& s)
 {
-    checkMember(s);
-    if (s.featureType_.empty() || s.attributeLayer_.empty() || s.attribute_.empty() ||
-        (s.geometryName_ && s.geometryName_->empty()) || s.fields_.empty())
-        invalid("missing owner, geometry name or output field");
-    if (s.branches_.empty() != s.branchTarget_.empty() ||
-        s.branches_.empty() != s.branchRecords_.empty() ||
-        s.branches_.empty() != s.hostTarget_.empty())
-        invalid("referenced profiles require branches, branchTarget, branchRecords and hostTarget");
     auto const& p = s.position_;
     using K = Position::Kind;
     bool interval = p.kind_ == K::Interval;
@@ -263,6 +274,19 @@ void checkSeries(PointSeries const& s)
         (s.markerTag_.empty() || !p.field_.empty() || s.parallel_ || p.fromAssignmentStart_ ||
          p.reverse_))
         invalid("taggedValidity needs a markerTag and uses stored positions in record order");
+}
+
+void checkSeries(PointSeries const& s)
+{
+    checkMember(s);
+    if (s.featureType_.empty() || s.attributeLayer_.empty() || s.attribute_.empty() ||
+        (s.geometryName_ && s.geometryName_->empty()) || s.fields_.empty())
+        invalid("missing owner, geometry name or output field");
+    if (s.branches_.empty() != s.branchTarget_.empty() ||
+        s.branches_.empty() != s.branchRecords_.empty() ||
+        s.branches_.empty() != s.hostTarget_.empty())
+        invalid("referenced profiles require branches, branchTarget, branchRecords and hostTarget");
+    checkPosition(s);
     for (auto const& field : s.fields_)
         if (field.name_.empty() || field.name_.front() == '$')
             invalid("empty or reserved point output name");
@@ -283,7 +307,7 @@ using point_schema::less;
 void unique(Nodes& nodes)
 {
     std::ranges::sort(nodes);
-    nodes.erase(std::unique(nodes.begin(), nodes.end()), nodes.end());
+    nodes.erase(std::ranges::unique(nodes).begin(), nodes.end());
 }
 
 std::string childKey(std::string_view prefix, std::string_view spelling)
@@ -460,8 +484,7 @@ class MapSchema::Impl::PointBuilder
 
     void charge(size_t n = 1)
     {
-        constexpr size_t limit = 16 * 1024 * 1024;
-        if (n > limit - work_)
+        if (constexpr size_t limit = 16 * 1024 * 1024; n > limit - work_)
             throw std::length_error("Point schema validation work budget exceeded.");
         work_ += n;
     }
@@ -476,41 +499,48 @@ class MapSchema::Impl::PointBuilder
         return ids;
     }
 
-    /** Expand choice arms, never arrays or wildcard/context edges. A null arm means absence. */
-    Nodes leaves(Nodes const& roots, bool discovery = false)
+    struct LeafWalk
     {
         Nodes result;
         std::set<TypeId> done;
         std::set<TypeId> active;
-        auto visit = [&](auto&& self, TypeId id) -> void
-        {
-            charge();
-            if (!graph_.valid(id) || graph_.data(id).flags) {
-                if (discovery)
-                    return;
-                invalid("unknown or derived type in a raw accessor");
-            }
-            if (done.contains(id))
+        bool discovery;
+    };
+
+    void visitLeaf(LeafWalk& sets, TypeId id)
+    {
+        charge();
+        if (!graph_.valid(id) || graph_.data(id).flags) {
+            if (sets.discovery)
                 return;
-            if (active.size() == 128 || !active.insert(id).second) {
-                if (discovery)
-                    return;
-                invalid("cyclic or excessive alternatives in a raw accessor");
-            }
-            auto type = pool_.schemaType(id);
-            if (!type.alternatives().empty()) {
-                for (auto child : type.alternatives())
-                    self(self, child);
-            }
-            else if (Schema::kindNameId(type.kind()) != Schema::kindNameId(Kind::Null))
-                result.push_back(id);
-            active.erase(id);
-            done.insert(id);
-        };
+            invalid("unknown or derived type in a raw accessor");
+        }
+        if (sets.done.contains(id))
+            return;
+        if (sets.active.size() == 128 || !sets.active.insert(id).second) {
+            if (sets.discovery)
+                return;
+            invalid("cyclic or excessive alternatives in a raw accessor");
+        }
+        auto type = pool_.schemaType(id);
+        if (!type.alternatives().empty()) {
+            for (auto child : type.alternatives())
+                visitLeaf(sets, child);
+        }
+        else if (Schema::kindNameId(type.kind()) != Schema::kindNameId(Kind::Null))
+            sets.result.push_back(id);
+        sets.active.erase(id);
+        sets.done.insert(id);
+    }
+
+    /** Expand choice arms, never arrays or wildcard/context edges. A null arm means absence. */
+    Nodes leaves(Nodes const& roots, bool discovery = false)
+    {
+        LeafWalk sets{.discovery = discovery};
         for (auto id : roots)
-            visit(visit, id);
-        unique(result);
-        return result;
+            visitLeaf(sets, id);
+        unique(sets.result);
+        return std::move(sets.result);
     }
 
     /** Paths are literal object members. A named choice may select its arm while locating
@@ -608,6 +638,37 @@ class MapSchema::Impl::PointBuilder
     /** A closed generated node is verified against its producer-derived fields on read.
      * Never accept a checksum-valid artifact that changes a Context edge to enumerable data.
      */
+    static void
+    checkGeneratedFields(Schema const& type, Fields const& fields, std::string const& key)
+    {
+        size_t count = 0;
+        type.forEachDirectField(
+            [&fields, &key, &count](auto const& field)
+            {
+                if (auto it = fields.find(field.name()); it == fields.end() ||
+                    !std::ranges::equal(it->second.types, field.types()) ||
+                    field.role() != it->second.role || field.required() != it->second.required ||
+                    field.multimap() != it->second.multimap)
+                    invalid("invalid generated field: " + key + "/" + std::string(field.name()));
+                ++count;
+            });
+        if (count != fields.size())
+            invalid("incomplete generated fields: " + key);
+    }
+
+    void checkGeneratedMetadata(TypeId id, Schema const& type, std::string const& key) const
+    {
+        auto const& row = graph_.data(id);
+        if (row.owners || row.pointer || row.metaType || row.zserioType || row.attributeType ||
+            row.attributeCode || row.annotations || !type.typeName().empty() || type.nullable() ||
+            type.enumValueCount() || !type.directEnumSymbols().empty())
+            invalid("unexpected generated type metadata: " + key);
+        type.forEachFieldAlias([&key](auto, auto)
+                               { invalid("unexpected generated field alias: " + key); });
+        type.forEachNamedValue([&key](auto const&)
+                               { invalid("unexpected generated literal: " + key); });
+    }
+
     TypeId node(
         std::string key,
         Kind kind,
@@ -627,35 +688,12 @@ class MapSchema::Impl::PointBuilder
         used_.insert(id);
         if (verify_) {
             auto type = pool_.schemaType(id);
-            auto const& row = graph_.data(id);
-            if (row.owners || row.pointer || row.metaType || row.zserioType || row.attributeType ||
-                row.attributeCode || row.annotations || !type.typeName().empty() ||
-                type.nullable() || type.enumValueCount() || !type.directEnumSymbols().empty())
-                invalid("unexpected generated type metadata: " + key);
-            type.forEachFieldAlias([&key](auto, auto)
-                                   { invalid("unexpected generated field alias: " + key); });
-            type.forEachNamedValue([&key](auto const&)
-                                   { invalid("unexpected generated literal: " + key); });
+            checkGeneratedMetadata(id, type, key);
             if (type.kind() != kind || type.open() != open || type.baseType() ||
                 !type.alternatives().empty() || type.composition() != Composition::None ||
                 !std::ranges::equal(type.elements(), items))
                 invalid("invalid generated type shape: " + key);
-            size_t count = 0;
-            type.forEachDirectField(
-                [&fields, &key, &count](auto const& field)
-                {
-                    auto it = fields.find(field.name());
-                    if (it == fields.end() ||
-                        !std::ranges::equal(it->second.types, field.types()) ||
-                        field.role() != it->second.role ||
-                        field.required() != it->second.required ||
-                        field.multimap() != it->second.multimap)
-                        invalid(
-                            "invalid generated field: " + key + "/" + std::string(field.name()));
-                    ++count;
-                });
-            if (count != fields.size())
-                invalid("incomplete generated fields: " + key);
+            checkGeneratedFields(type, fields, key);
             auto d = type.numericDomain();
             if (bool(d) != !unit.empty() ||
                 (d &&
@@ -782,89 +820,65 @@ class MapSchema::Impl::PointBuilder
         std::string unit;
     };
 
-    /** Bind both local and referenced records. No implicit array flattening, fallback to a
-     * first union arm, or resolution by an unqualified feature name is allowed here. */
-    std::map<std::string, Output, std::less<>>
-    outputs(LayerSchema const& layer, PointSeries const& s, Nodes const& attributes, TypeId feature)
+    void requireStoredTags(Nodes const& attributes)
     {
-        auto records = follow(attributes, s.records_, true);
-        Nodes alternatives;
-        if (!s.branches_.empty()) {
-            auto branches = elements(follow(attributes, s.branches_, true));
-            auto target = follow(branches, s.branchTarget_);
-            auto host = follow({feature}, s.hostTarget_);
-            auto kind = [&](TypeId id)
-            {
-                auto t = pool_.schemaType(id);
-                if (only(t, Value::String))
-                    return Value::String;
-                if (only(t, Value::Int))
-                    return Value::Int;
-                invalid("referenced profile target is not an identity scalar");
-            };
-            auto expected = kind(host.front());
-            for (auto id : host)
-                if (kind(id) != expected)
-                    invalid("ambiguous host target type");
-            for (auto id : target)
-                if (kind(id) != expected)
-                    invalid("incompatible referenced profile target type");
-            auto local = follow(branches, s.branchRecords_);
-            records.insert(records.end(), local.begin(), local.end());
-            unique(records);
-            alternatives = std::move(target);
+        // Follow stored Attribute positions, not a virtual marker or a record's own field.
+        for (auto id : follow(attributes, {"validity"})) {
+            Nodes entries{id};
+            if (only(pool_.schemaType(id), Value::Array))
+                entries = elements(entries);
+            for (auto tag : follow(entries, {"tag"}))
+                if (!only(pool_.schemaType(tag), Value::String))
+                    invalid("taggedValidity requires stored string tags");
         }
-        if (!s.parallel_)
-            records = elements(records);
-        else
-            for (auto id : records)
-                if (!only(pool_.schemaType(id), Value::Object))
-                    invalid("parallel records require an object of columns");
-        auto operand = [&](Path const& path)
-        {
-            auto result = follow(records, path);
-            return s.parallel_ ? elements(result) : result;
-        };
+    }
+
+    void checkStation(
+        Nodes const& ids,
+        Position::Kind axis,
+        std::optional<Bound> const& upper,
+        std::optional<std::string_view>& axisUnit)
+    {
+        if (axis != Position::Kind::VertexMeasure) {
+            numeric(ids, axis != Position::Kind::Distance, int64_t{0}, upper);
+            return;
+        }
+        numeric(ids, false);  // An M coordinate can have a negative origin.
+        for (auto id : ids)
+            if (auto d = pool_.schemaType(id).numericDomain(); d && !d->unit.empty()) {
+                if (axisUnit && *axisUnit != d->unit)
+                    invalid("vertex measures and record stations use different units");
+                axisUnit = d->unit;
+            }
+    }
+
+    template <class Operand>
+    void checkAxisOperands(PointSeries const& s, Nodes const& attributes, Operand const& operand)
+    {
         auto const& p = s.position_;
         auto axis = p.kind_ == Position::Kind::Interval ? p.intervalAxis_ : p.kind_;
         if (axis == Position::Kind::TaggedValidity) {
-            // Follow stored Attribute positions, not a virtual marker or a record's own field.
-            for (auto id : follow(attributes, {"validity"})) {
-                Nodes entries{id};
-                if (only(pool_.schemaType(id), Value::Array))
-                    entries = elements(entries);
-                for (auto tag : follow(entries, {"tag"}))
-                    if (!only(pool_.schemaType(tag), Value::String))
-                        invalid("taggedValidity requires stored string tags");
-            }
+            requireStoredTags(attributes);
+            return;
         }
-        else if (axis != Position::Kind::Dense) {
-            auto start = operand(p.field_);
-            std::optional<Bound> upper;
-            if (axis == Position::Kind::Fraction) {
-                auto bits = p.bits_.empty() ?
-                    follow(attributes, p.bitsFromAttribute_, true) :
-                    operand(p.bits_);
-                numeric(bits, true, int64_t{1}, int64_t{63});
-                unsigned maxBits = 63;
-                if (auto width = outerBound(bits, true); width && less(*width, int64_t{63}))
-                    maxBits = std::visit([](auto n) { return static_cast<unsigned>(n); }, *width);
-                upper = (uint64_t{1} << maxBits) - 1;
+        if (axis == Position::Kind::Dense)
+            return;
+        auto start = operand(p.field_);
+        std::optional<Bound> upper;
+        if (axis == Position::Kind::Fraction) {
+            auto bits = p.bits_.empty() ?
+                follow(attributes, p.bitsFromAttribute_, true) :
+                operand(p.bits_);
+            numeric(bits, true, int64_t{1}, int64_t{63});
+            unsigned maxBits = 63;
+            if (auto width = outerBound(bits, true); width && less(*width, int64_t{63}))
+                maxBits = std::visit([](auto n) { return static_cast<unsigned>(n); }, *width);
+            upper = (uint64_t{1} << maxBits) - 1;
             }
             std::optional<std::string_view> axisUnit;
-            auto station = [&](Nodes const& ids)
+            auto station = [this, axis, &upper, &axisUnit](Nodes const& ids)
             {
-                if (axis != Position::Kind::VertexMeasure) {
-                    numeric(ids, axis != Position::Kind::Distance, int64_t{0}, upper);
-                    return;
-                }
-                numeric(ids, false);  // An M coordinate can have a negative origin.
-                for (auto id : ids)
-                    if (auto d = pool_.schemaType(id).numericDomain(); d && !d->unit.empty()) {
-                        if (axisUnit && *axisUnit != d->unit)
-                            invalid("vertex measures and record stations use different units");
-                        axisUnit = d->unit;
-                    }
+                checkStation(ids, axis, upper, axisUnit);
             };
             if (axis == Position::Kind::VertexMeasure)
                 station(elements(follow(attributes, p.vertexMeasures_, true)));
@@ -879,7 +893,131 @@ class MapSchema::Impl::PointBuilder
                      ((!p.includeStart_ || !p.includeEnd_) && !less(*first, *last))))
                     invalid("interval endpoints cannot form a nonempty interval");
             }
+    }
+
+    struct PhysicalShape
+    {
+        bool onlyIntegers = true;
+        bool transformed = false;
+        bool differentUnit = false;
+        std::optional<std::string> unit;
+    };
+    void checkRawScalar(
+        PhysicalShape& shape,
+        TypeId id,
+        PointSeries::Field const& field,
+        PointSeries::Codec const* codec,
+        bool linear)
+    {
+        auto type = pool_.schemaType(id);
+        bool number = only(type, Value::Int) || only(type, Value::Float);
+        shape.onlyIntegers &= only(type, Value::Int);
+        if (!number && !only(type, Value::Bool) && !only(type, Value::String) &&
+            !only(type, Value::Bytes) && !type.isBitmask())
+            invalid("point output is not a declared scalar: " + field.name_);
+        if (codec || linear || !field.unit_.empty())
+            numeric({id}, codec && !codec->codes_.empty());
+        auto domain = type.numericDomain();
+        auto u = !field.unit_.empty() ? std::string_view(field.unit_) :
+            domain                    ? domain->unit :
+                                        std::string_view{};
+        if (shape.unit && *shape.unit != u)
+            invalid("conflicting physical units for " + field.name_);
+        shape.unit = std::string(u);
+        shape.differentUnit |= !field.unit_.empty() && (!domain || domain->unit != field.unit_);
+        if (domain)
+            shape.transformed |= domain->scale != 1 || domain->offset != 0;
+        // A shared table must be viable for every selected encoded scalar type.
+        if (codec && domain && !codec->codes_.empty()) {
+            numeric({id}, true, {}, codec->codes_.front().raw_);
+            numeric({id}, true, codec->codes_.back().raw_);
         }
+    }
+
+    void
+    typeOutput(LayerSchema const& layer, PointSeries::Field const& field, bool linear, Output& out)
+    {
+        auto* codec = layer.pointCodec(field.codec_);
+        if (!field.codec_.empty() && !codec)
+            invalid("unknown portable codec " + field.codec_);
+
+        if (linear && codec && codec->tableOnly_ &&
+            std::ranges::none_of(
+                codec->codes_,
+                [](auto const& code) { return code.value_.has_value(); }))
+            invalid("linear interpolation requires ordinary numeric codec values");
+        PhysicalShape shape{.transformed = bool(codec) || linear};
+        for (auto id : out.raw)
+            checkRawScalar(shape, id, field, codec, linear);
+        out.unit = shape.unit.value_or("");
+        if (!shape.transformed && !shape.differentUnit)
+            out.physical.types = raw(out.raw);  // Preserve raw scalar metadata on a true identity.
+        else {
+            auto kind = !shape.transformed && shape.onlyIntegers ? Kind::Int : Kind::Float;
+            out.physical.types = {
+                out.unit.empty() ?
+                    number_ :
+                    node(
+                        childKey(kind == Kind::Int ? "integral-unit" : "physical", out.unit),
+                        kind,
+                        {},
+                        {},
+                        out.unit)};
+        }
+    }
+
+    Nodes addReferencedRecords(
+        Nodes& records,
+        PointSeries const& s,
+        Nodes const& attributes,
+        TypeId feature)
+    {
+        auto branches = elements(follow(attributes, s.branches_, true));
+        auto target = follow(branches, s.branchTarget_);
+        auto host = follow({feature}, s.hostTarget_);
+        auto kind = [this](TypeId id)
+        {
+            auto t = pool_.schemaType(id);
+            if (only(t, Value::String))
+                return Value::String;
+            if (only(t, Value::Int))
+                return Value::Int;
+            invalid("referenced profile target is not an identity scalar");
+        };
+        auto expected = kind(host.front());
+        for (auto id : host)
+            if (kind(id) != expected)
+                invalid("ambiguous host target type");
+        for (auto id : target)
+            if (kind(id) != expected)
+                invalid("incompatible referenced profile target type");
+        auto local = follow(branches, s.branchRecords_);
+        records.insert(records.end(), local.begin(), local.end());
+        unique(records);
+        return target;
+    }
+
+    /** Bind both local and referenced records. No implicit array flattening, fallback to a
+     * first union arm, or resolution by an unqualified feature name is allowed here. */
+    std::map<std::string, Output, std::less<>>
+    outputs(LayerSchema const& layer, PointSeries const& s, Nodes const& attributes, TypeId feature)
+    {
+        auto records = follow(attributes, s.records_, true);
+        Nodes alternatives;
+        if (!s.branches_.empty())
+            alternatives = addReferencedRecords(records, s, attributes, feature);
+        if (!s.parallel_)
+            records = elements(records);
+        else
+            for (auto id : records)
+                if (!only(pool_.schemaType(id), Value::Object))
+                    invalid("parallel records require an object of columns");
+        auto operand = [this, &records, &s](Path const& path)
+        {
+            auto result = follow(records, path);
+            return s.parallel_ ? elements(result) : result;
+        };
+        checkAxisOperands(s, attributes, operand);
         if (!s.alternative_.empty()) {
             alternatives = operand(s.alternative_);
             for (auto id : alternatives) {
@@ -893,60 +1031,7 @@ class MapSchema::Impl::PointBuilder
             auto& out = result[field.name_];
             out.raw = operand(field.path_);
             out.alternative = alternatives;
-            auto* codec = layer.pointCodec(field.codec_);
-            if (!field.codec_.empty() && !codec)
-                invalid("unknown portable codec " + field.codec_);
-            bool linear = s.sampling_ == PointSeries::Sampling::Linear;
-            if (linear && codec && codec->tableOnly_ &&
-                std::ranges::none_of(
-                    codec->codes_,
-                    [](auto const& code) { return code.value_.has_value(); }))
-                invalid("linear interpolation requires ordinary numeric codec values");
-            bool onlyIntegers = true;
-            bool transformed = codec || linear;
-            bool differentUnit = false;
-            std::optional<std::string> unit;
-            for (auto id : out.raw) {
-                auto type = pool_.schemaType(id);
-                bool number = only(type, Value::Int) || only(type, Value::Float);
-                onlyIntegers &= only(type, Value::Int);
-                if (!number && !only(type, Value::Bool) && !only(type, Value::String) &&
-                    !only(type, Value::Bytes) && !type.isBitmask())
-                    invalid("point output is not a declared scalar: " + field.name_);
-                if (codec || linear || !field.unit_.empty())
-                    numeric({id}, codec && !codec->codes_.empty());
-                auto domain = type.numericDomain();
-                auto u = !field.unit_.empty() ? std::string_view(field.unit_) :
-                    domain                    ? domain->unit :
-                                                std::string_view{};
-                if (unit && *unit != u)
-                    invalid("conflicting physical units for " + field.name_);
-                unit = std::string(u);
-                differentUnit |= !field.unit_.empty() && (!domain || domain->unit != field.unit_);
-                if (domain)
-                    transformed |= domain->scale != 1 || domain->offset != 0;
-                // A shared table must be viable for every selected encoded scalar type.
-                if (codec && domain && !codec->codes_.empty()) {
-                    numeric({id}, true, {}, codec->codes_.front().raw_);
-                    numeric({id}, true, codec->codes_.back().raw_);
-                }
-            }
-            out.unit = unit.value_or("");
-            if (!transformed && !differentUnit)
-                out.physical.types =
-                    raw(out.raw);  // Preserve raw scalar metadata on a true identity.
-            else {
-                auto kind = !transformed && onlyIntegers ? Kind::Int : Kind::Float;
-                out.physical.types = {
-                    out.unit.empty() ?
-                        number_ :
-                        node(
-                            childKey(kind == Kind::Int ? "integral-unit" : "physical", out.unit),
-                            kind,
-                            {},
-                            {},
-                            out.unit)};
-            }
+            typeOutput(layer, field, s.sampling_ == PointSeries::Sampling::Linear, out);
         }
         return result;
     }
@@ -1073,6 +1158,29 @@ class MapSchema::Impl::PointBuilder
         return node(key, Kind::Object, std::move(fields), {}, {}, open);
     }
 
+    using OrdinaryLists = std::map<Nodes, std::pair<TypeId, TypeId>>;
+    std::pair<TypeId, TypeId> occurrenceList(
+        std::string const& indexKey,
+        std::string const& name,
+        Site const& site,
+        LayerSchema const& layer,
+        TypeId feature,
+        OrdinaryLists& ordinaryLists)
+    {
+        bool ordinary = view_ && site.series.empty();
+        if (ordinary) {
+            if (auto it = ordinaryLists.find(site.attributes); it != ordinaryLists.end())
+                return it->second;
+        }
+        auto use = childKey(indexKey + "/use", name);
+        auto occ = occurrence(use, layer, site, feature);
+        auto list = node(use + "/list", Kind::Array, {}, {occ});
+        std::pair ids{occ, list};
+        if (ordinary)
+            ordinaryLists.emplace(site.attributes, ids);
+        return ids;
+    }
+
     TypeId
     feature(LayerSchema const& layer, std::string const& name, TypeId feature, Sites const& owners)
     {
@@ -1082,27 +1190,13 @@ class MapSchema::Impl::PointBuilder
         // In a host-local graph, two ordinary sites with exactly the same raw
         // targets differ only in runtime values ($name, $layer, etc.). A composed
         // host with an added series will take the declared path for that site.
-        std::map<Nodes, std::pair<TypeId, TypeId>> ordinaryLists;
+        OrdinaryLists ordinaryLists;
         for (auto const& [layerName, attributes] : owners) {
             auto indexKey = childKey(key + "/index", layerName);
             Fields named;
             for (auto const& [attrName, site] : attributes) {
-                bool ordinary = view_ && site.series.empty();
-                if (ordinary) {
-                    if (auto cached = ordinaryLists.find(site.attributes);
-                        cached != ordinaryLists.end())
-                    {
-                        auto [occurrence, list] = cached->second;
-                        all.push_back(occurrence);
-                        named[attrName] = {list, Role::Context};
-                        continue;
-                    }
-                }
-                auto use = childKey(indexKey + "/use", attrName);
-                auto occ = occurrence(use, layer, site, feature);
-                auto list = node(use + "/list", Kind::Array, {}, {occ});
-                if (ordinary)
-                    ordinaryLists.emplace(site.attributes, std::pair{occ, list});
+                auto [occ, list] =
+                    occurrenceList(indexKey, attrName, site, layer, feature, ordinaryLists);
                 all.push_back(occ);
                 named[attrName] = {list, Role::Context};
             }
@@ -1187,6 +1281,70 @@ class MapSchema::Impl::PointBuilder
 
     /** Validate namespaces before allocating point types; builders can declare codecs in any order.
      */
+    using OutputNames = std::set<std::tuple<std::string, std::string, std::string, StringId>>;
+    using StoredTag = std::
+        tuple<std::string_view, std::string_view, std::string_view, GeomType, std::string_view>;
+    using TaggedGeometries = std::map<StoredTag, std::set<std::string_view>>;
+    void registerDeclaration(
+        PointSeries const& row,
+        OutputNames& outputNames,
+        TaggedGeometries& taggedGeometries)
+    {
+        if (!std::ranges::is_sorted(row.fields_, {}, &PointSeries::Field::name_))
+            invalid("noncanonical field order");
+        for (auto key : {&row.featureType_, &row.attributeLayer_, &row.attribute_, &row.markerTag_})
+            registerName(*key);
+        if (row.geometryName_)
+            registerName(*row.geometryName_);
+        if (row.position_.kind_ == Position::Kind::TaggedValidity) {
+            auto& names = taggedGeometries[{
+                row.featureType_,
+                row.attributeLayer_,
+                row.attribute_,
+                row.geometryType_,
+                row.markerTag_}];
+            std::string_view geometry = row.geometryName_ ?
+                std::string_view(*row.geometryName_) :
+                "";
+            // An unqualified selector can match any single geometry of this type.
+            if ((geometry.empty() && !names.empty()) || names.contains("") ||
+                !names.insert(geometry).second)
+                invalid(
+                    "overlapping stored tag " + row.markerTag_ + " on " + row.featureType_ + "/" +
+                    row.attributeLayer_ + "/" + row.attribute_);
+        }
+        auto path = [this](Path const& names)
+        {
+            for (auto const& name : names)
+                registerName(name);
+        };
+        for (auto p :
+             {&row.records_,
+              &row.position_.field_,
+              &row.position_.bits_,
+              &row.position_.bitsFromAttribute_,
+              &row.position_.vertexMeasures_,
+              &row.position_.end_,
+              &row.branches_,
+              &row.branchTarget_,
+              &row.branchRecords_,
+              &row.hostTarget_,
+              &row.alternative_})
+            path(*p);
+        for (auto const& f : row.fields_) {
+            path(f.path_);
+            registerName(f.name_);
+            if (!outputNames
+                     .emplace(
+                         row.featureType_,
+                         row.attributeLayer_,
+                         row.attribute_,
+                         graph_.dictionary.get(f.name_))
+                     .second)
+                invalid("duplicate output " + f.name_ + " on " + row.attribute_);
+        }
+    }
+
     void declarations(size_t index, point_schema::Declarations& entries)
     {
         if (LayerType(graph_.layerAt(index).type) != LayerType::Features)
@@ -1201,60 +1359,10 @@ class MapSchema::Impl::PointBuilder
             std::ranges::sort(entries.series, {}, seriesKey);
         if (!std::ranges::is_sorted(entries.series, {}, seriesKey))
             invalid("noncanonical series order");
-        std::set<std::tuple<std::string, std::string, std::string, StringId>> outputNames;
-        using StoredTag = std::tuple<std::string_view, std::string_view, std::string_view,
-                                     GeomType, std::string_view>;
-        std::map<StoredTag, std::set<std::string_view>> taggedGeometries;
-        for (auto const& row : entries.series) {
-            if (!std::ranges::is_sorted(row.fields_, {}, &PointSeries::Field::name_))
-                invalid("noncanonical field order");
-            for (auto key :
-                 {&row.featureType_, &row.attributeLayer_, &row.attribute_, &row.markerTag_})
-                registerName(*key);
-            if (row.geometryName_)
-                registerName(*row.geometryName_);
-            if (row.position_.kind_ == Position::Kind::TaggedValidity) {
-                auto& names = taggedGeometries[{row.featureType_, row.attributeLayer_,
-                                                row.attribute_, row.geometryType_, row.markerTag_}];
-                std::string_view geometry =
-                    row.geometryName_ ? std::string_view(*row.geometryName_) : "";
-                // An unqualified selector can match any single geometry of this type.
-                if ((geometry.empty() && !names.empty()) || names.contains("") ||
-                    !names.insert(geometry).second)
-                    invalid("overlapping stored tag " + row.markerTag_ + " on " + row.featureType_ +
-                            "/" + row.attributeLayer_ + "/" + row.attribute_);
-            }
-            auto path = [&](Path const& names)
-            {
-                for (auto const& name : names)
-                    registerName(name);
-            };
-            for (auto p :
-                 {&row.records_,
-                  &row.position_.field_,
-                  &row.position_.bits_,
-                  &row.position_.bitsFromAttribute_,
-                  &row.position_.vertexMeasures_,
-                  &row.position_.end_,
-                  &row.branches_,
-                  &row.branchTarget_,
-                  &row.branchRecords_,
-                  &row.hostTarget_,
-                  &row.alternative_})
-                path(*p);
-            for (auto const& f : row.fields_) {
-                path(f.path_);
-                registerName(f.name_);
-                if (!outputNames
-                         .emplace(
-                             row.featureType_,
-                             row.attributeLayer_,
-                             row.attribute_,
-                             graph_.dictionary.get(f.name_))
-                         .second)
-                    invalid("duplicate output " + f.name_ + " on " + row.attribute_);
-            }
-        }
+        OutputNames outputNames;
+        TaggedGeometries taggedGeometries;
+        for (auto const& row : entries.series)
+            registerDeclaration(row, outputNames, taggedGeometries);
     }
 
     void primitives()
@@ -1378,15 +1486,99 @@ public:
         return view;
     }
 
+private:
+    void indexGeneratedTypes()
+    {
+        for (size_t i = 1; i < graph_.types.size(); ++i) {
+            if (!(graph_.types[i].flags & PointQueryFlag))
+                continue;
+            auto key = graph_.text(graph_.types[i].key);
+            if (key.empty() || !generated_.emplace(key, TypeId(i)).second)
+                invalid("missing or duplicate generated type key");
+        }
+    }
+
+    void initializePointVocabulary(bool expanded)
+    {
+        // The tile dictionary and this schema dictionary are independent. Reuse
+        // protocol IDs where a producer has not already declared the spelling.
+        static StringPool const vocabulary("point-static");
+        for (StringId id = StringPool::MessageStr + 1; id <= StringPool::OverlayGeometryOrdinalStr;
+             ++id) {
+            auto spelling = vocabulary.resolve(id);
+            if (spelling && !graph_.dictionary.get(*spelling)) {
+                if (verify_)
+                    invalid("missing point context vocabulary");
+                if (graph_.dictionary.resolve(id))
+                    graph_.intern(*spelling);
+                else
+                    graph_.dictionary.addStaticKey(id, std::string(*spelling));
+            }
+        }
+        registerName("value");
+        registerName("unit");
+        primitives();
+        if (!expanded) {
+            auto key = "mapget:primitive:" + std::to_string(uint32_t(Kind::Any));
+            graph_.pointResultAny = verify_ ? pool_.findSchema(key) : pool_.primitive(Kind::Any);
+            if (!graph_.pointResultAny ||
+                pool_.schemaType(graph_.pointResultAny).kind() != Kind::Any)
+                invalid("missing generic point result type");
+        }
+    }
+
+    void buildResultSites(
+        LayerSchema const& layer,
+        std::string const& name,
+        TypeId id,
+        Sites const& owners)
+    {
+        auto hostKey = childKey(childKey("point", layer.name()), name);
+        for (auto const& [group, groupSites] : owners) {
+            auto indexKey = childKey(hostKey + "/index", group);
+            for (auto const& [attribute, site] : groupSites)
+                if (!site.series.empty())
+                    sampleTypes(childKey(indexKey + "/use", attribute), layer, site, id, nullptr);
+        }
+    }
+
+    void buildLayer(size_t i, bool expanded)
+    {
+        auto layer = pool_.layer(graph_.name(graph_.layers[i].name));
+        std::set<PointSeries const*> bound;
+        std::map<std::string_view, std::vector<PointSeries const*>> byFeature;
+        for (auto const& row : layer->pointSeries())
+            byFeature[row.featureType_].push_back(&row);
+        for (auto const& name : layer->featureTypes()) {
+            registerName(name);
+            if (!integer_)
+                initializePointVocabulary(expanded);
+            auto id = layer->featureSchema(name);
+            auto const& declarations = byFeature[name];
+            if (declarations.empty() && !expanded)
+                continue;
+            auto owners = sites(id, name, layer->name());
+            for (auto row : declarations) {
+                bind(owners, *row);
+                bound.insert(row);
+            }
+            if (expanded) {
+                auto root = feature(*layer, name, id, owners);
+                graph_.pointRoots.emplace(std::pair{i, graph_.dictionary.get(name)}, root);
+            }
+            else {
+                buildResultSites(*layer, name, id, owners);
+            }
+        }
+        if (bound.size() != layer->pointSeries().size())
+            invalid("series owner is not produced by this layer");
+    }
+
+public:
     void run()
     {
         if (verify_)
-            for (size_t i = 1; i < graph_.types.size(); ++i)
-                if (graph_.types[i].flags & PointQueryFlag) {
-                    auto key = graph_.text(graph_.types[i].key);
-                    if (key.empty() || !generated_.emplace(key, TypeId(i)).second)
-                        invalid("missing or duplicate generated type key");
-                }
+            indexGeneratedTypes();
         // V7 has no declaration section or point-type flag. Preserve its original content identity.
         if (verify_ && graph_.wireVersion == LegacyCodecVersion) {
             if (!generated_.empty())
@@ -1399,74 +1591,7 @@ public:
         for (size_t i = 0; i < graph_.layers.size(); ++i) {
             if (LayerType(graph_.layers[i].type) != LayerType::Features)
                 continue;
-            auto layer = pool_.layer(graph_.name(graph_.layers[i].name));
-            std::set<PointSeries const*> bound;
-            std::map<std::string_view, std::vector<PointSeries const*>> byFeature;
-            for (auto const& row : layer->pointSeries())
-                byFeature[row.featureType_].push_back(&row);
-            for (auto const& name : layer->featureTypes()) {
-                registerName(name);
-                if (!integer_) {
-                    // The tile dictionary and this schema dictionary are independent. Reuse
-                    // protocol IDs where a producer has not already declared the spelling.
-                    static StringPool const vocabulary("point-static");
-                    for (StringId id = StringPool::MessageStr + 1;
-                         id <= StringPool::OverlayGeometryOrdinalStr;
-                         ++id)
-                    {
-                        auto spelling = vocabulary.resolve(id);
-                        if (spelling && !graph_.dictionary.get(*spelling)) {
-                            if (verify_)
-                                invalid("missing point context vocabulary");
-                            if (graph_.dictionary.resolve(id))
-                                graph_.intern(*spelling);
-                            else
-                                graph_.dictionary.addStaticKey(id, std::string(*spelling));
-                        }
-                    }
-                    registerName("value");
-                    registerName("unit");
-                    primitives();
-                    if (!expanded) {
-                        auto key = "mapget:primitive:" + std::to_string(uint32_t(Kind::Any));
-                        graph_.pointResultAny = verify_ ?
-                            pool_.findSchema(key) :
-                            pool_.primitive(Kind::Any);
-                        if (!graph_.pointResultAny ||
-                            pool_.schemaType(graph_.pointResultAny).kind() != Kind::Any)
-                            invalid("missing generic point result type");
-                    }
-                }
-                auto id = layer->featureSchema(name);
-                auto const& declarations = byFeature[name];
-                if (declarations.empty() && !expanded)
-                    continue;
-                auto owners = sites(id, name, layer->name());
-                for (auto row : declarations) {
-                    bind(owners, *row);
-                    bound.insert(row);
-                }
-                if (expanded) {
-                    auto root = feature(*layer, name, id, owners);
-                    graph_.pointRoots.emplace(std::pair{i, graph_.dictionary.get(name)}, root);
-                }
-                else {
-                    auto hostKey = childKey(childKey("point", layer->name()), name);
-                    for (auto const& [group, groupSites] : owners) {
-                        auto indexKey = childKey(hostKey + "/index", group);
-                        for (auto const& [attribute, site] : groupSites)
-                            if (!site.series.empty())
-                                sampleTypes(
-                                    childKey(indexKey + "/use", attribute),
-                                    *layer,
-                                    site,
-                                    id,
-                                    nullptr);
-                    }
-                }
-            }
-            if (bound.size() != layer->pointSeries().size())
-                invalid("series owner is not produced by this layer");
+            buildLayer(i, expanded);
         }
         markerOverlays();
         if (used_.size() != generated_.size())
@@ -1483,10 +1608,10 @@ public:
             if (!hasPoints || (graph_.wireVersion == ContinuationVersion && !hasContinuations))
                 invalid("noncanonical point artifact version");
         }
+        else if (hasContinuations)
+            graph_.wireVersion = ContinuationVersion;
         else
-            graph_.wireVersion = hasContinuations ? ContinuationVersion :
-                hasPoints                         ? TaggedPointVersion :
-                                                    LegacyCodecVersion;
+            graph_.wireVersion = hasPoints ? TaggedPointVersion : LegacyCodecVersion;
     }
 };
 
@@ -1619,6 +1744,14 @@ void MapSchema::Impl::preparePointSchemas(bool verify)
     }
 }
 
+static void rejectOutputOverlap(PointSeries const& other, PointSeries const& series)
+{
+    for (auto const& field : series.fields_)
+        if (std::ranges::find(other.fields_, field.name_, &PointSeries::Field::name_) !=
+            other.fields_.end())
+            invalid("incompatible selector for point field " + field.name_);
+}
+
 void MapSchema::Impl::mergePointDeclarations(size_t index, point_schema::Declarations const& input)
 {
     auto layer = pool.layer(name(layerAt(index).name));
@@ -1636,10 +1769,7 @@ void MapSchema::Impl::mergePointDeclarations(size_t index, point_schema::Declara
                 compatible = &row;
                 continue;
             }
-            for (auto const& field : series.fields_)
-                if (std::ranges::find(row.fields_, field.name_, &PointSeries::Field::name_) !=
-                    row.fields_.end())
-                    invalid("incompatible selector for point field " + field.name_);
+            rejectOutputOverlap(row, series);
         }
         if (!compatible) {
             layer->addPointSeries(series);

@@ -255,6 +255,10 @@ public:
     template <class S, class T>
     void pointValue(S& archive, T& value, size_t& memory);
     template <class S>
+    bool skipHistoricalPointMember(S& archive, PointSeries const&, std::string_view key) const;
+    template <class S>
+    void pointCodecs(S& archive, point_schema::Declarations&, size_t& memory);
+    template <class S>
     void pointWire(S& archive, size_t& memory);
     class OwnerDescriptor;
     simfil::ModelColumn<LayerData> layers;

@@ -87,6 +87,20 @@ TEST_CASE("Rebinding feature IDs preserves the streamed dictionary", "[model][st
         [&received](auto layer) { received = std::move(layer); },
         client);
 
+    auto checkExport = [&received, &client](std::string_view type, std::string_view idPart)
+    {
+        REQUIRE(received);
+        auto const beforeExport = client->stringPoolOffsets();
+        auto feature =
+            std::static_pointer_cast<PartitionFeatureLayer>(received)
+                ->toJson()
+                .at("features")
+                .at(0);
+        CHECK(feature.at("typeId") == type);
+        CHECK(feature.at("tileId") == 7);
+        CHECK(feature.at(std::string(idPart)) == 2);
+        CHECK(client->stringPoolOffsets() == beforeExport);
+    };
     auto stream = [&](auto info, std::string_view type, std::string_view idPart)
     {
         auto tile = std::make_shared<PartitionFeatureLayer>(
@@ -100,14 +114,7 @@ TEST_CASE("Rebinding feature IDs preserves the streamed dictionary", "[model][st
         TileLayerStream::Writer writer([&bytes](auto frame, auto) { bytes += frame; }, offsets);
         writer.write(tile);
         reader.read(bytes);
-        REQUIRE(received);
-        auto const beforeExport = client->stringPoolOffsets();
-        auto feature = std::static_pointer_cast<PartitionFeatureLayer>(received)
-                           ->toJson().at("features").at(0);
-        CHECK(feature.at("typeId") == type);
-        CHECK(feature.at("tileId") == 7);
-        CHECK(feature.at(std::string(idPart)) == 2);
-        CHECK(client->stringPoolOffsets() == beforeExport);
+        checkExport(type, idPart);
         received.reset();
     };
     stream(roadInfo, "Road", "roadId");

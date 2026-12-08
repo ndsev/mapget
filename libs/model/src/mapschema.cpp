@@ -1401,6 +1401,27 @@ void MapSchema::Impl::string(S& s, std::string& value, size_t limit, size_t& mem
     s.text1b(value, limit);
 }
 
+template <class S>
+bool MapSchema::Impl::skipHistoricalPointMember(
+    S& s,
+    PointSeries const& value,
+    std::string_view key) const
+{
+    if (key == "occurrenceContinuations" && wireVersion < ContinuationVersion)
+        return true;
+    // V8/V9 recorded a destination, not a producer-defined tag.
+    // Only the disabled value has a lossless interpretation.
+    if (wireVersion < TaggedPointVersion && key == "markerTag") {
+        uint8_t legacy = 0;
+        s.value1b(legacy);
+        if (legacy || !value.markerTag_.empty())
+            throw std::invalid_argument(
+                "Regenerate legacy point markers with a producer-defined markerTag.");
+        return true;
+    }
+    return false;
+}
+
 /** Serialize a native point member. Charge every dynamic allocation before resizing. */
 template <class S, class T>
 void MapSchema::Impl::pointValue(S& s, T& value, size_t& memory)
@@ -1439,21 +1460,40 @@ void MapSchema::Impl::pointValue(S& s, T& value, size_t& memory)
             [this, &s, &value, &memory](std::string_view key, auto& member)
             {
                 if constexpr (std::is_same_v<T, PointSeries>) {
-                    if (key == "occurrenceContinuations" && wireVersion < ContinuationVersion)
+                    if (skipHistoricalPointMember(s, value, key))
                         return;
-                    // V8/V9 recorded a destination, not a producer-defined tag.
-                    // Only the disabled value has a lossless interpretation.
-                    if (wireVersion < TaggedPointVersion && key == "markerTag") {
-                        uint8_t legacy = 0;
-                        s.value1b(legacy);
-                        if (legacy || !value.markerTag_.empty())
-                            throw std::invalid_argument(
-                                "Regenerate legacy point markers with a producer-defined markerTag.");
-                        return;
-                    }
                 }
                 pointValue(s, member, memory);
             });
+}
+
+template <class S>
+void MapSchema::Impl::pointCodecs(S& s, point_schema::Declarations& entries, size_t& memory)
+{
+    uint32_t codecs = entries.codecs.size();
+    s.value4b(codecs);
+    if (codecs > UINT16_MAX)
+        throw std::length_error("Too many portable point codecs.");
+    if constexpr (simfil::detail::bitsery_input_archive<S>) {
+        auto charge = sizeof(typename decltype(entries.codecs)::value_type) + 3 * sizeof(void*);
+        if (codecs > memory / charge)
+            throw std::length_error("Point codecs exceed their allocation budget.");
+        memory -= codecs * charge;
+        for (uint32_t c = 0; c < codecs; ++c) {
+            std::string name;
+            pointValue(s, name, memory);
+            auto [it, inserted] = entries.codecs.try_emplace(std::move(name));
+            if (!inserted)
+                throw std::invalid_argument("Duplicate point codec name.");
+            pointValue(s, it->second, memory);
+        }
+    }
+    else
+        for (auto& [name, codec] : entries.codecs) {
+            auto key = name;
+            pointValue(s, key, memory);
+            pointValue(s, codec, memory);
+        }
 }
 
 /** Sparse per-layer declarations. Derived root IDs are verified/reindexed from the type graph. */
@@ -1486,30 +1526,7 @@ void MapSchema::Impl::pointWire(S& s, size_t& memory)
             if (pointDeclarations.contains(index))
                 throw std::invalid_argument("Duplicate point declaration layer.");
         auto& entries = pointDeclarations[index];
-        uint32_t codecs = entries.codecs.size();
-        s.value4b(codecs);
-        if (codecs > UINT16_MAX)
-            throw std::length_error("Too many portable point codecs.");
-        if constexpr (simfil::detail::bitsery_input_archive<S>) {
-            auto charge = sizeof(typename decltype(entries.codecs)::value_type) + 3 * sizeof(void*);
-            if (codecs > memory / charge)
-                throw std::length_error("Point codecs exceed their allocation budget.");
-            memory -= codecs * charge;
-            for (uint32_t c = 0; c < codecs; ++c) {
-                std::string name;
-                pointValue(s, name, memory);
-                auto [it, inserted] = entries.codecs.try_emplace(std::move(name));
-                if (!inserted)
-                    throw std::invalid_argument("Duplicate point codec name.");
-                pointValue(s, it->second, memory);
-            }
-        }
-        else
-            for (auto& [name, codec] : entries.codecs) {
-                auto key = name;
-                pointValue(s, key, memory);
-                pointValue(s, codec, memory);
-            }
+        pointCodecs(s, entries, memory);
         pointValue(s, entries.series, memory);
         if (entries.empty())
             throw std::invalid_argument("Empty point declaration layer.");
@@ -2805,10 +2822,8 @@ void MapSchema::Impl::summarize()
             pointHostCount += featureRoots(layer).size();
         relationCount += relationIds(layer).size();
     }
-    auto pointTypes = std::count_if(
-        types.begin(),
-        types.end(),
-        [](auto const& t) { return (t.flags & PointQueryFlag) != 0; });
+    auto pointTypes =
+        std::ranges::count_if(types, [](auto const& t) { return (t.flags & PointQueryFlag) != 0; });
     memorySummary = pool.memoryUsage();
     statistics = {
         {"counts",

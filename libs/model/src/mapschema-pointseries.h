@@ -90,12 +90,12 @@ void members(T& value, F&& field)
 // Bounds apply to both the generated declaration API and length-prefixed artifact input.
 constexpr size_t MaxText = 4096;
 template <class T>
-constexpr size_t maxCount = std::is_same_v<T, std::string> ?
-    64 :
-    std::is_same_v<T, PointSeries::Field> ?
-    256 :
-    std::is_same_v<T, PointSeries::Codec::Code> ?
-    65536 :
-    UINT16_MAX;
+constexpr size_t maxCount = UINT16_MAX;
+template <>
+inline constexpr size_t maxCount<std::string> = 64;
+template <>
+inline constexpr size_t maxCount<PointSeries::Field> = 256;
+template <>
+inline constexpr size_t maxCount<PointSeries::Codec::Code> = 65536;
 
 }  // namespace mapget::point_schema
