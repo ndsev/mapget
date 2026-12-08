@@ -13,15 +13,21 @@ namespace mapget
 class Geometry;
 class Attribute;
 
-/** Read-only public validity layout for one attachment of a possibly shared Attribute.
- * Keep this view while iterating: its record readers and geometry axes are query-local.
- * A detached Attribute's validityOrNull() always refers to stored entries, never synthesized
- * markers.
+/**
+ * Presents the validities of an attribute as attached to a particular feature and layer.
+ * For example, a DrivePath attribute can store one assignment range and two speed records.
+ * If the point-series declaration gives those records a marker tag, this view exposes
+ * their positions as two transient tagged Validity objects after the stored range.
+ * Each marker links back to its record. The assignment still determines where speed applies.
+ *
+ * A TaggedValidity series already has stored positions. The view links those entries
+ * to their records in order. Attribute::validityOrNull() returns the stored list in
+ * either case. Keep the view while iterating to reuse its record readers and geometry axes.
  */
 class AttributeValidityView
 {
 public:
-    /** Public validity: stored entries first, then tagged measurement records in source order. */
+    /** Returns the number of entries in the public validity list for this attachment. */
     [[nodiscard]] uint32_t size() const;
     [[nodiscard]] model_ptr<Validity> at(uint32_t index) const;
 

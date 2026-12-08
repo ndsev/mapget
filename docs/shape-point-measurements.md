@@ -1,10 +1,69 @@
 # Measurements on original geometry vertices
 
-Use a point series when a stored attribute contains measurements at positions on
-a feature's geometry. Declare how to read the existing records; **do not copy
-them onto every vertex or generate one validity per record in the converter**.
-Features without a series can still be filtered, picked and inspected at their
-original vertices.
+Use a point series when an attribute records values at positions along a feature's
+geometry. Its schema declaration tells mapget how to read the source records and
+how to obtain a value at an original vertex. It can also make each source position
+individually inspectable through the attribute's public `validity` field.
+Original vertices are available for filtering, picking and inspection on features
+with or without point-series declarations.
+
+## Where a DrivePath stores its speeds
+
+In the NDS.Live `ShapePoints` fixture, `DrivePath.545555028.4` has three vertices
+at the start, halfway along the path and at the end. Its `DRIVING_SPEED` attribute
+applies to the middle third of the path.
+
+| Where | What is stored |
+| --- | --- |
+| Feature in the tile | The line geometry and a reference to the attribute through its `DrivePathAttributeLayer`. |
+| `DRIVING_SPEED` attribute in the tile | One validity range from ⅓ to ⅔ of the line. The array `attributeValue.drivingSpeed.speedPoints` holds two records, 80 km/h at 0% and 60 km/h at 100%. |
+| DrivePath layer schema | A point-series declaration for this use of `DRIVING_SPEED`. It locates the records, gives the percentage encoding and speed fields, requests linear interpolation, and sets `markerTag` to `drivepath-speed-point`. |
+
+**Inspect the middle vertex.** The stored range covers it. Mapget reads the two
+speed records and interpolates **70 km/h**. The first and last vertices fall
+outside the range and therefore have no applicable speed.
+
+**Inspect the attribute.** `attribute->validityOrNull()` returns a list with
+**one entry**, the stored range. `attribute->validityView(feature, "DrivePathAttributeLayer")`
+presents **three entries**. It returns the range first, then exposes each record's
+position as a temporary point-shaped `Validity` tagged `drivepath-speed-point`. Selecting
+either of those entries reveals its original speed and source record. The tag
+belongs to the `Validity`. The datasource writes the speed records once, and
+`AttributeValidityView` constructs their public validities when requested.
+
+The feature supplies the geometry on which to locate a relative position.
+`Validity::computeGeometry()` resolves the location of an existing validity.
+The point-series declaration identifies which record supplies that position and
+where to read its `normalSpeed`.
+Two features can share speed records and use their own lines to locate the readings.
+
+## Finding a point-series declaration
+
+A declaration belongs to a use of an attribute on a feature. For driving speed,
+the identifying names are `DrivePath` (feature type), `DrivePathAttributeLayer`
+(attribute layer) and `DRIVING_SPEED` (attribute). The raw type of `speedPoints`
+describes the fields of a speed record. The **layer schema** holds the additional
+declaration that says how to locate each record on this feature and sample its values.
+
+For a running datasource, retrieve its [exact schema](mapget-python-schema.md#retrieval-and-binary)
+with a matching mapget reader. In Python, `schema.layer("DrivePath").to_json_schema()`
+returns the layer document. In C++, use `schema->layer("DrivePath")->toJsonSchema()`.
+The layer's top-level `x-mapget.pointMeasurements.series` array contains the declarations.
+Its sibling `codecs` object contains their named decoders. Layers without point
+declarations or codecs omit `pointMeasurements`.
+
+The schema generator in an NDS.Live build also lets you inspect the latest
+DrivePath declaration supported by that build.
+
+```sh
+generate-live-featuremodel-schema --layer DrivePath |
+  jq '."x-mapget".pointMeasurements.series[] | select(.attribute == "DRIVING_SPEED")'
+```
+
+In the percentage-based layout, `records` points to
+`attributeValue.drivingSpeed.speedPoints`, `position.kind` is `fraction`,
+`sampling` is `linear` and `markerTag` is `drivepath-speed-point`. A running
+datasource publishes the layout for its own data version.
 
 ## Declaring a series
 
@@ -35,11 +94,9 @@ s.fields_ = {{"curvature", {"code"}, "1/m", "curvature-code"}};
 layer->addPointSeries(std::move(s));
 ```
 
-Paths contain literal field names, not expressions or string-pool IDs. A raw value
-may be at a different path from its contextual field name. MapSchema validates
-the source paths, numeric operands, output types and codec references before
-publication. Layer JSON interchange uses `x-mapget.pointMeasurements.series`
-and `codecs`.
+Paths contain literal field names. A raw value may be at a different path from
+its contextual field name. MapSchema validates the source paths, numeric operands,
+output types and codec references before publication.
 
 The compact artifact contains the producer types, point declarations and the types
 of decoded results and their explanations. It does **not** contain an occurrence
@@ -96,26 +153,26 @@ Exact sampling never snaps an off-vertex marker to an original index. Linear
 sampling uses ordinary decoded values in one continuation, never crosses a
 branch, never extrapolates and never invents a missing endpoint. For index-keyed
 anchors, weights use distance along the declared path, not the number of intervening
-vertices. For length fractions choose the producer's convention: planar WGS84 XY
-length and geographic metres give different answers at the bend in a line.
+vertices. For length fractions choose the producer's convention. NDS.Live
+DrivePath percentages use planar longitude/latitude length. An ordinary stored
+`RelativeLengthOffset` uses geographic length in metres. Halfway along a bent
+line can land at different coordinates under those two conventions.
 A separate applicability measure, a local assignment origin and reverse stationing
 are explicit declaration choices.
 
-With anchors 80 and 60 at the ends of a line, a **covered** midpoint yields 70
-and two contributors of weight 0.5. The same anchors over a short stored assignment
-that excludes the midpoint yield no occurrence there. Attribute-scope inspection
-can still show both original anchors in either case. Set `markerTag_` on the
-series to publish tagged point validities after the stored entries, in raw record
-order. The view and matcher read the same records; no per-vertex table is stored.
-Untagged assignments alone determine coverage. A marker outside the assigned
-range can be inspected but cannot make its attribute apply at that vertex.
+For a series whose records carry their positions, set `markerTag_` to expose
+those positions as public validities in source-record order. The
+[DrivePath example](#where-a-drivepath-stores-its-speeds) shows how a reading
+outside the assignment remains inspectable. Untagged assignments determine coverage.
 With markers present, an explicitly empty assignment starts the public list
 with `{"direction":"NONE"}`; an omitted assignment does not. One entry is
 still unwrapped as an object in GeoJSON.
 
 When the producer already stores the positions as tagged validities, select
-`TaggedValidity` instead of a raw position field. Dense/indexed layouts need
-no synthesized markers.
+`TaggedValidity`. In this mode `markerTag_` selects the stored positions.
+Mapget pairs the first matching validity with the first raw value record, and so
+on. When the record array is present, its length must match the number of stored
+validities bearing that tag. The public view links each existing entry to its record.
 
 To link a nested field to a point without repeating the geometry, append the
 tagged locations with `Attribute::appendTaggedValidities` and use the returned

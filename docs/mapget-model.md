@@ -583,10 +583,15 @@ without embedding its geometry a second time:
 }
 ```
 
-This abbreviated property refers to **ordinal 1 of this attribute**, not to the first entry with
-a matching tag. A reference to a singleton is ordinal zero even though its JSON is not an array.
-GeoJSON import reconstructs the link. For measurements, [shape-point declarations](shape-point-measurements.md)
-determine which tagged points supply values and whether exact matching or interpolation applies.
+The property refers to **stored entry 1 of this attribute**. A singleton has ordinal zero
+even when its JSON representation is an object. GeoJSON import reconstructs the link.
+
+An attribute's public `validity` list can also include entries derived from its payload.
+For example, the DrivePath schema tells `AttributeValidityView` how to present each raw
+speed record's position as a tagged `Validity` when the attribute is inspected. Its
+stored assignment range determines where a vertex can receive an interpolated speed.
+The [DrivePath example](shape-point-measurements.md#where-a-drivepath-stores-its-speeds)
+shows which entries are stored in the tile and which are constructed on demand.
 
 Transition-number validities are exposed semantically rather than as baked helper geometry:
 
