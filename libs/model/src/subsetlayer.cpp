@@ -427,11 +427,8 @@ std::optional<ShapePointSampleLocator> ShapePointEntry::sampleLocator() const
     if (samples.empty())
         return {};
     auto row = addr().index();
-    auto i = std::lower_bound(
-        samples.begin(),
-        samples.end(),
-        row,
-        [](auto const& sample, uint32_t index) { return sample.row_ < index; });
+    auto i =
+        std::ranges::lower_bound(samples, row, {}, [](auto const& sample) { return sample.row_; });
     if (i == samples.end() || i->row_ != row)
         return {};
     auto name = model().strings()->resolve(i->field_);

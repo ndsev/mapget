@@ -269,38 +269,21 @@ FeatureLayerStoredRelationOptions parseRelation(
     return result;
 }
 
-/** Parse channel fields and reject conflicting shape-point expansion options at the transport. */
-FeatureLayerFilterChannel parseChannel(
-    nlohmann::json const& channelJson)
+FeatureLayerPointSeriesOptions parsePointSeries(nlohmann::json const& options)
 {
-    if (!channelJson.is_object()) {
-        throw std::runtime_error("channels entries must be objects");
-    }
-    FeatureLayerFilterChannel channel;
-    channel.channelId_ =
-        requireString(channelJson, "channelId");
-    channel.featureFilter_ =
-        optionalString(channelJson, "featureFilter", true);
-    channel.entryFilter_ =
-        optionalString(channelJson, "entryFilter", true);
-    channel.schemaId_ = optionalString(channelJson, "schemaId", false);
-    channel.scope_ = parseScope(channelJson);
-    channel.featureTypes_ =
-        stringArray(channelJson, "featureTypes");
-    channel.featureFields_ =
-        stringArray(channelJson, "featureFields");
-    channel.entryFields_ =
-        stringArray(channelJson, "entryFields");
+    if (!options.is_object())
+        throw std::invalid_argument("channel.pointSeries must be an object");
+    for (auto const& [name, _] : options.items())
+        if (name != "attributeType" && name != "attributeLayerType" && name != "field")
+            throw std::invalid_argument("Unknown channel.pointSeries option: " + name);
+    return {
+        optionalString(options, "attributeType", false),
+        optionalString(options, "attributeLayerType", false),
+        optionalString(options, "field", false)};
+}
 
-    if (auto found = channelJson.find("rewrite");
-        found != channelJson.end())
-    {
-        if (!found->is_boolean()) {
-            throw std::runtime_error(
-                "channel.rewrite must be a boolean");
-        }
-        channel.rewrite_ = found->get<bool>();
-    }
+void parseGeometryOptions(nlohmann::json const& channelJson, FeatureLayerFilterChannel& channel)
+{
     if (auto found = channelJson.find("geometryTypes");
         found != channelJson.end())
     {
@@ -334,6 +317,31 @@ FeatureLayerFilterChannel parseChannel(
             throw std::invalid_argument("channel.pointCloudMaxPoints must be an unsigned 32-bit integer");
         channel.pointCloudMaxPoints_ = found->get<uint32_t>();
     }
+}
+
+/** Parse channel fields and reject conflicting shape-point expansion options at the transport. */
+FeatureLayerFilterChannel parseChannel(nlohmann::json const& channelJson)
+{
+    if (!channelJson.is_object()) {
+        throw std::runtime_error("channels entries must be objects");
+    }
+    FeatureLayerFilterChannel channel;
+    channel.channelId_ = requireString(channelJson, "channelId");
+    channel.featureFilter_ = optionalString(channelJson, "featureFilter", true);
+    channel.entryFilter_ = optionalString(channelJson, "entryFilter", true);
+    channel.schemaId_ = optionalString(channelJson, "schemaId", false);
+    channel.scope_ = parseScope(channelJson);
+    channel.featureTypes_ = stringArray(channelJson, "featureTypes");
+    channel.featureFields_ = stringArray(channelJson, "featureFields");
+    channel.entryFields_ = stringArray(channelJson, "entryFields");
+
+    if (auto found = channelJson.find("rewrite"); found != channelJson.end()) {
+        if (!found->is_boolean()) {
+            throw std::runtime_error("channel.rewrite must be a boolean");
+        }
+        channel.rewrite_ = found->get<bool>();
+    }
+    parseGeometryOptions(channelJson, channel);
     if (auto found = channelJson.find("group");
         found != channelJson.end())
     {
@@ -344,17 +352,8 @@ FeatureLayerFilterChannel parseChannel(
     {
         channel.relation_ = parseRelation(*found);
     }
-    if (auto options = channelJson.find("pointSeries"); options != channelJson.end()) {
-        if (!options->is_object())
-            throw std::invalid_argument("channel.pointSeries must be an object");
-        for (auto const& [name, _] : options->items())
-            if (name != "attributeType" && name != "attributeLayerType" && name != "field")
-                throw std::invalid_argument("Unknown channel.pointSeries option: " + name);
-        channel.pointSeries_ = FeatureLayerPointSeriesOptions{
-            optionalString(*options, "attributeType", false),
-            optionalString(*options, "attributeLayerType", false),
-            optionalString(*options, "field", false)};
-    }
+    if (auto options = channelJson.find("pointSeries"); options != channelJson.end())
+        channel.pointSeries_ = parsePointSeries(*options);
     if (channel.isShapePoint() || channel.pointSeries_) {
         if (auto valid = channel.validateScopeOptions(); !valid)
             throw std::invalid_argument(valid.error().message);
@@ -858,6 +857,70 @@ expandLayerTilesRequestKeys(ParsedLayerTilesRequest const& request, LayerType la
     return result;
 }
 
+static nlohmann::json filterChannelJson(FeatureLayerFilterChannel const& channel)
+{
+    auto json = nlohmann::json::object({
+        {"channelId", channel.channelId_},
+        {"scope", scopeToString(channel.scope_)},
+        {"rewrite", channel.rewrite_},
+        {"featureTypes", channel.featureTypes_},
+        {"featureFields", channel.featureFields_},
+        {"entryFields", channel.entryFields_},
+        {"geometryTypes", channel.geometryTypes_},
+        {"geometryName",
+         channel.geometryName_ ? nlohmann::json(*channel.geometryName_) : nlohmann::json("*")},
+    });
+    if (channel.pointSeries_) {
+        auto out = nlohmann::json::object();
+        auto const& opt = *channel.pointSeries_;
+        if (opt.attributeType_)
+            out["attributeType"] = *opt.attributeType_;
+        if (opt.attributeLayerType_)
+            out["attributeLayerType"] = *opt.attributeLayerType_;
+        if (opt.field_)
+            out["field"] = *opt.field_;
+        json["pointSeries"] = std::move(out);
+    }
+    if (channel.pointCloudMaxPoints_)
+        json["pointCloudMaxPoints"] = *channel.pointCloudMaxPoints_;
+    if (channel.schemaId_)
+        json["schemaId"] = *channel.schemaId_;
+    if (channel.featureFilter_) {
+        json["featureFilter"] = *channel.featureFilter_;
+    }
+    if (channel.entryFilter_) {
+        json["entryFilter"] = *channel.entryFilter_;
+    }
+    if (channel.group_) {
+        json["group"] = {
+            {"kind", "point-grid"},
+            {"origin",
+             {
+                 channel.group_->origin_.x,
+                 channel.group_->origin_.y,
+                 channel.group_->origin_.z,
+             }},
+            {"cellSize",
+             {
+                 channel.group_->cellSize_.x,
+                 channel.group_->cellSize_.y,
+                 channel.group_->cellSize_.z,
+             }},
+        };
+    }
+    if (channel.relation_) {
+        json["relation"] = {
+            {"traversal", channel.relation_->incoming_ ? "incoming" : "outgoing"},
+            {"recursive", channel.relation_->recursive_},
+            {"mergeTwoway", channel.relation_->mergeTwoway_},
+        };
+        if (channel.relation_->relationNamePattern_) {
+            json["relation"]["namePattern"] = *channel.relation_->relationNamePattern_;
+        }
+    }
+    return json;
+}
+
 nlohmann::json filterRequestToJson(
     FeatureLayerFilterRequest const& request,
     bool includeIdentity)
@@ -869,66 +932,7 @@ nlohmann::json filterRequestToJson(
     }
     result["channels"] = nlohmann::json::array();
     for (auto const& channel : request.channels_) {
-        auto json = nlohmann::json::object({
-            {"channelId", channel.channelId_},
-            {"scope", scopeToString(channel.scope_)},
-            {"rewrite", channel.rewrite_},
-            {"featureTypes", channel.featureTypes_},
-            {"featureFields", channel.featureFields_},
-            {"entryFields", channel.entryFields_},
-            {"geometryTypes", channel.geometryTypes_},
-            {"geometryName",
-             channel.geometryName_
-                 ? nlohmann::json(*channel.geometryName_)
-                 : nlohmann::json("*")},
-        });
-        if (channel.pointSeries_) {
-            auto out = nlohmann::json::object();
-            auto const& opt = *channel.pointSeries_;
-            if (opt.attributeType_)
-                out["attributeType"] = *opt.attributeType_;
-            if (opt.attributeLayerType_)
-                out["attributeLayerType"] = *opt.attributeLayerType_;
-            if (opt.field_)
-                out["field"] = *opt.field_;
-            json["pointSeries"] = std::move(out);
-        }
-        if (channel.pointCloudMaxPoints_) json["pointCloudMaxPoints"] = *channel.pointCloudMaxPoints_;
-        if (channel.schemaId_)
-            json["schemaId"] = *channel.schemaId_;
-        if (channel.featureFilter_) {
-            json["featureFilter"] = *channel.featureFilter_;
-        }
-        if (channel.entryFilter_) {
-            json["entryFilter"] = *channel.entryFilter_;
-        }
-        if (channel.group_) {
-            json["group"] = {
-                {"kind", "point-grid"},
-                {"origin", {
-                    channel.group_->origin_.x,
-                    channel.group_->origin_.y,
-                    channel.group_->origin_.z,
-                }},
-                {"cellSize", {
-                    channel.group_->cellSize_.x,
-                    channel.group_->cellSize_.y,
-                    channel.group_->cellSize_.z,
-                }},
-            };
-        }
-        if (channel.relation_) {
-            json["relation"] = {
-                {"traversal", channel.relation_->incoming_ ? "incoming" : "outgoing"},
-                {"recursive", channel.relation_->recursive_},
-                {"mergeTwoway", channel.relation_->mergeTwoway_},
-            };
-            if (channel.relation_->relationNamePattern_) {
-                json["relation"]["namePattern"] =
-                    *channel.relation_->relationNamePattern_;
-            }
-        }
-        result["channels"].push_back(std::move(json));
+        result["channels"].push_back(filterChannelJson(channel));
     }
     result["bindings"] = nlohmann::json::object();
     for (auto const& [name, value] : request.bindings_) {

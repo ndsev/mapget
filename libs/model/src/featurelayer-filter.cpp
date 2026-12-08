@@ -220,6 +220,58 @@ Scope terminalScope(FeatureLayerFilterChannel const& channel)
     return Scope::Feature;
 }
 
+tl::expected<void, simfil::Error>
+validatePointSelectors(FeatureLayerPointSeriesOptions const& options)
+{
+    for (auto const* selector :
+         {&options.attributeType_, &options.attributeLayerType_, &options.field_})
+        if (*selector && (*selector)->empty())
+            return tl::unexpected(simfil::Error{
+                simfil::Error::InvalidArguments,
+                "An explicit pointSeries selector must not be empty."});
+    try {
+        for (auto const* pattern : {&options.attributeType_, &options.attributeLayerType_})
+            if (*pattern)
+                (void)std::regex(**pattern);
+    }
+    catch (std::regex_error const& error) {
+        return tl::unexpected(simfil::Error{
+            simfil::Error::InvalidArguments,
+            fmt::format("Invalid pointSeries attribute selector: {}", error.what())});
+    }
+    return {};
+}
+
+tl::expected<void, simfil::Error> validatePointGrid(FeatureLayerFilterChannel const& channel)
+{
+    if (channel.scope_ != FeatureLayerFilterScope::Feature || !channel.featureFields_.empty() ||
+        channel.entryFilter_)
+    {
+        return tl::unexpected(simfil::Error{
+            simfil::Error::InvalidArguments,
+            fmt::format(
+                "Point-grid channel '{}' requires feature scope, empty featureFields, and "
+                "no entryFilter.",
+                channel.channelId_),
+        });
+    }
+    auto const& origin = channel.group_->origin_;
+    auto const& size = channel.group_->cellSize_;
+    if (!std::isfinite(origin.x) || !std::isfinite(origin.y) || !std::isfinite(origin.z) ||
+        !std::isfinite(size.x) || !std::isfinite(size.y) || !std::isfinite(size.z) ||
+        size.x <= 0.0 || size.y <= 0.0 || size.z <= 0.0)
+    {
+        return tl::unexpected(simfil::Error{
+            simfil::Error::InvalidArguments,
+            fmt::format(
+                "Point-grid channel '{}' requires finite origin and positive finite "
+                "cellSize components.",
+                channel.channelId_),
+        });
+    }
+    return {};
+}
+
 }  // namespace
 
 tl::expected<void, simfil::Error> FeatureLayerFilterChannel::validateScopeOptions() const
@@ -229,25 +281,8 @@ tl::expected<void, simfil::Error> FeatureLayerFilterChannel::validateScopeOption
             simfil::Error::InvalidArguments,
             "pointSeries is valid only for shapepoint-attribute channels."});
     if (pointSeries_) {
-        for (auto const* selector :
-             {&pointSeries_->attributeType_,
-              &pointSeries_->attributeLayerType_,
-              &pointSeries_->field_})
-            if (*selector && (*selector)->empty())
-                return tl::unexpected(simfil::Error{
-                    simfil::Error::InvalidArguments,
-                    "An explicit pointSeries selector must not be empty."});
-        try {
-            for (auto const* pattern :
-                 {&pointSeries_->attributeType_, &pointSeries_->attributeLayerType_})
-                if (*pattern)
-                    (void)std::regex(**pattern);
-        }
-        catch (std::regex_error const& error) {
-            return tl::unexpected(simfil::Error{
-                simfil::Error::InvalidArguments,
-                fmt::format("Invalid pointSeries attribute selector: {}", error.what())});
-        }
+        if (auto result = validatePointSelectors(*pointSeries_); !result)
+            return result;
     }
     if (isShapePoint() && rewrite_) {
         return tl::unexpected(simfil::Error{
@@ -300,31 +335,8 @@ tl::expected<void, simfil::Error> FeatureLayerFilterChannel::validateScopeOption
             fmt::format("Non-relation channel '{}' must not carry relation options.", channelId_),
         });
     }
-    if (group_) {
-        if (scope_ != FeatureLayerFilterScope::Feature || !featureFields_.empty() || entryFilter_) {
-            return tl::unexpected(simfil::Error{
-                simfil::Error::InvalidArguments,
-                fmt::format(
-                    "Point-grid channel '{}' requires feature scope, empty featureFields, and "
-                    "no entryFilter.",
-                    channelId_),
-            });
-        }
-        auto const& origin = group_->origin_;
-        auto const& size = group_->cellSize_;
-        if (!std::isfinite(origin.x) || !std::isfinite(origin.y) || !std::isfinite(origin.z) ||
-            !std::isfinite(size.x) || !std::isfinite(size.y) || !std::isfinite(size.z) ||
-            size.x <= 0.0 || size.y <= 0.0 || size.z <= 0.0)
-        {
-            return tl::unexpected(simfil::Error{
-                simfil::Error::InvalidArguments,
-                fmt::format(
-                    "Point-grid channel '{}' requires finite origin and positive finite "
-                    "cellSize components.",
-                    channelId_),
-            });
-        }
-    }
+    if (group_)
+        return validatePointGrid(*this);
     return {};
 }
 
@@ -799,6 +811,41 @@ private:
     {
     }
 
+    static bool sameOp(simfil::Expr const& left, simfil::Expr const& right)
+    {
+        return typeid(left) == typeid(right) && left.numChildren() == right.numChildren();
+    }
+
+    bool
+    matchesTerminalPattern(simfil::Expr const& node, simfil::Expr const& expected, bool nameLiteral)
+        const
+    {
+        if (!sameOp(node, expected))
+            return false;
+        if (node.numChildren() != 0) {
+            for (size_t i = 0; i < node.numChildren(); ++i)
+                if (!matchesTerminalPattern(*node.childAt(i), *expected.childAt(i), nameLiteral))
+                    return false;
+            return true;
+        }
+        if (!expected.constant())
+            return node.toString() == expected.toString();  // Both are literal field names.
+        // Match a typed constant, not its printed form: "1", a regexp and integer 1 differ.
+        bool matches = false;
+        auto result = node.eval(
+            simfil::Context(environment_.get(), nullptr),
+            simfil::Value::undef(),
+            simfil::LambdaResultFn(
+                [&matches, nameLiteral](simfil::Context, simfil::Value v)
+                {
+                    matches = nameLiteral ?
+                        v.isa(simfil::ValueType::String) :
+                        v.isa(simfil::ValueType::Int) && v.as<simfil::ValueType::Int>() == 1;
+                    return simfil::Stop;
+                }));
+        return result && matches;
+    }
+
     /** Recognize only the actual, post-rewrite SIMFIL operations: zero or more
      * geometry-name exclusions followed by the terminal index equality. Looking at
      * query text alone would miss constants, schema rewrites and short-circuit order.
@@ -810,14 +857,12 @@ private:
             return nullptr;
         // SIMFIL exposes tree traversal but not its concrete operator classes in
         // public headers. Compile the template once to obtain those operator identities.
-        static auto const pattern = [] {
+        static auto const pattern = []
+        {
             simfil::Environment env(simfil::Environment::WithNewStringCache);
             return simfil::compile(
                 env, R"(not any($geometry.geometryName == "") and $pointIndex == $pointCount - 1)");
         }();
-        auto sameOp = [](auto const& a, auto const& b) {
-            return typeid(a) == typeid(b) && a.numChildren() == b.numChildren();
-        };
         if (!pattern || !sameOp(root, (*pattern)->expr()) || root.numChildren() != 1)
             return nullptr;
         auto const& conjunction = *(*pattern)->expr().childAt(0);
@@ -825,43 +870,39 @@ private:
             return nullptr;
         auto const& exclusion = *conjunction.childAt(0);
         auto const& equality = *conjunction.childAt(1);
-        auto matches = [&](auto&& self, simfil::Expr const& node, simfil::Expr const& expected,
-                           bool nameLiteral) -> bool {
-            if (!sameOp(node, expected))
-                return false;
-            if (!node.numChildren()) {
-                if (!expected.constant())
-                    return node.toString() == expected.toString(); // Both are literal field names.
-                // Only a concrete ConstExpr can pass sameOp here. Do not stringify
-                // values: a string, a regexp and a numeric one are not interchangeable.
-                bool ok = false;
-                auto result = node.eval(
-                    simfil::Context(environment_.get(), nullptr), simfil::Value::undef(),
-                    simfil::LambdaResultFn([&](simfil::Context, simfil::Value v) {
-                        ok = nameLiteral ? v.isa(simfil::ValueType::String) :
-                            v.isa(simfil::ValueType::Int) && v.as<simfil::ValueType::Int>() == 1;
-                        return simfil::Stop;
-                    }));
-                return result && ok;
-            }
-            for (size_t i = 0; i < node.numChildren(); ++i)
-                if (!self(self, *node.childAt(i), *expected.childAt(i), nameLiteral))
-                    return false;
-            return true;
-        };
         auto const* tail = root.childAt(0).get();
         if (sameOp(*tail, conjunction)) {
             auto prefix = tail->childAt(0).get();
             tail = tail->childAt(1).get();
             while (sameOp(*prefix, conjunction)) {
-                if (!matches(matches, *prefix->childAt(1), exclusion, true))
+                if (!matchesTerminalPattern(*prefix->childAt(1), exclusion, true))
                     return nullptr;
                 prefix = prefix->childAt(0).get();
             }
-            if (!matches(matches, *prefix, exclusion, true))
+            if (!matchesTerminalPattern(*prefix, exclusion, true))
                 return nullptr;
         }
-        return matches(matches, *tail, equality, false) ? tail : nullptr;
+        return matchesTerminalPattern(*tail, equality, false) ? tail : nullptr;
+    }
+
+    bool isDirectContextField(std::string_view expression, simfil::SchemaType const& schema) const
+    {
+        // Recursive shorthand skips lookup-only overlay fields. Parentheses around a
+        // standalone context name do not turn it into a recursive search.
+        if (!schema || expression.find('$') == std::string_view::npos ||
+            expression.find_first_of(".[") != std::string_view::npos)
+            return false;
+        auto const& dictionary = schema.pool()->dictionary();
+        auto id = expression.starts_with('$') ?
+            dictionary.get(expression) :
+            simfil::StringPool::Empty;
+        if (!id) {
+            auto symbol = simfil::standaloneQuerySymbol(*environment_, expression);
+            if (!symbol || !*symbol || !(**symbol).starts_with('$'))
+                return false;
+            id = dictionary.get(**symbol);
+        }
+        return id && schema.fieldType(id);
     }
 
     /** Bind the very same cached program for candidate selection and evaluation. */
@@ -878,24 +919,8 @@ private:
                 .rewriteMode = simfil::RewriteMode::Schema,
                 .rootSchema = rootSchema,
             };
-            // Context fields such as $validityCount address this exact candidate.
-            // Recursive shorthand skips lookup-only overlay fields. Let SIMFIL
-            // identify a standalone symbol, including a parenthesized one.
-            if (options.rootSchema && expression.find('$') != std::string_view::npos &&
-                expression.find_first_of(".[") == std::string_view::npos)
-            {
-                auto const& dictionary = options.rootSchema.pool()->dictionary();
-                simfil::StringId directField = expression.starts_with('$') ?
-                    dictionary.get(expression) :
-                    simfil::StringPool::Empty;
-                if (!directField) {
-                    auto symbol = simfil::standaloneQuerySymbol(*environment_, expression);
-                    if (symbol && *symbol && (**symbol).starts_with('$'))
-                        directField = dictionary.get(**symbol);
-                }
-                if (directField && options.rootSchema.fieldType(directField))
-                    options.rewriteMode = simfil::RewriteMode::None;
-            }
+            if (isDirectContextField(expression, rootSchema))
+                options.rewriteMode = simfil::RewriteMode::None;
             auto ast = expressionCache_.getOrCompile(
                 expression,
                 options,
@@ -1190,6 +1215,7 @@ private:
     // Different style channels can read different fields on the same geometry.
     // Keep its point-series indexes until every channel has visited this host.
     struct PointScan;
+    struct AttributeScan;
     using ShapePointRanges = std::vector<std::optional<ShapePointRange>>;
 
     /** Stream accepted original vertices directly into the unpublished subset. */
@@ -2560,6 +2586,146 @@ void FeatureLayerFilterRequest::SourceEvaluation::scanShapePoints(
     }
 }
 
+struct FeatureLayerFilterRequest::SourceEvaluation::AttributeScan
+{
+    SourceEvaluation& source;
+    model_ptr<Feature> const& feature;
+    simfil::ModelNode const& featureContext;
+    simfil::SchemaType const& featureSchema;
+    Channel& channel;
+    ExpressionEvaluator::ValueCache& featureEvaluations;
+    std::optional<ExpressionEvaluator::Projection> hostValues;
+    uint32_t nextIndex = 0;
+
+    struct Site
+    {
+        std::string_view layer;
+        model_ptr<Attribute> const& attribute;
+        uint32_t index;
+        AttributeValidityView validities;
+        simfil::SchemaType schema;
+    };
+
+    void
+    issue(std::string_view layer, Attribute const& attribute, PointQueryError const& error) const
+    {
+        source.issues_.add(
+            channel.definition_.channelId_,
+            "<validity>",
+            Scope::Attribute,
+            fmt::format("{}.{}: {}", layer, attribute.name(), error.what()));
+    }
+
+    void evaluate(
+        Site const& site,
+        model_ptr<Validity> const& validity,
+        bool hasValidity,
+        uint32_t validityIndex,
+        uint32_t validityCount)
+    {
+        if (channel.filterCompilationFailed_) {
+            return;
+        }
+        auto context = site.validities.queryContext(site.index, validityIndex);
+        source.evaluator_->addBindings(context);
+        ExpressionEvaluator::ValueCache attributeEvaluations;
+        auto entryMatch = source.evaluator_->filter(
+            channel.definition_.entryFilter_,
+            *context,
+            site.schema,
+            source.collectEntryFilterDiagnostics_ ? &source.diagnostics_ : nullptr,
+            &attributeEvaluations);
+        if (!entryMatch) {
+            source.rejectFilterCandidate(
+                channel,
+                channel.definition_.entryFilter_,
+                Scope::Attribute,
+                entryMatch.error());
+            return;
+        }
+        if (!*entryMatch) {
+            return;
+        }
+        if (!hostValues) {
+            hostValues = source.evaluator_->fields(
+                channel.definition_.channelId_,
+                featureContext,
+                featureSchema,
+                channel.definition_.featureFields_,
+                Scope::Feature,
+                source.issues_,
+                &featureEvaluations);
+        }
+        channel.attributeCandidates_.push_back(AttributeCandidate{
+            feature,
+            site.attribute,
+            validity,
+            std::string(site.layer),
+            site.index,
+            hasValidity,
+            validityIndex,
+            validityCount,
+            *hostValues,
+            source.evaluator_->fields(
+                channel.definition_.channelId_,
+                *context,
+                site.schema,
+                channel.definition_.entryFields_,
+                Scope::Attribute,
+                source.issues_,
+                &attributeEvaluations),
+        });
+    }
+
+    void visit(Site const& site)
+    {
+        auto count = site.validities.size();
+        if (!count) {
+            // An occurrence without validities still produces one host-geometry candidate.
+            evaluate(site, {}, false, 0, 1);
+            return;
+        }
+        for (uint32_t index = 0; index < count; ++index) {
+            if (source.cancellation_.periodic())
+                break;
+            // Keep the original public slot: even coincident markers can refer to distinct records.
+            try {
+                if (auto validity = site.validities.at(index))
+                    evaluate(site, validity, true, index, count);
+            }
+            catch (PointQueryError const& error) {
+                issue(site.layer, *site.attribute, error);
+            }
+        }
+    }
+
+    bool attribute(std::string_view layer, model_ptr<Attribute> const& attr)
+    {
+        if (source.cancellation_.periodic())
+            return false;
+        auto index = nextIndex++;
+        try {
+            auto validities = attr->validityView(feature, layer);
+            auto const payload = attr->schemaType();
+            auto const registry = source.sourceLayer_.layerSchema();
+            auto id = registry ?
+                registry->attributeQuerySchema(feature->typeId(), payload.id()) :
+                simfil::NoTypeId;
+            visit(
+                {layer,
+                 attr,
+                 index,
+                 std::move(validities),
+                 id ? registry->mapSchema()->schemaType(id) : payload});
+            return !channel.filterCompilationFailed_;
+        }
+        catch (PointQueryError const& error) {
+            issue(layer, *attr, error);
+            return true;  // An invalid layout must not hide another occurrence.
+        }
+    }
+};
+
 void FeatureLayerFilterRequest::SourceEvaluation::scanAttributes(
     model_ptr<Feature> const& feature,
     simfil::ModelNode const& featureContext,
@@ -2567,141 +2733,16 @@ void FeatureLayerFilterRequest::SourceEvaluation::scanAttributes(
     Channel& channel,
     ExpressionEvaluator::ValueCache& featureEvaluations)
 {
-    auto attributeLayers = feature->attributeLayersOrNull();
-    if (!attributeLayers) {
-        return;
-    }
-
-    // Project the host only after its first accepted validity, then share those
-    // values across the remaining rows for this feature and channel.
-    std::optional<ExpressionEvaluator::Projection> hostValues;
-    uint32_t attributeIndex = 0;
-    auto const registry = sourceLayer_.layerSchema();
-    auto reportMarkerIssue =
-        [&](std::string_view layerName, Attribute const& attribute, PointQueryError const& error)
-    {
-        issues_.add(
-            channel.definition_.channelId_,
-            "<validity>",
-            Scope::Attribute,
-            fmt::format("{}.{}: {}", layerName, attribute.name(), error.what()));
-    };
-
-    auto visitAttribute = [&](std::string_view layerName, model_ptr<Attribute> const& attribute)
-    {
-        if (cancellation_.periodic()) {
-            return false;
-        }
-        auto const thisAttributeIndex = attributeIndex++;
-        auto const validities = attribute->validityView(feature, layerName);
-        auto const payloadSchema = attribute->schemaType();
-        auto const querySchema = registry ?
-            registry->attributeQuerySchema(feature->typeId(), payloadSchema.id()) :
-            simfil::NoTypeId;
-        auto const attributeSchema = querySchema ?
-            registry->mapSchema()->schemaType(querySchema) : payloadSchema;
-
-        auto evaluateCandidate =
-            [&](model_ptr<Validity> const& validity,
-                bool hasValidity,
-                uint32_t validityIndex,
-                uint32_t validityCount)
-        {
-            if (channel.filterCompilationFailed_) {
-                return;
-            }
-            auto context = validities.queryContext(thisAttributeIndex, validityIndex);
-            evaluator_->addBindings(context);
-            ExpressionEvaluator::ValueCache attributeEvaluations;
-            auto entryMatch = evaluator_->filter(
-                channel.definition_.entryFilter_,
-                *context,
-                attributeSchema,
-                collectEntryFilterDiagnostics_ ? &diagnostics_ : nullptr,
-                &attributeEvaluations);
-            if (!entryMatch) {
-                rejectFilterCandidate(
-                    channel,
-                    channel.definition_.entryFilter_,
-                    Scope::Attribute,
-                    entryMatch.error());
-                return;
-            }
-            if (!*entryMatch) {
-                return;
-            }
-            if (!hostValues) {
-                hostValues = evaluator_->fields(
-                    channel.definition_.channelId_,
-                    featureContext,
-                    featureSchema,
-                    channel.definition_.featureFields_,
-                    Scope::Feature,
-                    issues_,
-                    &featureEvaluations);
-            }
-            channel.attributeCandidates_.push_back(AttributeCandidate{
-                feature,
-                attribute,
-                validity,
-                std::string(layerName),
-                thisAttributeIndex,
-                hasValidity,
-                validityIndex,
-                validityCount,
-                *hostValues,
-                evaluator_->fields(
-                    channel.definition_.channelId_,
-                    *context,
-                    attributeSchema,
-                    channel.definition_.entryFields_,
-                    Scope::Attribute,
-                    issues_,
-                    &attributeEvaluations),
+    if (auto layers = feature->attributeLayersOrNull()) {
+        AttributeScan
+            scan{*this, feature, featureContext, featureSchema, channel, featureEvaluations, {}};
+        layers->forEachLayer(
+            [&scan](std::string_view layer, model_ptr<AttributeLayer> const& attributes)
+            {
+                return attributes->forEachAttribute(
+                    [&scan, layer](auto const& attr) { return scan.attribute(layer, attr); });
             });
-        };
-
-        if (auto count = validities.size()) {
-            for (uint32_t index = 0; index < count; ++index) {
-                if (cancellation_.periodic())
-                    break;
-                // Carry the public validity index into the subset pick. Inspection can
-                // then reopen this same row, including a stored tagged point or one
-                // synthesized from a record. Coincident anchors can lead to different
-                // records, so their geometry alone would lose the selected reading.
-                try {
-                    if (auto validity = validities.at(index))
-                        evaluateCandidate(validity, true, index, count);
-                }
-                catch (PointQueryError const& error) {
-                    reportMarkerIssue(layerName, *attribute, error);
-                }
-            }
-        }
-        else {
-            // An attribute without validities still has one context;
-            // materialization uses its host feature's geometry.
-            evaluateCandidate({}, false, 0, 1);
-        }
-        return !channel.filterCompilationFailed_;
-    };
-
-    attributeLayers->forEachLayer(
-        [&](std::string_view layerName, model_ptr<AttributeLayer> const& attributeLayer)
-        {
-            return attributeLayer->forEachAttribute(
-                [&](model_ptr<Attribute> const& attribute)
-                {
-                    try {
-                        return visitAttribute(layerName, attribute);
-                    }
-                    catch (PointQueryError const& error) {
-                        // A malformed public marker layout affects only its own occurrence.
-                        reportMarkerIssue(layerName, *attribute, error);
-                        return true;
-                    }
-                });
-        });
+    }
 }
 
 void FeatureLayerFilterRequest::SourceEvaluation::scanExactRoots()
