@@ -94,12 +94,11 @@ SeriesReader::Sample SeriesReader::decode(
                 return s;
         }
         if (domain && physical) {
-            auto ordinary = domain->ordinaryRanges;
+            auto const& ordinary = domain->ordinaryRanges;
             if (!ordinary.empty() &&
-                std::none_of(
-                    ordinary.begin(),
-                    ordinary.end(),
-                    [&](auto const& range) {
+                std::ranges::none_of(
+                    ordinary,
+                    [&code](auto const& range) {
                         return !point_schema::less(code, range.min) &&
                             !point_schema::less(range.max, code);
                     }))
@@ -161,7 +160,8 @@ std::array<double, 3> SeriesReader::taggedDistances(
         auto node = stored->at(idx.storedMarkerOrdinals[r.ordinal]);
         return occurrence_->model().resolve<Validity>(*node)->attrPointIndex();
     };
-    auto a = logical(left), b = logical(right);
+    auto a = logical(left);
+    auto b = logical(right);
     auto measure = decl_.measure_;
     if (!a && !b)
         return {
@@ -190,162 +190,247 @@ std::array<double, 3> SeriesReader::taggedDistances(
         b ? axis_->logicalDistanceAt(*seq, b->index(), measure) : original(right.station)};
 }
 
+/** Samples one field at one vertex; the immutable record index is shared across vertices.
+ * Coverage has already admitted the vertex. It supplies the origin for assignment-local records. */
+class SeriesReader::VertexSampler
+{
+public:
+    VertexSampler(
+        SeriesReader const& reader,
+        Index const& index,
+        uint32_t vertex,
+        PointSeries::Field const& field,
+        std::span<Axis::Span const> coverage)
+        : reader_(reader),
+          index_(index),
+          vertex_(vertex),
+          field_(field),
+          coverage_(coverage),
+          position_(reader.decl_.position_),
+          kind_(position_.kind_ == Kind::Interval ? position_.intervalAxis_ : position_.kind_)
+    {
+    }
+
+    std::vector<Sample> run()
+    {
+        auto station = queryStation();
+        if (!station.has_value())
+            return {};
+        at_ = *station;
+        if (kind_ == Kind::Dense && !index_.table) {
+            if (at_ < 0 || at_ >= index_.count || std::trunc(at_) != at_)
+                return {};
+            return {reader_.decode(static_cast<uint32_t>(at_), field_, {})};
+        }
+
+        for (auto const& [alternative, continuation] : index_.table->alternatives) {
+            poll();
+            if (position_.kind_ == Kind::Interval)
+                readIntervals(continuation, alternative);
+            else
+                readAnchors(continuation.ordered, alternative);
+        }
+        // A map of continuation keys is not source order. Ordinals are also pick identities.
+        if (readings_.size() > 1)
+            std::ranges::stable_sort(
+                readings_,
+                {},
+                [](auto const& s) { return s.contributors.front().first; });
+        return std::move(readings_);
+    }
+
+private:
+    using Alternative = RecordIndexes::Alternative;
+    using Records = std::vector<Record>;
+    SeriesReader const& reader_;
+    Index const& index_;
+    uint32_t vertex_;
+    PointSeries::Field const& field_;
+    std::span<Axis::Span const> coverage_;
+    PointSeries::Position const& position_;
+    Kind kind_;
+    double at_ = 0.;
+    uint32_t visits_ = 0;
+    std::vector<Sample> readings_;
+
+    void poll()
+    {
+        if (!(visits_++ % 128))
+            reader_.axis_->check();
+    }
+
+    std::optional<double> queryStation() const
+    {
+        auto at = reader_.axisValue(vertex_, kind_);
+        if (!std::isfinite(at))
+            return {};
+        if (!position_.fromAssignmentStart_) {
+            if (position_.reverse_)
+                at = reader_.axisValue(0, kind_) + reader_.axisValue(reader_.axis_->last(), kind_) -
+                    at;
+            return at;
+        }
+        if (coverage_.size() != 1)
+            throw PointQueryError("A local origin requires one unambiguous assignment.");
+        auto start = reader_.axisValue(coverage_.front().first, kind_);
+        auto end = reader_.axisValue(coverage_.front().second, kind_);
+        at = position_.reverse_ ? end - at : at - start;
+        if (kind_ == Kind::Fraction) {
+            if (start == end)
+                return {};
+            at /= end - start;
+        }
+        return at;
+    }
+
+    int intervalSide(Record const& record, double bound, PointSeries::Path const& path) const
+    {
+        if (!Axis::near(at_, bound))
+            return bound < at_ ? -1 : 1;
+        if (record.fraction.denominator && (at_ == 0. || at_ == 1.)) {
+            RecordIndexes::Fraction raw;
+            (void)reader_.station(index_, record.ordinal, path, &raw);
+            return raw.compare(at_);
+        }
+        return 0;
+    }
+
+    void
+    readIntervals(RecordIndexes::Table::Continuation const& group, Alternative const& alternative)
+    {
+        auto first = std::ranges::partition_point(
+            group.maxEnd,
+            [this](double end) { return end < at_ && !Axis::near(end, at_); });
+        for (size_t i = first - group.maxEnd.begin(); i < group.ordered.size(); ++i) {
+            poll();
+            auto const& record = group.ordered[i];
+            if (record.station > at_ && !Axis::near(record.station, at_))
+                break;
+            auto lo = intervalSide(record, record.station, position_.field_);
+            auto hi = intervalSide(record, record.end, position_.end_);
+            if ((lo < 0 || (lo == 0 && position_.includeStart_)) &&
+                (hi > 0 || (hi == 0 && position_.includeEnd_)))
+                readings_.push_back(reader_.decode(record.ordinal, field_, alternative));
+        }
+    }
+
+    int compare(Record const& record) const
+    {
+        if (record.fraction.denominator && Axis::near(record.station, at_))
+            return record.fraction.compare(at_);
+        if (record.station < at_)
+            return -1;
+        return record.station > at_ ? 1 : 0;
+    }
+
+    static bool sameAnchor(Record const& a, Record const& b)
+    {
+        return a.fraction.denominator ?
+            a.fraction.compare(b.fraction) == 0 :
+            a.station == b.station;
+    }
+
+    Records::const_iterator exactAnchor(Records const& records, Records::const_iterator right) const
+    {
+        if (right != records.end() && compare(*right) == 0)
+            return right;
+        if (kind_ != Kind::Distance && !(kind_ == Kind::Fraction && at_ > 0. && at_ < 1.))
+            return records.end();
+        // Snap a rounded distance to one nearby station, never merge two distinct encoded
+        // fractions.
+        bool before = right != records.begin() && Axis::near((right - 1)->station, at_);
+        bool after = right != records.end() && Axis::near(right->station, at_);
+        if (before == after)
+            return records.end();
+        return before ? right - 1 : right;
+    }
+
+    void readAnchors(Records const& records, Alternative const& alternative)
+    {
+        auto right = std::ranges::partition_point(
+            records,
+            [this](Record const& r) { return compare(r) < 0; });
+        auto anchor = exactAnchor(records, right);
+        if (anchor != records.end()) {
+            // Rounding can select the last record of a long equal-anchor run. Jump to its
+            // beginning without a second linear walk; emission below still polls per batch.
+            auto first = std::partition_point(
+                records.begin(),
+                anchor,
+                [anchor](Record const& r) { return !sameAnchor(r, *anchor); });
+            for (auto r = first; r != records.end() && sameAnchor(*r, *anchor); ++r) {
+                poll();
+                readings_.push_back(reader_.decode(r->ordinal, field_, alternative));
+            }
+            return;
+        }
+        if (reader_.decl_.sampling_ != PointSeries::Sampling::Linear || right == records.begin() ||
+            right == records.end())
+            return;
+        auto left = right - 1;
+        if ((left != records.begin() && sameAnchor(*(left - 1), *left)) ||
+            (right + 1 != records.end() && sameAnchor(*(right + 1), *right)))
+            throw PointQueryError("Repeated interpolation anchor requires a continuation key.");
+        interpolate(*left, *right, alternative);
+    }
+
+    bool usesVertexKeys() const
+    {
+        return kind_ == Kind::VertexIndex || kind_ == Kind::LogicalIndex ||
+            kind_ == Kind::TaggedValidity;
+    }
+
+    double distance(double station) const
+    {
+        if (!usesVertexKeys())
+            return station;
+        // An index identifies the anchor, not its weight: vertices need not be evenly spaced.
+        if (position_.fromAssignmentStart_)
+            station = position_.reverse_ ?
+                reader_.axisValue(coverage_.front().second, kind_) - station :
+                reader_.axisValue(coverage_.front().first, kind_) + station;
+        else if (position_.reverse_)
+            station = reader_.axisValue(0, kind_) +
+                reader_.axisValue(reader_.axis_->last(), kind_) - station;
+        if (kind_ == Kind::LogicalIndex)
+            return reader_.axis_
+                ->logicalDistanceAt(*reader_.sequence(), station, reader_.decl_.measure_);
+        return reader_.axis_->distanceAt(station, reader_.decl_.measure_);
+    }
+
+    void interpolate(Record const& left, Record const& right, Alternative const& alternative)
+    {
+        auto a = reader_.decode(left.ordinal, field_, alternative);
+        auto b = reader_.decode(right.ordinal, field_, alternative);
+        auto va = number(a.value);
+        auto vb = number(b.value);
+        if (!va || !vb || !a.status.empty() || !b.status.empty())
+            return;
+        auto [start, at, end] = kind_ == Kind::TaggedValidity && index_.hasLogicalMarkers ?
+            reader_.taggedDistances(index_, left, vertex_, right) :
+            std::array{distance(left.station), distance(at_), distance(right.station)};
+        if (start == end) {
+            if (usesVertexKeys())
+                return;  // Coincident geometry anchors have no distance over which to interpolate.
+            throw PointQueryError(
+                "Interpolation anchors are closer than the geometry-measure precision.");
+        }
+        auto t = (at - start) / (end - start);
+        a.value = Context::scalar(std::lerp(*va, *vb, t));
+        a.contributors = {{left.ordinal, 1 - t}, {right.ordinal, t}};
+        readings_.push_back(std::move(a));
+    }
+};
+
 std::vector<SeriesReader::Sample> SeriesReader::samples(
     uint32_t vertex,
     PointSeries::Field const& field,
     std::span<Axis::Span const> spans) const
 {
-    auto const& idx = index();
-    if (!idx.count)
+    auto const& selected = index();
+    if (!selected.count)
         return {};
-    auto const& pos = decl_.position_;
-    auto kind = pos.kind_ == Kind::Interval ? pos.intervalAxis_ : pos.kind_;
-    auto at = axisValue(vertex, kind);
-    if (!std::isfinite(at))
-        return {};
-    if (pos.fromAssignmentStart_) {
-        if (spans.size() != 1)
-            throw PointQueryError("A local origin requires one unambiguous assignment.");
-        auto a = axisValue(spans[0].first, kind), b = axisValue(spans[0].second, kind);
-        at = pos.reverse_ ? b - at : at - a;
-        if (kind == Kind::Fraction) {
-            if (a == b)
-                return {};
-            at /= b - a;
-        }
-    }
-    else if (pos.reverse_)
-        at = axisValue(0, kind) + axisValue(axis_->last(), kind) - at;
-    if (kind == Kind::Dense && !idx.table) {
-        if (at < 0 || at >= idx.count || std::trunc(at) != at)
-            return {};
-        return {decode(static_cast<uint32_t>(at), field, {})};
-    }
-    std::vector<Sample> result;
-    uint32_t visits = 0;
-    for (auto const& [alt, continuation] : idx.table->alternatives) {
-        if (!(visits++ % 128))
-            axis_->check();
-        auto const& group = continuation.ordered;
-        if (pos.kind_ == Kind::Interval) {
-            auto first = std::lower_bound(
-                continuation.maxEnd.begin(),
-                continuation.maxEnd.end(),
-                at,
-                [](double end, double p) { return end < p && !Axis::near(end, p); });
-            for (size_t i = first - continuation.maxEnd.begin(); i < group.size(); ++i) {
-                if (!(visits++ % 128))
-                    axis_->check();
-                auto const& r = group[i];
-                if (r.station > at && !Axis::near(r.station, at))
-                    break;
-                auto side = [&](double bound, PointSeries::Path const& path)
-                {
-                    if (!Axis::near(at, bound))
-                        return bound < at ? -1 : 1;
-                    if (r.fraction.denominator && (at == 0. || at == 1.)) {
-                        RecordIndexes::Fraction raw;
-                        (void)station(idx, r.ordinal, path, &raw);
-                        return raw.compare(at);
-                    }
-                    return 0;
-                };
-                auto lo = side(r.station, pos.field_), hi = side(r.end, pos.end_);
-                if ((lo < 0 || (lo == 0 && pos.includeStart_)) &&
-                    (hi > 0 || (hi == 0 && pos.includeEnd_)))
-                    result.push_back(decode(r.ordinal, field, alt));
-            }
-            continue;
-        }
-        auto compare = [&](Record const& r)
-        {
-            if (r.fraction.denominator && Axis::near(r.station, at))
-                return r.fraction.compare(at);
-            return r.station < at ? -1 : r.station > at;
-        };
-        auto sameAnchor = [](Record const& a, Record const& b)
-        {
-            return a.fraction.denominator ?
-                a.fraction.compare(b.fraction) == 0 :
-                a.station == b.station;
-        };
-        auto it = std::partition_point(
-            group.begin(),
-            group.end(),
-            [&](Record const& r) { return compare(r) < 0; });
-        auto anchor = group.end();
-        if (it != group.end() && compare(*it) == 0)
-            anchor = it;
-        else if (kind == Kind::Distance || (kind == Kind::Fraction && at > 0. && at < 1.)) {
-            // Computed line lengths may round. Snap to ONE nearby encoded station
-            // only; never turn two different fractions into a repeated anchor.
-            bool before = it != group.begin() && Axis::near((it - 1)->station, at);
-            bool after = it != group.end() && Axis::near(it->station, at);
-            if (before != after)
-                anchor = before ? it - 1 : it;
-        }
-        if (anchor != group.end()) {
-            auto first = anchor;
-            while (first != group.begin() && sameAnchor(*(first - 1), *anchor))
-                --first;
-            for (auto r = first; r != group.end() && sameAnchor(*r, *anchor); ++r) {
-                if (!(visits++ % 128))
-                    axis_->check();
-                result.push_back(decode(r->ordinal, field, alt));
-            }
-            continue;
-        }
-        if (decl_.sampling_ != PointSeries::Sampling::Linear || it == group.begin() ||
-            it == group.end())
-            continue;
-        auto left = it - 1;
-        if ((left != group.begin() && sameAnchor(*(left - 1), *left)) ||
-            (it + 1 != group.end() && sameAnchor(*(it + 1), *it)))
-            throw PointQueryError("Repeated interpolation anchor requires a continuation key.");
-        auto a = decode(left->ordinal, field, alt), b = decode(it->ordinal, field, alt);
-        auto va = number(a.value), vb = number(b.value);
-        if (!va || !vb || !a.status.empty() || !b.status.empty())
-            continue;
-        bool vertexKey = kind == Kind::VertexIndex || kind == Kind::LogicalIndex ||
-            kind == Kind::TaggedValidity;
-        auto distance = [&](double station)
-        {
-            if (!vertexKey)
-                return station;
-            // Index keys select the endpoints, not the interpolation weight: authored
-            // vertices need not be evenly spaced on the road.
-            if (pos.fromAssignmentStart_) {
-                station = pos.reverse_ ?
-                    axisValue(spans.front().second, kind) - station :
-                    axisValue(spans.front().first, kind) + station;
-            }
-            else if (pos.reverse_)
-                station = axisValue(0, kind) + axisValue(axis_->last(), kind) - station;
-            return kind == Kind::LogicalIndex ?
-                axis_->logicalDistanceAt(*sequence(), station, decl_.measure_) :
-                axis_->distanceAt(station, decl_.measure_);
-        };
-        auto [da, atDistance, db] = kind == Kind::TaggedValidity && idx.hasLogicalMarkers ?
-            taggedDistances(idx, *left, vertex, *it) :
-            std::array{distance(left->station), distance(at), distance(it->station)};
-        if (da == db) {
-            if (vertexKey)
-                continue;  // coincident anchors
-            throw PointQueryError(
-                "Interpolation anchors are closer than the geometry-measure precision.");
-        }
-        auto t = (atDistance - da) / (db - da);
-        a.value = Context::scalar(std::lerp(*va, *vb, t));
-        a.contributors = {{left->ordinal, 1 - t}, {it->ordinal, t}};
-        result.push_back(std::move(a));
-    }
-    // Iteration over continuation keys must not reorder competing source records.
-    if (result.size() > 1)
-        std::ranges::stable_sort(
-            result,
-            {},
-            [](auto const& s) { return s.contributors.front().first; });
-    return result;
+    return VertexSampler(*this, selected, vertex, field, spans).run();
 }
 
 Node SeriesReader::explain(Sample const& sample, PointSeries::Field const& field) const
@@ -361,9 +446,9 @@ Node SeriesReader::explain(Sample const& sample, PointSeries::Field const& field
         add("unit", Context::scalar(sample.unit));
     if (!sample.status.empty())
         add("status", Context::scalar(sample.status));
-    if (sample.lower)
+    if (sample.lower.has_value())
         add("lower", Context::scalar(*sample.lower));
-    if (sample.upper)
+    if (sample.upper.has_value())
         add("upper", Context::scalar(*sample.upper));
     std::visit(
         [&](auto const& key)
@@ -469,7 +554,8 @@ std::optional<double> SeriesReader::markerStation(uint32_t i) const
             else if (hasAssignment || !decl_.omittedValidityCovers_)
                 return {};
         }
-        auto a = axisValue(origin.first, kind), b = axisValue(origin.second, kind);
+        auto a = axisValue(origin.first, kind);
+        auto b = axisValue(origin.second, kind);
         if (kind == Kind::Fraction && decl_.position_.fromAssignmentStart_)
             station *= b - a;
         if (decl_.position_.fromAssignmentStart_)
@@ -493,7 +579,7 @@ std::optional<std::pair<Validity::GeometryOffsetType, double>>
 SeriesReader::marker(uint32_t i) const
 {
     auto at = markerStation(i);
-    if (!at)
+    if (!at.has_value())
         return {};
     double station = *at;
     auto kind = decl_.position_.kind_;
@@ -509,19 +595,20 @@ SeriesReader::marker(uint32_t i) const
         if (axis.empty())
             return {};
         bool ascending = axis.front() <= axis.back();
-        auto it = std::lower_bound(
-            axis.begin(),
-            axis.end(),
+        auto it = std::ranges::lower_bound(
+            axis,
             station,
             [ascending](double a, double b) { return ascending ? a < b : a > b; });
         if (it == axis.end())
             return {};
-        auto i = static_cast<size_t>(it - axis.begin());
+        auto vertexIndex = static_cast<size_t>(it - axis.begin());
         if (*it == station)
-            return std::pair{Validity::BufferOffset, double(i)};
-        if (!i)
+            return std::pair{Validity::BufferOffset, double(vertexIndex)};
+        if (!vertexIndex)
             return {};
-        auto vertex = double(i - 1) + (station - axis[i - 1]) / (axis[i] - axis[i - 1]);
+        auto previous = vertexIndex - 1;
+        auto vertex = double(previous) +
+            (station - axis[previous]) / (axis[vertexIndex] - axis[previous]);
         auto length = axis_->distanceAt(axis_->last(), decl_.measure_);
         if (!length)
             return {};

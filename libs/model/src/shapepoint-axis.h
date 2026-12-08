@@ -29,8 +29,10 @@ public:
     uint32_t ordinal_;
     std::function<bool()> cancelled_;
 
-    mutable std::atomic<uint64_t> inventories{0}, recordIndexes{0}, recordsIndexed{0},
-        distanceTables{0};
+    mutable std::atomic<uint64_t> inventories{0};
+    mutable std::atomic<uint64_t> recordIndexes{0};
+    mutable std::atomic<uint64_t> recordsIndexed{0};
+    mutable std::atomic<uint64_t> distanceTables{0};
     // Different attachments of a shared raw array use one position index while
     // retaining their own applicability ranges, target identities and raw paths.
     std::shared_ptr<RecordIndexes> indexes;
@@ -67,7 +69,8 @@ private:
     mutable std::map<std::pair<uint32_t, PointSeries::Measure>, std::shared_ptr<Lengths>>
         logicalLengths_;
     mutable std::once_flag catalogued_;
-    mutable uint32_t sameType_ = 0, sameTypeAndName_ = 0;
+    mutable uint32_t sameType_ = 0;
+    mutable uint32_t sameTypeAndName_ = 0;
     mutable bool fallback_ = false;
     void inventoryGeometries() const;
     [[nodiscard]] std::vector<double> const& lengths(PointSeries::Measure) const;

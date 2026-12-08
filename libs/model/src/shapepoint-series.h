@@ -17,13 +17,15 @@ public:
     /** Preserve encoded anchor equality even for different widths or >53-bit numerators. */
     struct Fraction
     {
-        uint64_t numerator = 0, denominator = 0;
+        uint64_t numerator = 0;
+        uint64_t denominator = 0;
         [[nodiscard]] int compare(Fraction const&) const;
         [[nodiscard]] int compare(double station) const;
     };
     struct Record
     {
-        double station, end;
+        double station;
+        double end;
         uint32_t ordinal;
         Fraction fraction;
     };
@@ -35,8 +37,9 @@ public:
             // Only for interval series: skip all intervals that ended before a query.
             std::vector<double> maxEnd;
         };
+        using Groups = std::map<Alternative, Continuation>;
         std::once_flag built;
-        std::map<Alternative, Continuation> alternatives;
+        Groups alternatives;
     };
     // A width read outside the records can differ between two otherwise
     // identical attachments. Logical and stored validity positions depend on the owner.
@@ -78,7 +81,8 @@ public:
     {
         Node value;
         std::string status;
-        std::optional<double> lower, upper;
+        std::optional<double> lower;
+        std::optional<double> upper;
         RecordIndexes::Alternative alternative;
         std::string unit;
         std::vector<std::pair<uint32_t, double>> contributors;
@@ -109,6 +113,7 @@ public:
     PointSeries const& declaration() const { return decl_; }
 
 private:
+    class VertexSampler;
     using Record = RecordIndexes::Record;
     static std::optional<double> number(Node const&);
     static std::optional<int64_t> integer(Node const&);
@@ -127,7 +132,8 @@ private:
     model_ptr<Attribute> occurrence_;
     PointSeries const& decl_;
     LayerSchema::Ptr schema_;
-    mutable std::once_flag selected_, indexed_;
+    mutable std::once_flag selected_;
+    mutable std::once_flag indexed_;
     mutable Index index_;
     mutable std::once_flag measured_;
     mutable std::vector<double> measuredAxis_;
@@ -139,7 +145,12 @@ private:
     std::map<PointSeries::Path const*, std::vector<simfil::StringId>> paths_;
     [[nodiscard]] simfil::SchemaType
     valueType(Index const&, uint32_t, PointSeries::Field const&) const;
+    void selectBranch(Index&) const;
+    [[nodiscard]] uint32_t recordCount(Node const&) const;
+    void bindStoredMarkers(Index&) const;
     void select() const;
+    [[nodiscard]] RecordIndexes::Table::Groups groupRecords(Index const&) const;
+    void orderRecords(RecordIndexes::Table::Continuation&, uint32_t& work) const;
     Index const& index() const;
     /** Emit stored anchors on this original geometry in raw record order. */
     void

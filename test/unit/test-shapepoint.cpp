@@ -103,7 +103,7 @@ struct Profile
         auto layer = std::make_shared<LayerInfo>();
         layer->layerId_ = "Paths";
         DataSourceInfo info;
-        info.layers_.emplace("Paths", layer);
+        info.layers_.try_emplace("Paths", layer);
         info.setMapSchema(map);
         tile = std::make_shared<PartitionFeatureLayer>(
             TileId::fromTileXY(1, 0, 1),
@@ -135,7 +135,7 @@ struct Profile
         REQUIRE(row->addField("bits", tile->newValue(int64_t(bits))));
         REQUIRE(row->addField("end", tile->newValue(int64_t(end))));
         REQUIRE(row->addField("branch", tile->newValue(int64_t(branch))));
-        if (raw)
+        if (raw.has_value())
             REQUIRE(row->addField("raw", tile->newValue(*raw)));
         return row;
     }
@@ -266,7 +266,7 @@ TEST_CASE("Undefined headings are null; point count does not need a tangent",
     CHECK(row->values()->toJson() == Json::array({{nullptr}, {3}}));
 
     bool cancel = false;
-    auto lazy = f.host->shapePoints(0, [&] { return cancel; });
+    auto lazy = f.host->shapePoints(0, [&cancel] { return cancel; });
     auto ctx = lazy.at(0)->queryContext();
     cancel = true;
     CHECK(f.field(ctx, "$pointCount")->toJson() == 3);
@@ -285,7 +285,8 @@ TEST_CASE("A long coincident run is scanned once and remains cancellable",
     Profile f(Profile::declaration(), line);
     unsigned checks = 0;
     bool interrupt = true;
-    auto points = f.host->shapePoints(0, [&] { return ++checks == 3 && interrupt; });
+    auto points =
+        f.host->shapePoints(0, [&checks, &interrupt] { return ++checks == 3 && interrupt; });
     auto middle = points.at(512)->queryContext();
     REQUIRE_THROWS_AS(f.field(middle, "$heading"), PointQueryError);
     interrupt = false;
@@ -377,7 +378,8 @@ TEST_CASE("Terminal shape-point selection agrees with a dense SIMFIL scan, inclu
             }
         }
         CHECK(channel->shapePointEntryCount() == accepted);
-        std::ostringstream want, got;
+        std::ostringstream want;
+        std::ostringstream got;
         REQUIRE(expected.write(want));
         REQUIRE(result->diagnostics_.write(got));
         CHECK(got.str() == want.str());
@@ -435,7 +437,15 @@ TEST_CASE("An endpoint overlay checks cancellation without scanning discarded ve
     auto polls = [&](std::string query) {
         unsigned checks = 0;
         c.entryFilter_ = std::move(query);
-        auto scan = request.filterSource(*f.tile, true, {}, [&] { ++checks; return false; });
+        auto scan = request.filterSource(
+            *f.tile,
+            true,
+            {},
+            [&checks]
+            {
+                ++checks;
+                return false;
+            });
         REQUIRE(scan);
         REQUIRE(scan->issues_.empty());
         REQUIRE(scan->layer_->at(0)->shapePointEntryCount() == 1);
@@ -451,11 +461,33 @@ TEST_CASE("An endpoint overlay checks cancellation without scanning discarded ve
     for (int i = 0; i < 64; ++i)
         f.host->addLine({{0, 0}, {1, 0}});
     unsigned checks = 0;
-    auto stopped = request.filterSource(*f.tile, true, {}, [&] { return ++checks >= 10; });
+    auto stopped = request.filterSource(*f.tile, true, {}, [&checks] { return ++checks >= 10; });
     REQUIRE(stopped);
     auto count = stopped->layer_->at(0)->shapePointEntryCount();
     CHECK(count > 0);
     CHECK(count < 65);
+}
+
+TEST_CASE("A point view retains its original vertex after the range is released", "[shapepoint]")
+{
+    std::optional<ShapePointView> retained;
+    Point expected;
+    {
+        auto tile = mapget::test::shapePointLane();
+        auto range = tile->at(0)->shapePoints(1);
+        REQUIRE(range.size() > 1);
+        CHECK_FALSE(range.at(range.size()));
+        auto first = range.at(0);
+        retained = range.at(1);
+        REQUIRE(first);
+        REQUIRE(retained);
+        CHECK(first->pointIndex() == 0);
+        expected = range.geometry()->pointAt(1);
+        CHECK(range.work().inventories == 0);
+    }
+    CHECK(retained->pointIndex() == 1);
+    CHECK(retained->position() == expected);
+    CHECK(retained->queryContext()->get(StringPool::OverlayPointIndexStr)->toJson() == 1);
 }
 
 TEST_CASE(
@@ -464,7 +496,10 @@ TEST_CASE(
 {
     auto tile = mapget::test::shapePointLane();
     auto strings = tile->strings();
-    Node first, second, byName, byOrdinal;
+    Node first;
+    Node second;
+    Node byName;
+    Node byOrdinal;
     {
         auto host = tile->at(0);
         REQUIRE_FALSE(host->shapePoints(9).geometry());
@@ -709,7 +744,8 @@ TEST_CASE(
     REQUIRE(result);
     auto both = (*result)->at(1);
     REQUIRE(both->shapePointEntryCount() == 6);
-    auto one = both->shapePointEntryAt(0), two = both->shapePointEntryAt(3);
+    auto one = both->shapePointEntryAt(0);
+    auto two = both->shapePointEntryAt(3);
     CHECK(one->sameVertex(*two));
     CHECK(one->sampleLocator()->attributeIndex_ == 0);
     CHECK(two->sampleLocator()->attributeIndex_ == 1);
@@ -780,7 +816,8 @@ TEST_CASE(
         valid->append(f.row(i, 0, 10 + i));
     REQUIRE(good->addField("rows", valid));
     auto point = f.host->shapePoints(0).at(1);
-    uint32_t visits = 0, errors = 0;
+    uint32_t visits = 0;
+    uint32_t errors = 0;
     CHECK(point->forEachSample(
         [&](auto const& sample)
         {
@@ -1026,7 +1063,8 @@ TEST_CASE(
     auto malformed = f.occurrences(0)->at(0);
     REQUIRE_THROWS_AS(f.field(malformed, "reading"), PointQueryError);
     bool cancelled = true;
-    auto retained = f.host->shapePoints(0, [&] { return cancelled; }).at(1)->queryContext();
+    auto retained =
+        f.host->shapePoints(0, [&cancelled] { return cancelled; }).at(1)->queryContext();
     REQUIRE(f.field(retained, "$pointIndex")->toJson() == 1);
     REQUIRE_THROWS_AS(f.field(retained, "$attributes")->size(), PointQueryError);
     cancelled = false;
@@ -1045,7 +1083,15 @@ TEST_CASE("Scan work is bounded by the distinct raw arrays and geometry measures
 
     bool abort = false;
     uint32_t probes = 0;
-    auto points = f.host->shapePoints(0, [&] { return abort && ++probes == 4; });
+    auto points = f.host->shapePoints(
+        0,
+        [&abort, &probes]
+        {
+            if (!abort)
+                return false;
+            ++probes;
+            return probes == 4;
+        });
     for (uint32_t i = 0; i < points.size(); ++i) {
         auto p = points.at(i)->queryContext();
         REQUIRE(f.field(p, "$pointIndex")->toJson() == i);
@@ -1569,7 +1615,7 @@ TEST_CASE(
     {
         auto branch = f.tile->newObject();
         auto local = f.tile->newArray();
-        if (reading)
+        if (reading.has_value())
             local->append(f.row(1, 0, *reading));
         REQUIRE(branch->addField("target", key));
         REQUIRE(branch->addField("local", local));
@@ -1802,13 +1848,16 @@ TEST_CASE(
         CHECK(std::clamp(a.compare(b), -1, 1) == sign);
         CHECK(std::clamp(b.compare(a), -1, 1) == -sign);
     };
-    constexpr auto wide = (uint64_t{1} << 63) - 1, narrower = (uint64_t{1} << 62) - 1;
+    constexpr auto wide = (uint64_t{1} << 63) - 1;
+    constexpr auto narrower = (uint64_t{1} << 62) - 1;
     order({wide / 7, wide}, {1, 7}, 0);
     order({wide - 1, wide}, {wide - 2, wide}, 1);
     order({wide - 1, wide}, {narrower - 1, narrower}, 1);
     order({0, wide}, {0, narrower}, 0);
     // Adjacent Fibonacci ratios: the two mathematical cross products differ by exactly one.
-    constexpr uint64_t f90 = 2880067194370816120, f91 = 4660046610375530309, f92 = f90 + f91;
+    constexpr uint64_t f90 = 2880067194370816120;
+    constexpr uint64_t f91 = 4660046610375530309;
+    constexpr uint64_t f92 = f90 + f91;
     order({f90, f91}, {f91, f92}, -1);
     // Both neighbours round to the same double at these original-vertex stations.
     CHECK((Fraction{wide - 1, wide}.compare(1.) < 0));

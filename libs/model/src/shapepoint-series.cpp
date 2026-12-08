@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <numeric>
 
 namespace mapget::shape
 {
@@ -49,7 +50,10 @@ RecordIndexes::Alternative SeriesReader::alternativeKey(Node const& n)
 
 int RecordIndexes::Fraction::compare(Fraction const& other) const
 {
-    auto a = numerator, b = denominator, c = other.numerator, d = other.denominator;
+    auto a = numerator;
+    auto b = denominator;
+    auto c = other.numerator;
+    auto d = other.denominator;
     if (b == d)
         return a < c ? -1 : a > c;
     if (b <= UINT32_MAX && d <= UINT32_MAX)
@@ -83,7 +87,8 @@ int RecordIndexes::Fraction::compare(double at) const
     do {
         remainder *= 2;  // source widths <= 63, so this cannot overflow
         at *= 2.;
-        bool sourceBit = remainder >= denominator, vertexBit = at >= 1.;
+        bool sourceBit = remainder >= denominator;
+        bool vertexBit = at >= 1.;
         if (sourceBit != vertexBit)
             return sourceBit ? 1 : -1;
         if (sourceBit) {
@@ -136,102 +141,113 @@ Node SeriesReader::read(Node n, PointSeries::Path const& path) const
     }
     return n;
 }
+void SeriesReader::selectBranch(Index& selection) const
+{
+    if (decl_.branches_.empty())
+        return;
+    auto branches = read(occurrence_, decl_.branches_);
+    auto host = read(axis_->host_, decl_.hostTarget_);
+    if (branches && branches->type() != ValueType::Array)
+        throw PointQueryError("Point-series branches are not an array.");
+    auto pinned = occurrence_->pointSeriesBranch();
+    if (pinned && (!branches || *pinned >= branches->size()))
+        throw PointQueryError("Stored point-series branch is out of bounds.");
+    auto end = pinned ? *pinned + 1 : (branches ? branches->size() : 0);
+    for (uint32_t i = pinned.value_or(0); i < end; ++i) {
+        if (!(i % 256))
+            axis_->check();
+        auto branch = branches->at(i);
+        auto key = read(branch, decl_.branchTarget_);
+        if (!key || !host || key->type() != host->type() ||
+            alternativeKey(key) != alternativeKey(host))
+            continue;
+        if (selection.referenced)
+            throw PointQueryError("Multiple point-series branches match the host.");
+        selection.referenced = true;
+        selection.records = read(branch, decl_.branchRecords_);
+        selection.path.assign(decl_.branches_.begin(), decl_.branches_.end());
+        selection.path.emplace_back(i);
+        for (auto const& p : decl_.branchRecords_)
+            selection.path.emplace_back(p);
+    }
+    if (pinned && !selection.referenced)
+        throw PointQueryError("Stored point-series branch does not identify this host.");
+}
+
+uint32_t SeriesReader::recordCount(Node const& records) const
+{
+    if (!decl_.parallel_) {
+        if (records->type() != ValueType::Array)
+            throw PointQueryError("Point-series records are not an array.");
+        return records->size();
+    }
+
+    std::optional<uint32_t> count;
+    auto checkColumn = [this, &records, &count](PointSeries::Path const& path)
+    {
+        if (path.empty())
+            return;
+        auto column = read(records, path);
+        if (!column || column->type() != ValueType::Array ||
+            (count.has_value() && *count != column->size()))
+            throw PointQueryError(
+                "Point-series parallel arrays are missing or have unequal lengths.");
+        count = column->size();
+    };
+    checkColumn(decl_.position_.field_);
+    checkColumn(decl_.position_.bits_);
+    checkColumn(decl_.position_.end_);
+    checkColumn(decl_.alternative_);
+    for (auto const& field : decl_.fields_)
+        checkColumn(field.path_);
+    return count.value_or(0);
+}
+
+void SeriesReader::bindStoredMarkers(Index& idx) const
+{
+    auto stored = occurrence_->validityOrNull();
+    for (uint32_t i = 0; stored && i < stored->size(); ++i) {
+        if (!(i % 128))
+            axis_->check();
+        auto validity = occurrence_->model().resolve<Validity>(*stored->at(i));
+        if (validity->tag() == decl_.markerTag_) {
+            idx.storedMarkerOrdinals.push_back(i);
+            if (validity->geometryDescriptionType() == Validity::AttrPointIndexValidity)
+                idx.hasLogicalMarkers = true;
+        }
+    }
+    if (idx.count != idx.storedMarkerOrdinals.size())
+        throw PointQueryError(fmt::format(
+            "Point series has {} records but {} stored validities tagged '{}'.",
+            idx.count,
+            idx.storedMarkerOrdinals.size(),
+            decl_.markerTag_));
+}
+
 void SeriesReader::select() const
 {
     std::call_once(
         selected_,
-        [&]
+        [this]
         {
-            Index selection;
-            selection.records = read(occurrence_, decl_.records_);
-            for (auto const& p : decl_.records_)
-                selection.path.emplace_back(p);
-            if (!decl_.branches_.empty()) {
-                auto branches = read(occurrence_, decl_.branches_);
-                auto host = read(axis_->host_, decl_.hostTarget_);
-                if (branches && branches->type() != ValueType::Array)
-                    throw PointQueryError("Point-series branches are not an array.");
-                auto pinned = occurrence_->pointSeriesBranch();
-                if (pinned && (!branches || *pinned >= branches->size()))
-                    throw PointQueryError("Stored point-series branch is out of bounds.");
-                auto end = pinned ? *pinned + 1 : (branches ? branches->size() : 0);
-                for (uint32_t i = pinned.value_or(0); i < end; ++i) {
-                    if (!(i % 256))
-                        axis_->check();
-                    auto branch = branches->at(i), key = read(branch, decl_.branchTarget_);
-                    if (!key || !host || key->type() != host->type() ||
-                        alternativeKey(key) != alternativeKey(host))
-                        continue;
-                    if (selection.referenced)
-                        throw PointQueryError("Multiple point-series branches match the host.");
-                    selection.referenced = true;
-                    selection.records = read(branch, decl_.branchRecords_);
-                    selection.path.assign(decl_.branches_.begin(), decl_.branches_.end());
-                    selection.path.emplace_back(i);
-                    for (auto const& p : decl_.branchRecords_)
-                        selection.path.emplace_back(p);
-                }
-                if (pinned && !selection.referenced)
-                    throw PointQueryError(
-                        "Stored point-series branch does not identify this host.");
-            }
-            auto& idx = selection;
-            if (idx.records && idx.records->type() != ValueType::Null) {
-                std::optional<uint32_t> count;
-                if (!decl_.parallel_) {
-                    if (idx.records->type() != ValueType::Array)
-                        throw PointQueryError("Point-series records are not an array.");
-                    count = idx.records->size();
-                }
-                else {
-                    auto column = [&](PointSeries::Path const& path)
-                    {
-                        if (path.empty())
-                            return;
-                        auto col = read(idx.records, path);
-                        if (!col || col->type() != ValueType::Array ||
-                            (count && *count != col->size()))
-                            throw PointQueryError(
-                                "Point-series parallel arrays are missing or have unequal "
-                                "lengths.");
-                        count = col->size();
-                    };
-                    column(decl_.position_.field_);
-                    column(decl_.position_.bits_);
-                    column(decl_.position_.end_);
-                    column(decl_.alternative_);
-                    for (auto const& field : decl_.fields_)
-                        column(field.path_);
-                }
-                idx.count = count.value_or(0);
+            // Publish only a complete selection. A cancelled read can be retried on this reader.
+            Index selected;
+            selected.records = read(occurrence_, decl_.records_);
+            selected.path.assign(decl_.records_.begin(), decl_.records_.end());
+            selectBranch(selected);
+            if (selected.records && selected.records->type() != ValueType::Null) {
+                selected.count = recordCount(selected.records);
                 if (decl_.position_.kind_ == Kind::Dense &&
-                    idx.count != axis_->geometry_->numPoints())
+                    selected.count != axis_->geometry_->numPoints())
                     throw PointQueryError(
                         "Dense point series does not match geometry vertex count.");
-                if (decl_.position_.kind_ == Kind::TaggedValidity) {
-                    auto stored = occurrence_->validityOrNull();
-                    for (uint32_t i = 0; stored && i < stored->size(); ++i) {
-                        if (!(i % 128))
-                            axis_->check();
-                        auto validity = occurrence_->model().resolve<Validity>(*stored->at(i));
-                        if (validity->tag() == decl_.markerTag_) {
-                            idx.storedMarkerOrdinals.push_back(i);
-                            if (validity->geometryDescriptionType() ==
-                                Validity::AttrPointIndexValidity)
-                                idx.hasLogicalMarkers = true;
-                        }
-                    }
-                    if (idx.count != idx.storedMarkerOrdinals.size())
-                        throw PointQueryError(fmt::format(
-                            "Point series has {} records but {} stored validities tagged '{}'.",
-                            idx.count,
-                            idx.storedMarkerOrdinals.size(),
-                            decl_.markerTag_));
-                }
+                if (decl_.position_.kind_ == Kind::TaggedValidity)
+                    bindStoredMarkers(selected);
             }
-            index_ = std::move(selection);
+            index_ = std::move(selected);
         });
 }
+
 Node SeriesReader::member(Index const& index, uint32_t i, PointSeries::Path const& path) const
 {
     if (!index.records || i >= index.count)
@@ -292,12 +308,78 @@ double SeriesReader::station(
     return static_cast<double>(*v) / static_cast<double>(den);
 }
 
+RecordIndexes::Table::Groups SeriesReader::groupRecords(Index const& idx) const
+{
+    RecordIndexes::Table::Groups alternatives;
+    auto append =
+        [this,
+         &idx,
+         &alternatives](uint32_t i, double start, double end, RecordIndexes::Fraction fraction)
+    {
+        auto branch = decl_.alternative_.empty() ?
+            RecordIndexes::Alternative{} :
+            alternativeKey(member(idx, i, decl_.alternative_));
+        alternatives[std::move(branch)].ordered.push_back({start, end, i, fraction});
+    };
+    if (decl_.position_.kind_ == Kind::TaggedValidity) {
+        forEachStoredStation(
+            idx,
+            [&append](uint32_t i, double vertex) { append(i, vertex, vertex, {}); });
+    }
+    else {
+        for (uint32_t i = 0; i < idx.count; ++i) {
+            if (!(i % 128))
+                axis_->check();
+            RecordIndexes::Fraction fraction;
+            RecordIndexes::Fraction endFraction;
+            auto start = station(idx, i, decl_.position_.field_, &fraction);
+            auto end = decl_.position_.kind_ == Kind::Interval ?
+                station(idx, i, decl_.position_.end_, &endFraction) :
+                start;
+            if (endFraction.denominator ? fraction.compare(endFraction) > 0 : end < start)
+                throw PointQueryError("Point interval has reversed bounds.");
+            append(i, start, end, fraction);
+        }
+    }
+    return alternatives;
+}
+
+void SeriesReader::orderRecords(RecordIndexes::Table::Continuation& continuation, uint32_t& work)
+    const
+{
+    auto& records = continuation.ordered;
+    auto before = [this, &work](Record const& a, Record const& b)
+    {
+        if (!(++work % 1024))
+            axis_->check();
+        return a.fraction.denominator ? a.fraction.compare(b.fraction) < 0 : a.station < b.station;
+    };
+    if (!std::ranges::is_sorted(records, before)) {
+        if (decl_.sampling_ == PointSeries::Sampling::Linear &&
+            !std::is_sorted(records.rbegin(), records.rend(), before))
+            throw PointQueryError(
+                "Linear point records are not monotone within their "
+                "continuation.");
+        std::stable_sort(records.begin(), records.end(), before);
+    }
+    if (decl_.position_.kind_ == Kind::Interval) {
+        auto end = -std::numeric_limits<double>::infinity();
+        continuation.maxEnd.reserve(records.size());
+        for (auto const& r : records) {
+            if (!(++work % 1024))
+                axis_->check();
+            end = std::max(end, r.end);
+            continuation.maxEnd.push_back(end);
+        }
+    }
+}
+
 SeriesReader::Index const& SeriesReader::index() const
 {
     select();
     std::call_once(
         indexed_,
-        [&]
+        [this]
         {
             auto& idx = index_;
             if (!idx.records || idx.records->type() == ValueType::Null)
@@ -319,70 +401,14 @@ SeriesReader::Index const& SeriesReader::index() const
                 {{idx.records->borrowedModel(), idx.records->addr().value_}, &decl_, width, owner});
             std::call_once(
                 table->built,
-                [&]
+                [this, &idx, &table]
                 {
-                    decltype(table->alternatives) alternatives;
-                    auto append =
-                        [&](uint32_t i, double start, double end, RecordIndexes::Fraction fraction)
-                    {
-                        auto branch = decl_.alternative_.empty() ?
-                            RecordIndexes::Alternative{} :
-                            alternativeKey(member(idx, i, decl_.alternative_));
-                        alternatives[std::move(branch)]
-                            .ordered.push_back({start, end, i, fraction});
-                    };
-                    if (tagged) {
-                        forEachStoredStation(
-                            idx,
-                            [&](uint32_t i, double vertex) { append(i, vertex, vertex, {}); });
-                    }
-                    else {
-                        for (uint32_t i = 0; i < idx.count; ++i) {
-                            if (!(i % 128))
-                                axis_->check();
-                            RecordIndexes::Fraction fraction, endFraction;
-                            auto start = station(idx, i, decl_.position_.field_, &fraction);
-                            auto end = decl_.position_.kind_ == Kind::Interval ?
-                                station(idx, i, decl_.position_.end_, &endFraction) :
-                                start;
-                            if (endFraction.denominator ?
-                                    fraction.compare(endFraction) > 0 :
-                                    end < start)
-                                throw PointQueryError("Point interval has reversed bounds.");
-                            append(i, start, end, fraction);
-                        }
-                    }
+                    auto groups = groupRecords(idx);
                     uint32_t work = 0;
-                    for (auto& [key, continuation] : alternatives) {
-                        auto& records = continuation.ordered;
-                        auto before = [&](Record const& a, Record const& b)
-                        {
-                            if (!(++work % 1024))
-                                axis_->check();
-                            return a.fraction.denominator ?
-                                a.fraction.compare(b.fraction) < 0 :
-                                a.station < b.station;
-                        };
-                        if (!std::ranges::is_sorted(records, before)) {
-                            if (decl_.sampling_ == PointSeries::Sampling::Linear &&
-                                !std::is_sorted(records.rbegin(), records.rend(), before))
-                                throw PointQueryError(
-                                    "Linear point records are not monotone within their "
-                                    "continuation.");
-                            std::stable_sort(records.begin(), records.end(), before);
-                        }
-                        if (decl_.position_.kind_ == Kind::Interval) {
-                            auto end = -std::numeric_limits<double>::infinity();
-                            continuation.maxEnd.reserve(records.size());
-                            for (auto const& r : records) {
-                                if (!(++work % 1024))
-                                    axis_->check();
-                                end = std::max(end, r.end);
-                                continuation.maxEnd.push_back(end);
-                            }
-                        }
-                    }
-                    table->alternatives = std::move(alternatives);
+                    for (auto& [_, continuation] : groups)
+                        orderRecords(continuation, work);
+                    // Failed or cancelled builds publish nothing; call_once can retry safely.
+                    table->alternatives = std::move(groups);
                     ++axis_->recordIndexes;
                     axis_->recordsIndexed += idx.count;
                 });
@@ -455,9 +481,10 @@ double SeriesReader::logicalIndex(AttrPointSequence const& seq, uint32_t origina
 {
     auto inserted = seq.attrPoints();
     // Insertion i precedes original vertex (logicalIndex[i] - i).
-    uint32_t lo = 0, hi = seq.attrPointCount();
+    uint32_t lo = 0;
+    uint32_t hi = seq.attrPointCount();
     while (lo < hi) {
-        auto mid = lo + (hi - lo) / 2;
+        auto mid = std::midpoint(lo, hi);
         if (inserted->attrPointAt(mid)->index() - mid <= original)
             lo = mid + 1;
         else

@@ -7,6 +7,7 @@
 #include <cmath>
 #include <limits>
 #include <numbers>
+#include <numeric>
 #include <set>
 
 namespace mapget::shape
@@ -42,7 +43,8 @@ std::optional<double> lineHeading(Point at, std::optional<Point> previous, std::
         return {};
     constexpr auto rad = std::numbers::pi / 180.;
     constexpr auto eps = 16 * std::numeric_limits<double>::epsilon();
-    double east = 0., north = 0.;
+    double east = 0.;
+    double north = 0.;
     auto addDirection = [&](Point p, double sign)
     {
         if (!std::isfinite(p.x) || !std::isfinite(p.y) || std::abs(p.y) > 90.)
@@ -125,7 +127,8 @@ std::optional<double> Axis::headingAt(uint32_t index) const
     auto found = coincidentHeadings_.lower_bound(index);
     if (found != coincidentHeadings_.end() && found->second.first <= index)
         return found->second.second;
-    uint32_t first = index, last = index;
+    uint32_t first = index;
+    uint32_t last = index;
     while (previous && sameHorizontalPosition(at, *previous)) {
         previous = before(--first);
         if (!(first % 128))
@@ -162,8 +165,11 @@ void Axis::inventoryGeometries() const
         catalogued_,
         [&]
         {
-            uint32_t ordinal = 0, sameType = 0, sameName = 0;
-            std::optional<uint32_t> firstLine, unnamedLine;
+            uint32_t ordinal = 0;
+            uint32_t sameType = 0;
+            uint32_t sameName = 0;
+            std::optional<uint32_t> firstLine;
+            std::optional<uint32_t> unnamedLine;
             auto name = geometry_->name();
             host_->geomOrNull()->forEachGeometry(
                 [&](auto const& g)
@@ -176,9 +182,9 @@ void Axis::inventoryGeometries() const
                             ++sameName;
                     }
                     if (g->geomType() == GeomType::Line) {
-                        if (!firstLine)
+                        if (!firstLine.has_value())
                             firstLine = ordinal;
-                        if (!unnamedLine && !g->name())
+                        if (!unnamedLine.has_value() && !g->name())
                             unnamedLine = ordinal;
                     }
                     ++ordinal;
@@ -186,7 +192,7 @@ void Axis::inventoryGeometries() const
                 });
             sameType_ = sameType;
             sameTypeAndName_ = sameName;
-            fallback_ = (unnamedLine ? unnamedLine : firstLine) == ordinal_;
+            fallback_ = (unnamedLine.has_value() ? unnamedLine : firstLine) == ordinal_;
         });
 }
 
@@ -195,7 +201,7 @@ bool Axis::selects(PointSeries const& decl, Attribute const& attr) const
     if (geometry_->geomType() != decl.geometryType_ ||
         (decl.geometryName_ && geometry_->name() != decl.geometryName_))
         return false;
-    if (auto selected = attr.pointSeriesGeometry())
+    if (auto selected = attr.pointSeriesGeometry(); selected.has_value())
         return *selected == ordinal_;
     inventoryGeometries();
     if ((decl.geometryName_ ? sameTypeAndName_ : sameType_) == 1)
@@ -233,7 +239,7 @@ bool Axis::selects(PointSeries const& decl, Attribute const& attr) const
                      (target->borrowedModel() == candidate->borrowedModel() &&
                       target->addr() == candidate->addr())))
                 {
-                    if (chosen && *chosen != g)
+                    if (chosen.has_value() && *chosen != g)
                         throw PointQueryError(
                             "Point series selects multiple geometries on this feature.");
                     chosen = g;
@@ -242,7 +248,7 @@ bool Axis::selects(PointSeries const& decl, Attribute const& attr) const
                 return true;
             });
     }
-    if (!chosen)
+    if (!chosen.has_value())
         throw PointQueryError("Point series selects multiple geometries on this feature.");
     return *chosen == ordinal_;
 }
@@ -265,7 +271,8 @@ std::vector<double> const& Axis::lengths(PointSeries::Measure measure) const
             for (size_t i = 1; i < count; ++i) {
                 if (!(i % 256))
                     check();
-                auto a = geometry_->pointAt(i - 1), b = geometry_->pointAt(i);
+                auto a = geometry_->pointAt(i - 1);
+                auto b = geometry_->pointAt(i);
                 values[i] = values[i - 1] + segmentLength(a, b, measure);
             }
             table.values = std::move(values);
@@ -299,7 +306,8 @@ Axis::logicalDistanceAt(AttrPointSequence const& seq, double logical, PointSerie
         {
             std::vector<double> values(seq.positionCount());
             auto points = seq.attrPoints();
-            uint32_t cursor = 0, original = 0;
+            uint32_t cursor = 0;
+            uint32_t original = 0;
             Point previous;
             auto inserted = points->attrPointAt(0);
             for (uint32_t i = 0; i < values.size(); ++i) {
@@ -333,7 +341,7 @@ std::optional<double> Axis::vertexAt(double distance, PointSeries::Measure measu
         return 0.;
     if (distance == table.back())
         return last();
-    auto it = std::lower_bound(table.begin(), table.end(), distance);
+    auto it = std::ranges::lower_bound(table, distance);
     size_t hi = it - table.begin();
     if (*it == distance)
         return double(hi);
@@ -346,9 +354,10 @@ double Axis::logicalVertex(AttrPointSequence const& sequence, uint32_t logical) 
         logical >= sequence.positionCount())
         throw PointQueryError("Logical index references a different point sequence.");
     auto points = sequence.attrPoints();
-    uint32_t lo = 0, hi = sequence.attrPointCount();
+    uint32_t lo = 0;
+    uint32_t hi = sequence.attrPointCount();
     while (lo < hi) {
-        auto mid = lo + (hi - lo) / 2;
+        auto mid = std::midpoint(lo, hi);
         if (points->attrPointAt(mid)->index() < logical)
             lo = mid + 1;
         else
@@ -358,7 +367,8 @@ double Axis::logicalVertex(AttrPointSequence const& sequence, uint32_t logical) 
         return double(logical - lo);
     // Insertions have no original ordinal. Distribute a run strictly between its
     // original neighbours to preserve bounds without turning it into a vertex.
-    auto next = lo, prior = lo;
+    auto next = lo;
+    auto prior = lo;
     while (next + 1 < sequence.attrPointCount() &&
            points->attrPointAt(next + 1)->index() == points->attrPointAt(next)->index() + 1)
         ++next;
@@ -375,8 +385,12 @@ std::optional<double> Axis::project(Point p) const
     for (size_t i = 0; i + 1 < geometry_->numPoints(); ++i) {
         if (!(i % 256))
             check();
-        auto a = geometry_->pointAt(i), b = geometry_->pointAt(i + 1);
-        auto dx = b.x - a.x, dy = b.y - a.y, px = p.x - a.x, py = p.y - a.y;
+        auto a = geometry_->pointAt(i);
+        auto b = geometry_->pointAt(i + 1);
+        auto dx = b.x - a.x;
+        auto dy = b.y - a.y;
+        auto px = p.x - a.x;
+        auto py = p.y - a.y;
         auto d = dx * dx + dy * dy;
         if (!d)
             continue;
@@ -441,12 +455,13 @@ Axis::coverage(Validity const& v, PointSeries::Measure measure, bool declared) c
         }
     };
     if (auto p = v.offsetPoint()) {
-        if (auto i = offset(*p))
+        if (auto i = offset(*p); i.has_value())
             return Span{*i, *i};
     }
     else if (auto r = v.offsetRange()) {
-        auto a = offset(r->first), b = offset(r->second);
-        if (a && b)
+        auto a = offset(r->first);
+        auto b = offset(r->second);
+        if (a.has_value() && b.has_value())
             return std::minmax(*a, *b);
     }
     return {};
@@ -502,7 +517,7 @@ void SeriesReader::forEachStoredStation(
         {
             if (!(ordinal % 128))
                 axis_->check();
-            if (!firstNamedLine && g->geomType() == GeomType::Line && g->name() == name)
+            if (!firstNamedLine.has_value() && g->geomType() == GeomType::Line && g->name() == name)
                 firstNamedLine = ordinal;
             if (ordinal != axis_->ordinal_ && g->geomType() == GeomType::Points)
                 otherPointGeometries.emplace(g->borrowedModel(), g->addr().value_);

@@ -24,7 +24,10 @@ int compareReal(I integer, double real)
     auto truncated = static_cast<I>(real);
     if (integer != truncated)
         return integer < truncated ? -1 : 1;
-    return (std::trunc(real) > real) - (std::trunc(real) < real);
+    // The integer equals the truncated real; its fractional part decides the order.
+    if (std::trunc(real) == real)
+        return 0;
+    return real < 0. ? 1 : -1;
 }
 
 inline bool less(Bound const& a, Bound const& b)
