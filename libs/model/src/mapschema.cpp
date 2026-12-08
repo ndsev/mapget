@@ -1124,11 +1124,20 @@ void MapSchema::Impl::validate(AnnotationSizes* sizes) const
     }
     if (types.size() != pool.simfil::SchemaPool::typeCount() + 1)
         throw std::invalid_argument("Map metadata and generic type namespaces disagree.");
-    auto type = [&](TypeId id)
-    {
-        if (!id || id >= types.size() || !pool.schemaType(id))
-            throw std::invalid_argument("Dangling MapSchema type reference.");
-    };
+    validateTypeRows(sizes);
+    validateQueryBindings();
+    auto identityNames = validateIdentityRows();
+    validateLayerRows(identityNames);
+}
+
+void MapSchema::Impl::validateTypeRef(TypeId id) const
+{
+    if (!id || id >= types.size() || !pool.schemaType(id))
+        throw std::invalid_argument("Dangling MapSchema type reference.");
+}
+
+void MapSchema::Impl::validateTypeRows(AnnotationSizes* sizes) const
+{
     std::set<simfil::ArrayIndex> ownerArrays;
     size_t ownerCount = 0;
     std::vector<bool> usedOwners(ownerRows.size());
@@ -1140,62 +1149,14 @@ void MapSchema::Impl::validate(AnnotationSizes* sizes) const
         for (auto address :
              {d.key, d.pointer, d.metaType, d.zserioType, d.attributeType, d.attributeCode})
             text(address);
-        if (!owners.valid(d.owners) || !owners.valid(0) || owners.size(0) ||
-            (d.owners && !ownerArrays.insert(d.owners).second))
-            throw std::invalid_argument("Invalid or multiply-owned attribute owner array.");
-        auto count = owners.size(d.owners);
-        if (count > MaxEdges - ownerCount)
-            throw std::length_error("Attribute owner storage exceeds its edge budget.");
-        ownerCount += count;
-        if (d.owners && !count)
-            throw std::invalid_argument("Empty owner lists must use the reserved head.");
-        for (auto index : owners.range(d.owners)) {
-            if (index >= ownerRows.size() || usedOwners[index])
-                throw std::invalid_argument("Invalid or multiply-owned attribute owner row.");
-            usedOwners[index] = true;
-            auto const& owner = ownerRows[index];
-            if (!owner.feature || !owner.layer || !owner.name)
-                throw std::invalid_argument("Incomplete attribute owner row.");
-            name(owner.feature);
-            name(owner.layer);
-            name(owner.name);
-            if (owner.featureLayer)
-                name(owner.featureLayer);
-        }
+        validateAttributeOwners(d.owners, ownerArrays, usedOwners, ownerCount);
         if (d.annotations) {
             size_t bytes;
             (void)annotation(d.annotations, &bytes);
             if (sizes)
                 sizes->emplace_back(TypeId(id), bytes);
         }
-        if (wireVersion >= ExpandedPointVersion && !d.flags) {
-            // Producer data must never depend on a generated view: composition copies
-            // physical definitions first, then rebuilds query contexts in its own namespace.
-            auto physical = [&](TypeId child)
-            {
-                if (child && (types[child].flags & PointQueryFlag))
-                    throw std::invalid_argument("Producer type references a point query context.");
-            };
-            auto definition = pool.schemaType(TypeId(id));
-            physical(definition.baseType().id());
-            for (auto child : definition.alternatives())
-                physical(child);
-            for (auto child : definition.elements())
-                physical(child);
-            definition.forEachDirectField(
-                [&](auto const& field)
-                {
-                    for (auto child : field.types())
-                        physical(child);
-                });
-        }
-        if (auto base = pool.schemaType(TypeId(id)).baseType().id()) {
-            if ((types[base].flags & QueryRootFlag) ||
-                ((d.flags & QueryRootFlag) &&
-                 (base >= id || metaType(base) != "Attribute" || !isAttributeType(base))))
-                throw std::invalid_argument(
-                    "Query overlays must refer directly to a non-overlay attribute payload.");
-        }
+        validateTypeDependencies(TypeId(id));
     }
     requireOwnedArrays(owners, ownerArrays);
     for (size_t index = 0; index < ownerRows.size(); ++index) {
@@ -1203,8 +1164,75 @@ void MapSchema::Impl::validate(AnnotationSizes* sizes) const
         if (!usedOwners[index] && (row.feature || row.layer || row.name || row.featureLayer))
             throw std::invalid_argument("Unreferenced attribute owner row payload.");
     }
+}
+
+void MapSchema::Impl::validateAttributeOwners(
+    simfil::ArrayIndex head,
+    std::set<simfil::ArrayIndex>& ownerArrays,
+    std::vector<bool>& usedOwners,
+    size_t& ownerCount) const
+{
+    if (!owners.valid(head) || !owners.valid(0) || owners.size(0) ||
+        (head && !ownerArrays.insert(head).second))
+        throw std::invalid_argument("Invalid or multiply-owned attribute owner array.");
+    auto count = owners.size(head);
+    if (count > MaxEdges - ownerCount)
+        throw std::length_error("Attribute owner storage exceeds its edge budget.");
+    ownerCount += count;
+    if (head && !count)
+        throw std::invalid_argument("Empty owner lists must use the reserved head.");
+    for (auto index : owners.range(head)) {
+        if (index >= ownerRows.size() || usedOwners[index])
+            throw std::invalid_argument("Invalid or multiply-owned attribute owner row.");
+        usedOwners[index] = true;
+        auto const& owner = ownerRows[index];
+        if (!owner.feature || !owner.layer || !owner.name)
+            throw std::invalid_argument("Incomplete attribute owner row.");
+        name(owner.feature);
+        name(owner.layer);
+        name(owner.name);
+        if (owner.featureLayer)
+            name(owner.featureLayer);
+    }
+}
+
+void MapSchema::Impl::validateTypeDependencies(TypeId id) const
+{
+    auto const& d = types[id];
+    if (wireVersion >= ExpandedPointVersion && !d.flags) {
+        // Producer data must never depend on a generated view: composition copies
+        // physical definitions first, then rebuilds query contexts in its own namespace.
+        auto physical = [this](TypeId child)
+        {
+            if (child && (types[child].flags & PointQueryFlag))
+                throw std::invalid_argument("Producer type references a point query context.");
+        };
+        auto definition = pool.schemaType(id);
+        physical(definition.baseType().id());
+        for (auto child : definition.alternatives())
+            physical(child);
+        for (auto child : definition.elements())
+            physical(child);
+        definition.forEachDirectField(
+            [&physical](auto const& field)
+            {
+                for (auto child : field.types())
+                    physical(child);
+            });
+    }
+    if (auto base = pool.schemaType(id).baseType().id()) {
+        if ((types[base].flags & QueryRootFlag) ||
+            ((d.flags & QueryRootFlag) &&
+             (base >= id || metaType(base) != "Attribute" || !isAttributeType(base))))
+            throw std::invalid_argument(
+                "Query overlays must refer directly to a non-overlay attribute payload.");
+    }
+}
+
+void MapSchema::Impl::validateQueryBindings() const
+{
     for (auto const& alias : aliases) {
-        type(alias.id);
+        validateTypeRef(alias.id);
         if (types[alias.id].flags & PointQueryFlag)
             throw std::invalid_argument("Producer alias references a point query context.");
         text(alias.key);
@@ -1215,9 +1243,9 @@ void MapSchema::Impl::validate(AnnotationSizes* sizes) const
     std::optional<std::pair<TypeId, TypeId>> previousContext;
     for (auto const& query : queryRoots) {
         auto context = std::pair{query.feature, query.attribute};
-        type(query.feature);
-        type(query.attribute);
-        type(query.root);
+        validateTypeRef(query.feature);
+        validateTypeRef(query.attribute);
+        validateTypeRef(query.root);
         if (query.reserved || (previousContext && *previousContext >= context) ||
             pool.schemaType(query.root).baseType().id() != query.attribute ||
             !overlays.insert(query.root).second ||
@@ -1230,10 +1258,15 @@ void MapSchema::Impl::validate(AnnotationSizes* sizes) const
         if (bool(types[id].flags & QueryRootFlag) != overlays.contains(TypeId(id)))
             throw std::invalid_argument(
                 "Query overlay bindings must cover every overlay exactly once.");
+}
+
+std::set<std::string_view> MapSchema::Impl::validateIdentityRows() const
+{
     if (!identityCompositions.valid(0) || identityCompositions.size(0) || !identityParts.valid(0) ||
         identityParts.size(0))
         throw std::invalid_argument("Invalid empty identity arena head.");
-    std::set<simfil::ArrayIndex> compositionArrays, partArrays;
+    std::set<simfil::ArrayIndex> compositionArrays;
+    std::set<simfil::ArrayIndex> partArrays;
     size_t identityEdges = 0;
     std::set<std::string_view> identityNames;
     for (size_t index = 0; index < identities.size(); ++index) {
@@ -1250,34 +1283,48 @@ void MapSchema::Impl::validate(AnnotationSizes* sizes) const
         if (compositions.size() > MaxEdges - identityEdges)
             throw std::length_error("Feature identity storage exceeds its edge budget.");
         identityEdges += compositions.size();
-        for (auto handle : compositions) {
-            // Only the reserved empty head may be shared across immutable definitions.
-            if (!identityParts.valid(handle) || (handle && !partArrays.insert(handle).second))
-                throw std::invalid_argument("Invalid or multiply-owned identity part array.");
-            auto parts = identityParts.range(handle);
-            if (parts.size() > MaxEdges - identityEdges)
-                throw std::length_error("Feature identity storage exceeds its edge budget.");
-            identityEdges += parts.size();
-            if ((handle && parts.empty()) || parts.size() > 16)
-                throw std::invalid_argument(
-                    "Feature ID parts require the canonical empty head or 1..16 parts.");
-            std::set<std::string_view> labels;
-            for (auto const& part : parts) {
-                auto label = name(part.name);
-                validateIdentifierName("id-part label", label, ".");
-                if (label.empty() || !labels.insert(label).second || part.flags & ~uint8_t{3} ||
-                    part.datatype > unsigned(IdPartDataType::STR))
-                    throw std::invalid_argument("Invalid or duplicate feature ID part.");
-                (void)this->text(part.description);
-            }
-        }
+        for (auto handle : compositions)
+            validateIdentityParts(handle, partArrays, identityEdges);
     }
     if (compositionArrays.size() !=
             identityCompositions.size() - 1 + identityCompositions.singleton_handle_count() ||
         partArrays.size() != identityParts.size() - 1 + identityParts.singleton_handle_count())
         throw std::invalid_argument("Unreferenced identity arena storage.");
+    return identityNames;
+}
+
+void MapSchema::Impl::validateIdentityParts(
+    simfil::ArrayIndex handle,
+    std::set<simfil::ArrayIndex>& partArrays,
+    size_t& identityEdges) const
+{
+    // Only the reserved empty head may be shared across immutable definitions.
+    if (!identityParts.valid(handle) || (handle && !partArrays.insert(handle).second))
+        throw std::invalid_argument("Invalid or multiply-owned identity part array.");
+    auto parts = identityParts.range(handle);
+    if (parts.size() > MaxEdges - identityEdges)
+        throw std::length_error("Feature identity storage exceeds its edge budget.");
+    identityEdges += parts.size();
+    if ((handle && parts.empty()) || parts.size() > 16)
+        throw std::invalid_argument(
+            "Feature ID parts require the canonical empty head or 1..16 parts.");
+    std::set<std::string_view> labels;
+    for (auto const& part : parts) {
+        auto label = name(part.name);
+        validateIdentifierName("id-part label", label, ".");
+        if (label.empty() || !labels.insert(label).second || part.flags & ~uint8_t{3} ||
+            part.datatype > unsigned(IdPartDataType::STR))
+            throw std::invalid_argument("Invalid or duplicate feature ID part.");
+        (void)this->text(part.description);
+    }
+}
+
+void MapSchema::Impl::validateLayerRows(std::set<std::string_view> const& identityNames) const
+{
     std::set<StringId> layerNames;
-    std::set<simfil::ArrayIndex> producedArrays, relationArrays, targetArrays;
+    std::set<simfil::ArrayIndex> producedArrays;
+    std::set<simfil::ArrayIndex> relationArrays;
+    std::set<simfil::ArrayIndex> targetArrays;
     std::vector<bool> usedRelations(relationRows.size());
     size_t relationEdges = 0;
     for (size_t index = 0; index < layers.size(); ++index) {
@@ -1287,49 +1334,14 @@ void MapSchema::Impl::validate(AnnotationSizes* sizes) const
             layer.flags & ~(RelationsKnownFlag | RelationsDeclaredFlag))
             throw std::invalid_argument("Invalid or duplicate schema layer.");
         if (layer.root)
-            type(layer.root);
+            validateTypeRef(layer.root);
         if (!producedFeatures.valid(layer.produced) ||
             (layer.produced && !producedArrays.insert(layer.produced).second) ||
             !relationLists.valid(layer.relations) ||
             (layer.relations && !relationArrays.insert(layer.relations).second))
             throw std::invalid_argument("Invalid or multiply-owned layer memberships.");
-        std::set<StringId> producedNames;
-        std::string_view previous;
-        for (auto const& produced : featureRoots(layer)) {
-            auto spelling = name(produced.name);
-            if (!identityNames.contains(spelling) || !producedNames.insert(produced.name).second ||
-                (!previous.empty() && spelling <= previous))
-                throw std::invalid_argument("Invalid or unordered produced feature identity.");
-            previous = spelling;
-            type(produced.root);
-        }
-        std::set<std::pair<StringId, StringId>> declarations;
-        for (auto id : relationIds(layer)) {
-            if (id >= relationRows.size() || usedRelations[id])
-                throw std::invalid_argument("Invalid or multiply-owned relation row.");
-            usedRelations[id] = true;
-            auto const& row = relationRows[id];
-            if (row.layer != index || !row.owner || !row.name || row.flags & ~uint8_t{1} ||
-                row.locality >
-                    unsigned(LayerSchema::RelationDeclaration::Locality::MayCrossContainer) ||
-                !pool.layer(name(layer.name))->producesFeatureType(name(row.owner)) ||
-                !declarations.emplace(row.owner, row.name).second ||
-                !relationTargets.valid(row.targets) || !row.targets ||
-                !targetArrays.insert(row.targets).second)
-                throw std::invalid_argument("Invalid native forward relation declaration.");
-            name(row.name);
-            auto targets = relationTargets.range(row.targets);
-            if (targets.empty() || targets.size() > MaxEdges - relationEdges)
-                throw std::length_error("Invalid or excessive relation target storage.");
-            relationEdges += targets.size();
-            std::string_view previousTarget;
-            for (auto target : targets) {
-                auto spelling = name(target);
-                if (spelling.empty() || (!previousTarget.empty() && spelling <= previousTarget))
-                    throw std::invalid_argument("Invalid or unordered relation target names.");
-                previousTarget = spelling;
-            }
-        }
+        validateProducedRoots(layer, identityNames);
+        validateLayerRelations(index, usedRelations, targetArrays, relationEdges);
     }
     requireOwnedArrays(producedFeatures, producedArrays);
     requireOwnedArrays(relationLists, relationArrays);
@@ -1339,6 +1351,58 @@ void MapSchema::Impl::validate(AnnotationSizes* sizes) const
         if (!usedRelations[index] &&
             (row.owner || row.name || row.targets || row.layer || row.flags || row.locality))
             throw std::invalid_argument("Unreferenced relation row payload.");
+    }
+}
+
+void MapSchema::Impl::validateProducedRoots(
+    LayerData const& layer,
+    std::set<std::string_view> const& identityNames) const
+{
+    std::set<StringId> producedNames;
+    std::string_view previous;
+    for (auto const& produced : featureRoots(layer)) {
+        auto spelling = name(produced.name);
+        if (!identityNames.contains(spelling) || !producedNames.insert(produced.name).second ||
+            (!previous.empty() && spelling <= previous))
+            throw std::invalid_argument("Invalid or unordered produced feature identity.");
+        previous = spelling;
+        validateTypeRef(produced.root);
+    }
+}
+
+void MapSchema::Impl::validateLayerRelations(
+    size_t index,
+    std::vector<bool>& usedRelations,
+    std::set<simfil::ArrayIndex>& targetArrays,
+    size_t& relationEdges) const
+{
+    auto const& layer = layers[index];
+    std::set<std::pair<StringId, StringId>> declarations;
+    for (auto id : relationIds(layer)) {
+        if (id >= relationRows.size() || usedRelations[id])
+            throw std::invalid_argument("Invalid or multiply-owned relation row.");
+        usedRelations[id] = true;
+        auto const& row = relationRows[id];
+        if (row.layer != index || !row.owner || !row.name || row.flags & ~uint8_t{1} ||
+            row.locality >
+                unsigned(LayerSchema::RelationDeclaration::Locality::MayCrossContainer) ||
+            !pool.layer(name(layer.name))->producesFeatureType(name(row.owner)) ||
+            !declarations.emplace(row.owner, row.name).second ||
+            !relationTargets.valid(row.targets) || !row.targets ||
+            !targetArrays.insert(row.targets).second)
+            throw std::invalid_argument("Invalid native forward relation declaration.");
+        name(row.name);
+        auto targets = relationTargets.range(row.targets);
+        if (targets.empty() || targets.size() > MaxEdges - relationEdges)
+            throw std::length_error("Invalid or excessive relation target storage.");
+        relationEdges += targets.size();
+        std::string_view previousTarget;
+        for (auto target : targets) {
+            auto spelling = name(target);
+            if (spelling.empty() || (!previousTarget.empty() && spelling <= previousTarget))
+                throw std::invalid_argument("Invalid or unordered relation target names.");
+            previousTarget = spelling;
+        }
     }
 }
 
@@ -2534,14 +2598,14 @@ bool LayerSchema::RelationDeclaration::permitsIncoming(
         std::ranges::find(targetTypes_, target) != targetTypes_.end();
 }
 
-static char const* relationLocalityName(unsigned locality)
+static char const* relationLocalityName(uint8_t locality)
 {
     using Locality = LayerSchema::RelationDeclaration::Locality;
-    if (locality == unsigned(Locality::SameContainer))
-        return "same-container";
-    if (locality == unsigned(Locality::MayCrossContainer))
-        return "may-cross-container";
-    return "unknown";
+    switch (static_cast<Locality>(locality)) {
+    case Locality::SameContainer: return "same-container";
+    case Locality::MayCrossContainer: return "may-cross-container";
+    default: return "unknown";
+    }
 }
 
 nlohmann::json MapSchema::incomingRelationContracts(

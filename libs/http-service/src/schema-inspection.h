@@ -10,8 +10,16 @@ namespace mapget::detail
 struct SchemaInspection
 {
     using Budget = std::function<void(size_t)>;
-    std::string view, layer, feature, attributeLayer, attribute, find, codec, identity, after,
-        prefix;
+    std::string view;
+    std::string layer;
+    std::string feature;
+    std::string attributeLayer;
+    std::string attribute;
+    std::string find;
+    std::string codec;
+    std::string identity;
+    std::string after;
+    std::string prefix;
     std::optional<size_t> series;
     std::optional<int64_t> rawCode;
     size_t offset = 0;

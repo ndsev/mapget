@@ -25,6 +25,40 @@ drogon::HttpResponsePtr schemaError(drogon::HttpStatusCode status, std::string m
     return response;
 }
 
+// Requiredness and lookup behavior belong to the edge, not its shared destination type.
+template <class Copy>
+void copyFieldContract(nlohmann::json& link, simfil::ModelNode const& entry, Copy const& copy)
+{
+    if (auto required = entry.get(simfil::StringPool::SchemaRequired))
+        link["required"] = copy(*required, 0);
+    if (auto role = entry.get(simfil::StringPool::SchemaRole))
+        link["role"] = copy(*role, 0);
+    if (auto multiple = entry.get(simfil::StringPool::SchemaMultimap))
+        link["multimap"] = copy(*multiple, 0);
+}
+
+void describeAttributeUse(nlohmann::json& site, MapSchema const& owner, simfil::TypeId physicalType)
+{
+    // An unqualified legacy owner is not evidence for a concrete layer binding.
+    auto name = site.find("featureLayer");
+    if (name == site.end())
+        return;
+    auto layer = owner.layer(name->get_ref<std::string const&>());
+    if (!layer)
+        return;
+    auto const& host = site.at("featureType").get_ref<std::string const&>();
+    site["pointSeriesCount"] =
+        layer
+            ->pointSeries(
+                host,
+                site.at("layer").get_ref<std::string const&>(),
+                site.at("name").get_ref<std::string const&>())
+            .size();
+    if (auto query = layer->attributeQuerySchema(host, physicalType);
+        query && query != physicalType)
+        site["attributeQueryTypeId"] = query;
+}
+
 } // namespace
 
 /** Serve an authorized source's exact binary schema, encoding it on a service worker. */
@@ -382,14 +416,7 @@ void HttpService::Impl::handleSchemaInspectionRequest(
                             }
                         }
 
-                        // Requiredness and context-only lookup are properties of this edge,
-                        // not of the destination type shared by other fields.
-                        if (auto required = entry->get(simfil::StringPool::SchemaRequired))
-                            link["required"] = copyMetadata(*required, 0);
-                        if (auto role = entry->get(simfil::StringPool::SchemaRole))
-                            link["role"] = copyMetadata(*role, 0);
-                        if (auto multiple = entry->get(simfil::StringPool::SchemaMultimap))
-                            link["multimap"] = copyMetadata(*multiple, 0);
+                        copyFieldContract(link, *entry, copyMetadata);
                         edges.push_back(std::move(link));
                     }
                 }
@@ -397,22 +424,7 @@ void HttpService::Impl::handleSchemaInspectionRequest(
                     owners != body["descriptor"].end()) {
                     for (auto& site : *owners) {
                         checkpoint();
-                        // Legacy unqualified owners are not evidence of a concrete layer binding.
-                        if (auto name = site.find("featureLayer"); name != site.end())
-                            if (auto layer = owner->layer(name->get_ref<std::string const&>())) {
-                                auto const& host =
-                                    site.at("featureType").get_ref<std::string const&>();
-                                site["pointSeriesCount"] =
-                                    layer
-                                        ->pointSeries(
-                                            host,
-                                            site.at("layer").get_ref<std::string const&>(),
-                                            site.at("name").get_ref<std::string const&>())
-                                        .size();
-                                if (auto query = layer->attributeQuerySchema(host, id);
-                                    query && query != id)
-                                    site["attributeQueryTypeId"] = query;
-                            }
+                        describeAttributeUse(site, *owner, id);
                     }
                 }
             }

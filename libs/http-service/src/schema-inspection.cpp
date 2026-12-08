@@ -38,12 +38,13 @@ std::string folded(std::string_view text)
     return key;
 }
 
-bool matches(PointSeries const& s, std::string const& term, Budget const& reserve)
+template <class Reserve>
+bool matches(PointSeries const& s, std::string const& term, Reserve const& reserve)
 {
     if (term.empty() || term == "pointmeasurements" || term == "pointmeasurement" ||
         term == "measurements" || term == "measurement" || term == "pointseries")
         return true;
-    auto has = [&](std::string_view text)
+    auto has = [&reserve, &term](std::string_view text)
     {
         reserve(text.size());  // Bound the normalized search text before allocating it.
         return folded(text).find(term) != std::string::npos;
@@ -54,7 +55,7 @@ bool matches(PointSeries const& s, std::string const& term, Budget const& reserv
         return true;
     return std::ranges::any_of(
         s.fields_,
-        [&](auto const& f) { return has(f.name_) || has(f.unit_) || has(f.codec_); });
+        [&has](auto const& f) { return has(f.name_) || has(f.unit_) || has(f.codec_); });
 }
 
 Json seriesSummary(PointSeries const& s, size_t index, Budget const& reserve)
@@ -82,13 +83,17 @@ Json seriesSummary(PointSeries const& s, size_t index, Budget const& reserve)
 Json codecs(LayerSchema const& layer, std::string_view after, Budget const& reserve)
 {
     auto const& all = layer.pointCodecs();
-    auto it = after.empty() ? all.begin() : all.upper_bound(after);
+    auto first = after.empty() ? all.begin() : all.upper_bound(after);
     auto items = Json::array();
-    for (; it != all.end() && items.size() < PageSize; ++it) {
-        charge(reserve, it->first);
-        items.push_back({{"name", it->first}, {"codeCount", it->second.codes_.size()}});
+    Json next = nullptr;
+    for (auto const& [name, codec] : std::ranges::subrange(first, all.end())) {
+        if (items.size() == PageSize) {
+            next = items.back().at("name");
+            break;
+        }
+        charge(reserve, name);
+        items.push_back({{"name", name}, {"codeCount", codec.codes_.size()}});
     }
-    Json next = it != all.end() ? items.back().at("name") : Json(nullptr);
     return {{"items", std::move(items)}, {"total", all.size()}, {"nextAfter", std::move(next)}};
 }
 
@@ -101,7 +106,7 @@ Json codecPage(
 {
     auto rows = std::span(codec.codes_);
     size_t start = std::min(offset, rows.size());
-    if (raw) {
+    if (raw.has_value()) {
         auto range = std::ranges::equal_range(rows, *raw, {}, &PointSeries::Codec::Code::raw_);
         rows = {range.begin(), range.end()};
         start = 0;
@@ -111,11 +116,11 @@ Json codecPage(
     for (auto const& code : rows.subspan(start, end - start)) {
         charge(reserve, code.status_);
         Json row{{"raw", std::to_string(code.raw_)}};
-        if (code.value_)
+        if (code.value_.has_value())
             row["value"] = *code.value_;
-        if (code.lower_)
+        if (code.lower_.has_value())
             row["lower"] = *code.lower_;
-        if (code.upper_)
+        if (code.upper_.has_value())
             row["upper"] = *code.upper_;
         if (!code.status_.empty())
             row["status"] = code.status_;
@@ -158,11 +163,179 @@ Json identities(MapSchema const& map, size_t offset, Budget const& reserve)
         {"nextOffset", end < all.size() ? Json(end) : Json(nullptr)}};
 }
 
+void requireSelector(bool valid)
+{
+    if (!valid)
+        throw std::invalid_argument("Invalid combination of schema selectors.");
+}
+
+class Selectors
+{
+public:
+    explicit Selectors(drogon::HttpRequest const& request) : request_(request) {}
+
+    bool has(char const* name) const { return request_.parameters().contains(name); }
+
+    void allow(std::initializer_list<std::string_view> names) const
+    {
+        for (auto const& [key, value] : request_.parameters()) {
+            if (key == "mapSchemaId" || key == "view")
+                continue;
+            requireSelector(std::ranges::find(names, key) != names.end() && !value.empty());
+        }
+    }
+
+private:
+    drogon::HttpRequest const& request_;
+};
+
+void validatePointSelectors(SchemaInspection const& q, Selectors const& params)
+{
+    requireSelector(!q.layer.empty());
+    requireSelector(
+        q.attribute.empty() == q.attributeLayer.empty() &&
+        (q.attribute.empty() || !q.feature.empty()));
+    if (q.series.has_value()) {
+        params.allow({"layerId", "featureType", "attribute", "attributeLayer", "series"});
+        return;
+    }
+    params.allow(
+        {"layerId", "featureType", "attribute", "attributeLayer", "typeId", "find", "offset"});
+    requireSelector(!params.has("find") || !folded(q.find).empty());
+}
+
+void validateCodecSelectors(SchemaInspection const& q, Selectors const& params)
+{
+    requireSelector(!q.layer.empty());
+    if (q.codec.empty())
+        params.allow({"layerId", "after"});
+    else if (q.rawCode.has_value())
+        params.allow({"layerId", "codec", "raw"});
+    else
+        params.allow({"layerId", "codec", "offset"});
+}
+
+void validateSelectors(SchemaInspection const& q, Selectors const& params, bool inventory)
+{
+    if (inventory) {
+        requireSelector(q.view.empty());
+        params.allow({});
+    }
+    else if (q.view.empty()) {
+        requireSelector(q.root != 0);
+        if (params.has("find")) {
+            params.allow({"layerId", "featureType", "typeId", "find"});
+            requireSelector(!q.layer.empty() && !folded(q.find).empty());
+        }
+        else {
+            params.allow(
+                {"typeId", "layerId"});  // An artifact-local type is independent of its layer.
+        }
+    }
+    else if (q.view == "pointMeasurements") {
+        validatePointSelectors(q, params);
+    }
+    else if (q.view == "codecs") {
+        validateCodecSelectors(q, params);
+    }
+    else if (q.view == "identities") {
+        if (q.identity.empty())
+            params.allow({"offset"});
+        else
+            params.allow({"identity"});
+    }
+    else if (q.view == "incomingRelations") {
+        requireSelector(!q.feature.empty());
+        params.allow({"layerId", "featureType"});
+    }
+    else if (q.view == "annotations") {
+        requireSelector(q.root != 0);
+        params.allow({"typeId"});
+    }
+    else if (q.view == "typeKeys") {
+        params.allow({"layerId", "prefix", "offset"});
+    }
+    else {
+        requireSelector(false);
+    }
+}
+
+std::optional<Json> typeKeys(MapSchema const& map, SchemaInspection const& q, Budget const& reserve)
+{
+    if (!q.layer.empty() && !map.layer(q.layer))
+        return {};
+    auto items = Json::array();
+    bool more = map.visitSchemaKeys(
+        q.layer,
+        q.prefix,
+        q.offset,
+        PageSize,
+        [&reserve, &items](auto key, auto type)
+        {
+            charge(reserve, key);
+            items.push_back({{"key", key}, {"typeId", type}});
+        });
+    return Json{
+        {"items", std::move(items)},
+        {"nextOffset", more ? Json(q.offset + PageSize) : Json(nullptr)}};
+}
+
+void protectAnnotation(Json& item, Budget const& reserve)
+{
+    reserve(32);
+    if (!item.is_structured()) {
+        SchemaInspection::protectInteger(item);
+        return;
+    }
+    for (auto& child : item)
+        protectAnnotation(child, reserve);
+}
+
+std::optional<Json>
+identityDetail(MapSchema const& map, std::string const& name, Budget const& reserve)
+{
+    auto id = map.getTypeInfo(name, false);
+    if (!id)
+        return {};
+    for (auto composition : id.compositions()) {
+        reserve(8);
+        for (auto part : composition.parts()) {
+            charge(reserve, part.name());
+            charge(reserve, part.description());
+            reserve(128);
+        }
+    }
+    return id.toJson();
+}
+
+std::optional<Json> measurementDetail(
+    MapSchema const& map,
+    LayerSchema const& schema,
+    SchemaInspection const& q,
+    size_t index,
+    Budget const& reserve)
+{
+    auto rows = schema.pointSeries();
+    if (index >= rows.size())
+        return {};
+    auto const& row = rows[index];
+    if ((!q.feature.empty() && q.feature != row.featureType_) ||
+        (!q.attribute.empty() &&
+         (q.attribute != row.attribute_ || q.attributeLayer != row.attributeLayer_)))
+        return {};
+    auto result = row.toJson(reserve);
+    auto properties = map.schemaType(schema.attributeLayerMapSchema(row.featureType_));
+    auto payload = properties.field(row.attributeLayer_).type().field(row.attribute_).type();
+    if (payload)
+        result["attributeTypeId"] = payload.id();
+    return result;
+}
+
 }  // namespace
 
 SchemaInspection SchemaInspection::parse(drogon::HttpRequestPtr const& req, bool inventory)
 {
-    auto get = [&](char const* key, size_t max = 4096)
+    auto get = [&req](char const* key, size_t max = 4096)
     {
         auto value = req->getParameter(key);
         if (value.size() > max)
@@ -180,99 +353,21 @@ SchemaInspection SchemaInspection::parse(drogon::HttpRequestPtr const& req, bool
     q.identity = get("identity");
     q.after = get("after");
     q.prefix = get("prefix");
-    auto has = [&](auto key)
-    {
-        return req->parameters().contains(key);
-    };
-    if (has("offset"))
+    Selectors params(*req);
+    if (params.has("offset"))
         q.offset = number<size_t>(get("offset", 20));
-    if (has("series"))
+    if (params.has("series"))
         q.series = number<size_t>(get("series", 20));
-    if (has("raw"))
+    if (params.has("raw"))
         q.rawCode = number<int64_t>(get("raw", 20));
-    if (has("typeId")) {
+    if (params.has("typeId")) {
         auto id = number<uint32_t>(get("typeId", 10));
         if (!id || id > simfil::MaxTypeId)
             throw std::invalid_argument("Invalid typeId.");
         q.root = static_cast<simfil::TypeId>(id);
     }
 
-    auto require = [](bool valid)
-    {
-        if (!valid)
-            throw std::invalid_argument("Invalid combination of schema selectors.");
-    };
-    auto allow = [&](std::initializer_list<std::string_view> selectors)
-    {
-        for (auto const& [name, value] : req->parameters()) {
-            if (name == "mapSchemaId" || name == "view")
-                continue;
-            require(std::ranges::find(selectors, name) != selectors.end() && !value.empty());
-        }
-    };
-    if (inventory) {
-        require(q.view.empty());
-        allow({});
-    }
-    else if (q.view.empty()) {
-        require(q.root != 0);
-        if (has("find")) {
-            allow({"layerId", "featureType", "typeId", "find"});
-            require(!q.layer.empty() && !folded(q.find).empty());
-        }
-        else {
-            allow({"typeId", "layerId"});  // An artifact-local type is independent of its layer.
-        }
-    }
-    else if (q.view == "pointMeasurements") {
-        require(!q.layer.empty());
-        require(
-            q.attribute.empty() == q.attributeLayer.empty() &&
-            (q.attribute.empty() || !q.feature.empty()));
-        if (q.series) {
-            allow({"layerId", "featureType", "attribute", "attributeLayer", "series"});
-        }
-        else {
-            allow(
-                {"layerId",
-                 "featureType",
-                 "attribute",
-                 "attributeLayer",
-                 "typeId",
-                 "find",
-                 "offset"});
-            require(!has("find") || !folded(q.find).empty());
-        }
-    }
-    else if (q.view == "codecs") {
-        require(!q.layer.empty());
-        if (q.codec.empty())
-            allow({"layerId", "after"});
-        else if (q.rawCode)
-            allow({"layerId", "codec", "raw"});
-        else
-            allow({"layerId", "codec", "offset"});
-    }
-    else if (q.view == "identities") {
-        if (q.identity.empty())
-            allow({"offset"});
-        else
-            allow({"identity"});
-    }
-    else if (q.view == "incomingRelations") {
-        require(!q.feature.empty());
-        allow({"layerId", "featureType"});
-    }
-    else if (q.view == "annotations") {
-        require(q.root != 0);
-        allow({"typeId"});
-    }
-    else if (q.view == "typeKeys") {
-        allow({"layerId", "prefix", "offset"});
-    }
-    else {
-        require(false);
-    }
+    validateSelectors(q, params, inventory);
     return q;
 }
 
@@ -287,7 +382,8 @@ Json SchemaInspection::measurements(LayerSchema const& schema, Budget const& res
 
     auto items = Json::array();
     auto term = folded(find);
-    size_t i = std::min(offset, rows.size()), scanned = 0;
+    size_t i = std::min(offset, rows.size());
+    size_t scanned = 0;
     for (; i < rows.size() && items.size() < PageSize && scanned < ScanWindow; ++i, ++scanned) {
         reserve(0);
         auto const& row = rows[i];
@@ -303,55 +399,17 @@ std::optional<Json> SchemaInspection::read(MapSchema const& map, Budget const& r
 {
     if (root && !map.schemaType(root))
         return {};
-    if (view == "typeKeys") {
-        if (!layer.empty() && !map.layer(layer))
-            return {};
-        auto items = Json::array();
-        bool more = map.visitSchemaKeys(
-            layer,
-            prefix,
-            offset,
-            PageSize,
-            [&](auto key, auto type)
-            {
-                charge(reserve, key);
-                items.push_back({{"key", key}, {"typeId", type}});
-            });
-        return Json{
-            {"items", std::move(items)},
-            {"nextOffset", more ? Json(offset + PageSize) : Json(nullptr)}};
-    }
+    if (view == "typeKeys")
+        return typeKeys(map, *this, reserve);
     if (view == "annotations") {
         auto value = map.typeAnnotations(root, 32 * 1024);
-        auto visit = [&](auto&& self, Json& item) -> void
-        {
-            reserve(32);
-            if (item.is_structured()) {
-                for (auto& child : item)
-                    self(self, child);
-            }
-            else {
-                protectInteger(item);
-            }
-        };
-        visit(visit, value);
+        protectAnnotation(value, reserve);
         return value;
     }
     if (view == "identities") {
         if (identity.empty())
             return identities(map, offset, reserve);
-        auto id = map.getTypeInfo(identity, false);
-        if (!id)
-            return {};
-        for (auto composition : id.compositions()) {
-            reserve(8);
-            for (auto part : composition.parts()) {
-                charge(reserve, part.name());
-                charge(reserve, part.description());
-                reserve(128);
-            }
-        }
-        return id.toJson();
+        return identityDetail(map, identity, reserve);
     }
     if (view == "incomingRelations" && layer.empty()) {
         if (!map.getTypeInfo(feature, false))
@@ -374,22 +432,9 @@ std::optional<Json> SchemaInspection::read(MapSchema const& map, Budget const& r
             return {};
         return codecPage(codec, *def, offset, rawCode, reserve);
     }
-    if (!series)
-        return measurements(*schema, reserve);
-    auto rows = schema->pointSeries();
-    if (*series >= rows.size())
-        return {};
-    auto const& row = rows[*series];
-    if ((!feature.empty() && feature != row.featureType_) ||
-        (!attribute.empty() &&
-         (attribute != row.attribute_ || attributeLayer != row.attributeLayer_)))
-        return {};
-    auto result = row.toJson(reserve);
-    auto properties = map.schemaType(schema->attributeLayerMapSchema(row.featureType_));
-    auto payload = properties.field(row.attributeLayer_).type().field(row.attribute_).type();
-    if (payload)
-        result["attributeTypeId"] = payload.id();
-    return result;
+    if (series.has_value())
+        return measurementDetail(map, *schema, *this, *series, reserve);
+    return measurements(*schema, reserve);
 }
 
 void SchemaInspection::protectInteger(Json& value)

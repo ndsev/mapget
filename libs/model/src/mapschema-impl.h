@@ -399,14 +399,12 @@ public:
 
     auto aliasLowerBound(uint16_t scope, std::string_view key) const
     {
-        return std::lower_bound(
-            aliases.begin(),
-            aliases.end(),
+        return std::ranges::lower_bound(
+            aliases,
             std::pair{scope, key},
-            [&](auto const& alias, auto const& wanted)
-            {
-                return alias.layer < wanted.first ||
-                    (alias.layer == wanted.first && text(alias.key) < wanted.second);
+            {},
+            [this](AliasData const& alias) {
+                return std::pair{alias.layer, text(alias.key)};
             });
     }
 
@@ -616,6 +614,28 @@ public:
     void reserveFields(TypeId id, std::set<std::string, std::less<>> fields);
     void index();
     void validate(AnnotationSizes* sizes = nullptr) const;
+    void validateTypeRef(TypeId id) const;
+    void validateTypeRows(AnnotationSizes* sizes) const;
+    void validateAttributeOwners(
+        simfil::ArrayIndex head,
+        std::set<simfil::ArrayIndex>& ownerArrays,
+        std::vector<bool>& usedOwners,
+        size_t& ownerCount) const;
+    void validateTypeDependencies(TypeId id) const;
+    void validateQueryBindings() const;
+    std::set<std::string_view> validateIdentityRows() const;
+    void validateIdentityParts(
+        simfil::ArrayIndex handle,
+        std::set<simfil::ArrayIndex>& partArrays,
+        size_t& identityEdges) const;
+    void validateLayerRows(std::set<std::string_view> const& identityNames) const;
+    void
+    validateProducedRoots(LayerData const&, std::set<std::string_view> const& identityNames) const;
+    void validateLayerRelations(
+        size_t index,
+        std::vector<bool>& usedRelations,
+        std::set<simfil::ArrayIndex>& targetArrays,
+        size_t& relationEdges) const;
     void validatePool() const;
     void prepareQueryRoots();
 

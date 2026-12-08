@@ -10,10 +10,11 @@
 #include "mapget/model/stream.h"
 #include "process.hpp"
 
-#include <catch2/catch_test_macros.hpp>
 #include <drogon/HttpClient.h>
 #include <drogon/HttpRequest.h>
+#include <fmt/format.h>
 #include <trantor/net/EventLoopThread.h>
+#include <catch2/catch_test_macros.hpp>
 
 #include <algorithm>
 #include <array>
@@ -279,18 +280,18 @@ TEST_CASE(
     map->registerSchemaKey("review-key", integer.id());
     road->registerSchemaKey("review-key", record.id());
     for (int i = 0; i < 40; ++i)
-        road->registerSchemaKey("test/" + std::to_string(i), record.id());
+        road->registerSchemaKey(fmt::format("test/{}", i), record.id());
     auto payload = map->newAttribute("physical-samples");
     payload.addField("records", map->schemaType(map->arrayOf(record.id())));
     for (auto name : {"RoadADAS", "RoadGeometry", "Unmeasured"})
         road->bindAttribute(payload, "Road", name, "CURVATURE");
     PointSeries::Codec codec{.tableOnly_ = true};
     for (int i = 0; i < 40; ++i)
-        codec.codes_.push_back({i, 0.25 * i});
+        codec.codes_.emplace_back(i, 0.25 * i);
     codec.codes_.push_back({INT64_MAX, {}, "outside range", 15., {}});
     road->addPointCodec("curvature", codec);
     for (int i = 0; i < 34; ++i)
-        road->addPointCodec("unused-" + std::to_string(i), {.scale_ = 2., .offset_ = 1.});
+        road->addPointCodec(fmt::format("unused-{}", i), {.scale_ = 2., .offset_ = 1.});
     for (auto const& [layer, geometry] :
          {std::pair{"RoadADAS", "ADAS"}, {"RoadGeometry", "centerline"}})
     {
@@ -397,6 +398,13 @@ TEST_CASE(
         fetch({{"view", "codecs"}, {"layerId", "Road"}, {"codec", "curvature"}, {"offset", "32"}})
             ["codes"]
                 .size() == 9);
+    // Zero is a valid selector and an explicitly present physical value, not "unspecified".
+    auto zero =
+        fetch({{"view", "codecs"}, {"layerId", "Road"}, {"codec", "curvature"}, {"raw", "0"}});
+    REQUIRE(zero["codes"].size() == 1);
+    CHECK(zero["codes"][0]["raw"] == "0");
+    CHECK(zero["codes"][0]["value"] == 0.0);
+    CHECK(zero["nextOffset"].is_null());
     auto raw = fetch(
         {{"view", "codecs"},
          {"layerId", "Road"},
@@ -408,9 +416,14 @@ TEST_CASE(
     CHECK_FALSE(raw["codes"][0].contains("value"));
     auto names = fetch({{"view", "codecs"}, {"layerId", "Road"}});
     REQUIRE(names["items"].size() == 32);
-    CHECK(
-        fetch({{"view", "codecs"}, {"layerId", "Road"}, {"after", names["nextAfter"]}})["items"]
-            .size() == 3);
+    auto lastNames =
+        fetch({{"view", "codecs"}, {"layerId", "Road"}, {"after", names["nextAfter"]}});
+    REQUIRE(lastNames["items"].size() == 3);
+    CHECK(lastNames["nextAfter"].is_null());
+    auto pastNames = fetch(
+        {{"view", "codecs"}, {"layerId", "Road"}, {"after", lastNames["items"].back()["name"]}});
+    CHECK(pastNames["items"].empty());
+    CHECK(pastNames["nextAfter"].is_null());
     auto incoming =
         fetch({{"view", "incomingRelations"}, {"layerId", "Road"}, {"featureType", "Road"}});
     REQUIRE(incoming["items"].size() == 1);
@@ -469,6 +482,17 @@ TEST_CASE(
         CHECK(call(q, headers)->statusCode() == drogon::k404NotFound);
     for (Query q :
          {Query{{"view", "codecs"}, {"layerId", "Road"}, {"codec", "curvature"}, {"raw", "1.2"}},
+          Query{
+              {"view", "codecs"},
+              {"layerId", "Road"},
+              {"codec", "curvature"},
+              {"raw", "0"},
+              {"offset", "0"}},
+          Query{
+              {"view", "pointMeasurements"},
+              {"layerId", "Road"},
+              {"series", "0"},
+              {"offset", "0"}},
           Query{{"view", "codecs"}, {"layerId", "Road"}, {"offset", "0"}},
           Query{{"view", "typeKeys"}, {"featureType", "Road"}},
           Query{{"view", "pointMeasurements"}, {"layerId", "Road"}, {"offset", "-1"}},
