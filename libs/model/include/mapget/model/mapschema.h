@@ -104,9 +104,16 @@ public:
     /** Ordered direct artifact lineage, independent of live datasource registrations. */
     [[nodiscard]] nlohmann::json constituents() const;
 
+    enum class IdentityPolicy { Exact, BaseWithAddOns };
+
     /** Compose compatible immutable contributions into a new effective artifact.
+     * BaseWithAddOns preserves the first owner's identities and permits add-ons
+     * to use an exact subset of its ID compositions for a shared feature type.
      * Native-to-effective ID translations belong to construction/ingestion only. */
-    [[nodiscard]] static ConstPtr compose(MapFormat format, std::span<ConstPtr const> inputs);
+    [[nodiscard]] static ConstPtr compose(
+        MapFormat format,
+        std::span<ConstPtr const> inputs,
+        IdentityPolicy identityPolicy = IdentityPolicy::Exact);
 
     /** Translate one contributor type; this artifact's own valid IDs are unchanged. */
     [[nodiscard]] simfil::TypeId

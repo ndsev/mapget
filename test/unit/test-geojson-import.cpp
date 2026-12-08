@@ -1,4 +1,5 @@
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/matchers/catch_matchers_string.hpp>
 
 #include <chrono>
 #include <filesystem>
@@ -467,7 +468,10 @@ TEST_CASE(
       "features": [{
         "type": "Feature",
         "geometry": null,
-        "relations": [{"name": "target", "target": "Target.7"}]
+        "relations": [
+          {"name": "target", "target": "Target.7"},
+          {"name": "foreign", "target": {"mapId": "Remote", "typeId": "Target", "id": "Target.8"}}
+        ]
       }]
     })json"_json;
     REQUIRE_NOTHROW(tile->fromJson(input, GeoJsonImportOptions{.strict_ = false}));
@@ -477,6 +481,82 @@ TEST_CASE(
     REQUIRE(output["features"][0]["typeId"] == "Road");
     REQUIRE(output["features"][0]["id"] == "Road.0");
     REQUIRE(output["features"][0]["relations"][0]["target"] == "Target.7");
+    CHECK(output["features"][0]["relations"][1]["target"] ==
+          R"json({"mapId":"Remote","typeId":"Target","id":{"targetId":8}})json"_json);
+}
+
+TEST_CASE("Foreign GeoJSON string IDs require a matching declared identity", "[GeoJsonImport]")
+{
+    auto tile = makeTile(131073, makeRoadLayerInfo());
+    auto input = R"json({"type":"FeatureCollection","features":[{
+        "type":"Feature","typeId":"Road","id":"Road.77.X.1","tileId":77,"regionId":"X","roadId":1,"geometry":null,
+        "relations":[{"name":"link","target":{"mapId":"Remote","typeId":"Road","id":"Road.88.DE%2EBY.7"}}]
+    }]})json"_json;
+    auto& target = input["features"][0]["relations"][0]["target"];
+    SECTION("Percent-encoded parts are decoded and exported by name") {
+        REQUIRE_NOTHROW(tile->fromJson(input));
+        CHECK(tile->toJson()["features"][0]["relations"][0]["target"] ==
+              R"json({"mapId":"Remote","typeId":"Road","id":{"tileId":88,"regionId":"DE.BY","roadId":7}})json"_json);
+    }
+    SECTION("The type must be declared") {
+        target["typeId"] = "Undeclared";
+        target["id"] = "Undeclared.7";
+        REQUIRE_THROWS_WITH(tile->fromJson(input),
+            Catch::Matchers::ContainsSubstring("matching declared ID composition"));
+    }
+    SECTION("The declared type agrees with the canonical ID") {
+        target["typeId"] = "Other";
+        REQUIRE_THROWS_WITH(tile->fromJson(input),
+            Catch::Matchers::ContainsSubstring("does not match the canonical string ID"));
+    }
+}
+
+TEST_CASE("Best-effort GeoJSON import preserves valid relations and property references", "[GeoJsonImport]")
+{
+    auto tile = makeTile(131073, makeRoadLayerInfo());
+    auto input = R"json({"type":"FeatureCollection","features":[{
+        "type":"Feature","typeId":"Road","id":"Road.77.X.1","tileId":77,"regionId":"X","roadId":1,
+        "geometry":{"type":"LineString","coordinates":[[11,48],[12,48]]},
+        "relations":[
+            {"name":"before","target":"Road.77.X.2"},
+            {"name":"unknown","target":{"mapId":"Remote","typeId":"Undeclared","id":"Undeclared.3"}},
+            {"name":"after","target":{"mapId":"Remote","typeId":"Road","id":"Road.77.X.3"}},
+            {"name":4,"target":"Road.77.X.2"}
+        ],
+        "properties":{
+            "name":"Surviving road",
+            "links":[{"$mapgetRelation":0},{"$mapgetRelation":1},{"nested":{"$mapgetRelation":2}}],
+            "layer":{"routing":{"other":{"target":{"$mapgetRelation":2}}}}
+        }
+    },{
+        "type":"Feature","typeId":"Road","id":"Road.77.X.2","tileId":77,"regionId":"X","roadId":2,"geometry":null
+    }]})json"_json;
+
+    SECTION("Strict mode still rejects the invalid foreign target") {
+        REQUIRE_THROWS_WITH(tile->fromJson(input),
+            Catch::Matchers::ContainsSubstring("matching declared ID composition"));
+    }
+    SECTION("Best-effort mode skips bad relations and retains both features") {
+        REQUIRE_NOTHROW(tile->fromJson(input, {.strict_ = false}));
+        REQUIRE(tile->warnings().size() == 2);
+        CHECK_THAT(tile->warnings()[0], Catch::Matchers::ContainsSubstring(
+            "Skipped relation 1 'unknown' on feature 'Road.77.X.1'"));
+        CHECK_THAT(tile->warnings()[1], Catch::Matchers::ContainsSubstring(
+            "Skipped relation 3 '' on feature 'Road.77.X.1'"));
+        auto output = tile->toJson();
+        REQUIRE(output["features"].size() == 2);
+        auto const& feature = output["features"][0];
+        REQUIRE(feature["geometry"]["type"] == "LineString");
+        REQUIRE(feature["relations"].size() == 2);
+        CHECK(feature["relations"][0]["target"] == "Road.77.X.2");
+        CHECK(feature["relations"][1]["target"] ==
+            R"json({"mapId":"Remote","typeId":"Road","id":{"tileId":77,"regionId":"X","roadId":3}})json"_json);
+        CHECK(feature["properties"]["name"] == "Surviving road");
+        CHECK(feature["properties"]["links"] ==
+            R"json([{"$mapgetRelation":0},null,{"nested":{"$mapgetRelation":1}}])json"_json);
+        CHECK(feature["properties"]["layer"]["routing"]["other"]["target"] ==
+            R"json({"$mapgetRelation":1})json"_json);
+    }
 }
 
 TEST_CASE(
@@ -763,7 +843,10 @@ TEST_CASE("GeoJSON reimport strips only regenerated markers", "[GeoJsonImport]")
     auto info = profileSchema(PointSeries::Position::Kind::Dense);
     auto profile = R"({"records":[10,20]})"_json;
     size_t storedCount = 0;
-    SECTION("Marker-only export means omitted assignment") {}
+    SECTION("Marker-only export means omitted assignment")
+    {
+        REQUIRE_FALSE(profile.contains("validity"));
+    }
     SECTION("Explicit empty assignment is exported as NONE before the markers")
     {
         profile["validity"] = nlohmann::json::array();
@@ -820,6 +903,49 @@ TEST_CASE("GeoJSON reimport strips only regenerated markers", "[GeoJsonImport]")
 
     payload["bad"] = {{"$mapgetValidity", storedCount}};
     REQUIRE_THROWS(makeTile(131073, info)->fromJson(exported));
+}
+
+TEST_CASE(
+    "Skipping a relation preserves occurrence-local validity links and regenerated markers",
+    "[GeoJsonImport]")
+{
+    auto info = profileSchema(PointSeries::Position::Kind::Dense);
+    auto original = makeTile(131073, info);
+    original->fromJson(profileDocument(R"({
+        "records":[10,20],
+        "slot":{"$mapgetValidity":0},
+        "validity":{"tag":"sample","offsetType":"BufferOffset","point":1}
+    })"_json));
+    auto document = original->toJson();
+    auto& feature = document.at("features").at(0);
+    feature["relations"] = R"([
+        {"name":"invalid","target":{"mapId":"Remote","typeId":"Unknown","id":"Unknown.3"}},
+        {"name":"self","target":"AnyFeature.131073.0"}
+    ])"_json;
+    auto& profile = feature.at("properties").at("layer").at("measurements").at("profile");
+    profile["links"] = R"([{"$mapgetRelation":0},{"$mapgetRelation":1}])"_json;
+    REQUIRE_THROWS(makeTile(131073, info)->fromJson(document));
+
+    auto imported = makeTile(131073, info);
+    imported->fromJson(document, {.strict_ = false});
+    REQUIRE(imported->warnings().size() == 1);
+    auto profiles = storedProfiles(*imported);
+    REQUIRE(profiles.size() == 1);
+    auto const& occurrence = profiles.front();
+    auto stored = occurrence->validityOrNull();
+    REQUIRE(stored);
+    REQUIRE(stored->size() == 1);
+    auto slot =
+        imported->resolve<ValidityReference>(*occurrence->get(imported->strings()->get("slot")));
+    CHECK(slot->validity()->addr() == stored->at(0)->addr());
+    auto exported = imported->toJson().at("features").at(0);
+    REQUIRE(exported.at("relations").size() == 1);
+    CHECK(exported.at("relations").at(0).at("name") == "self");
+    auto const& copy = exported.at("properties").at("layer").at("measurements").at("profile");
+    CHECK(copy.at("links") == R"([null,{"$mapgetRelation":0}])"_json);
+    CHECK(copy.at("slot") == profile.at("slot"));
+    REQUIRE(copy.at("validity").size() == 3);
+    CHECK(copy.at("validity") == profile.at("validity"));
 }
 
 TEST_CASE("TaggedValidity GeoJSON positions are inputs, not disposable markers", "[GeoJsonImport]")

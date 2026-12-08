@@ -500,7 +500,7 @@ public:
     }
 };
 
-void registerDefaultDatasourceTypes()
+void registerDefaultDatasourceTypes(GeoJsonEndpointTextFetcher geoJsonEndpointTextFetcher)
 {
     auto& service = DataSourceConfigService::get();
     service.registerDataSourceType(
@@ -542,11 +542,12 @@ void registerDefaultDatasourceTypes()
         geoJsonFolderSchema());
     service.registerDataSourceType(
         "GeoJsonEndpoint",
-        [](YAML::Node const& config) -> DataSource::Ptr
+        [fetchText = std::move(geoJsonEndpointTextFetcher)](YAML::Node const& config) -> DataSource::Ptr
         {
             auto options = makeGeoJsonEndpointOptions(config);
             if (options.baseUrl.empty())
                 throw std::runtime_error("Missing `baseUrl` field.");
+            options.fetchText = fetchText;
             return std::make_shared<geojsonsource::GeoJsonEndpointSource>(std::move(options));
         },
         geoJsonEndpointSchema());
@@ -602,10 +603,13 @@ struct ServeCommand
     ProxyAuthentication proxyAuth_;
     int64_t locationMaxLimit_ = HttpServiceConfig{}.locationResultMaxLimit;
     ServeStartedCallback startedCallback_;
+    GeoJsonEndpointTextFetcher geoJsonEndpointTextFetcher_;
     CLI::App& app_;
 
-    explicit ServeCommand(CLI::App& app, ServeStartedCallback startedCallback)
-        : startedCallback_(std::move(startedCallback)), app_(app)
+    ServeCommand(CLI::App& app, ServeStartedCallback startedCallback,
+                 GeoJsonEndpointTextFetcher geoJsonEndpointTextFetcher)
+        : startedCallback_(std::move(startedCallback)),
+          geoJsonEndpointTextFetcher_(std::move(geoJsonEndpointTextFetcher)), app_(app)
     {
         auto serveCmd = app.add_subcommand("serve", "Starts the server.");
         serveCmd
@@ -888,7 +892,7 @@ struct ServeCommand
         if (config && *config) {
             // Register factories and schemas now; constructing datasource instances
             // waits until the listener is bound.
-            registerDefaultDatasourceTypes();
+            registerDefaultDatasourceTypes(std::move(geoJsonEndpointTextFetcher_));
             loadConfigSchemaPatch(getPathToSchemaPatch());
         }
 
@@ -1032,7 +1036,8 @@ int runFromCommandLine(
     std::vector<std::string> args,
     bool requireSubcommand,
     std::function<void(CLI::App&)> additionalCommandLineSetupFun,
-    ServeStartedCallback serveStartedCallback)
+    ServeStartedCallback serveStartedCallback,
+    GeoJsonEndpointTextFetcher geoJsonEndpointTextFetcher)
 {
     CLI::App app{"A client/server application for map data retrieval."};
     // YAML options need the same typo protection as CLI arguments, especially trust settings.
@@ -1062,7 +1067,7 @@ int runFromCommandLine(
         mapget::setLogLevel(log_level_, log());
     }
 
-    ServeCommand serveCommand(app, std::move(serveStartedCallback));
+    ServeCommand serveCommand(app, std::move(serveStartedCallback), std::move(geoJsonEndpointTextFetcher));
     FetchCommand fetchCommand(app);
 
     if (additionalCommandLineSetupFun) {

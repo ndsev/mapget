@@ -11,6 +11,8 @@ class MapSchema::Impl::CompositionBuilder
     std::vector<TypeId> mapped_{0};
     std::vector<std::tuple<size_t, size_t, std::string>> pending_;
     std::map<std::string, std::vector<std::pair<size_t, size_t>>, std::less<>> layers_;
+    std::map<size_t, FeatureIdentity> addOnFeatureRoots_;
+    std::set<size_t> identityOnlyRoots_;
     size_t work_ = 0;
 
     /** Qualify a local identity only in construction scratch space. */
@@ -68,6 +70,28 @@ class MapSchema::Impl::CompositionBuilder
     {
         throw std::invalid_argument(
             "Incompatible schema contribution at " + path + ": " + std::string(reason));
+    }
+
+    bool isAddOnAddressField(size_t root, std::string_view name) const
+    {
+        auto found = addOnFeatureRoots_.find(root);
+        return found != addOnFeatureRoots_.end() &&
+            std::ranges::any_of(found->second.compositions().front().parts(), [&](auto part) {
+                return part.name() == name;
+            });
+    }
+
+    bool isIdentityOnlyFeature(size_t index) const
+    {
+        auto type = node(index);
+        auto const& metadata = source(index).data(type.id());
+        if (type.kind() != LayerSchema::FeatureKind || !type.open() || type.baseType() ||
+            type.composition() != simfil::SchemaType::Composition::None || metadata.annotations)
+            return false;
+        bool hasFields = false;
+        type.forEachDirectField([&](auto const&) { hasFields = true; });
+        type.forEachFieldAlias([&](auto, auto) { hasFields = true; });
+        return !hasFields;
     }
 
     /** Queue correspondence without recursively following a possibly cyclic graph. */
@@ -224,6 +248,8 @@ class MapSchema::Impl::CompositionBuilder
     /** Check shared meaning and discover child correspondences. New object fields are additive. */
     void compare(size_t left, size_t right, std::string const& path)
     {
+        if (identityOnlyRoots_.contains(left) || identityOnlyRoots_.contains(right))
+            return;
         auto a = node(left), b = node(right);
         auto const& am = source(left).data(a.id());
         auto const& bm = source(right).data(b.id());
@@ -255,6 +281,9 @@ class MapSchema::Impl::CompositionBuilder
             x.forEachDirectField(
                 [&](auto const& field)
                 {
+                    if (isAddOnAddressField(xs, field.name()) ||
+                        isAddOnAddressField(ys, field.name()))
+                        return;
                     auto other = y.field(field.name());
                     if (!other)
                         return;
@@ -393,6 +422,8 @@ class MapSchema::Impl::CompositionBuilder
         sourceType.forEachDirectField(
             [&](auto const& field)
             {
+                if (isAddOnAddressField(index, field.name()))
+                    return;
                 auto previous = out.field(field.name());
                 if (previous && previous.parentType() == out)
                     return;
@@ -461,11 +492,25 @@ public:
     }
 
     /** Merge contracts, rebuild query overlays, and retain ingestion-only translation tables. */
-    void build()
+    void build(IdentityPolicy identityPolicy)
     {
-        for (auto const& input : inputs_)
-            for (auto const& identity : input->featureIdentities())
+        auto const& base = inputs_.front();
+        for (auto const& input : inputs_) {
+            for (auto const& identity : input->featureIdentities()) {
+                if (identityPolicy == IdentityPolicy::BaseWithAddOns && input != base) {
+                    auto canonical = base->getTypeInfo(identity.name(), false);
+                    // The add-on can address existing features through alternate IDs;
+                    // its own choice of primary ID must not replace the base's.
+                    if (canonical && std::ranges::all_of(identity.compositions(), [&](auto declared) {
+                            return std::ranges::any_of(canonical.compositions(), [&](auto allowed) {
+                                return declared.sameDefinition(allowed);
+                            });
+                        }))
+                        continue;
+                }
                 target_.pool.addFeatureType(identity);
+            }
+        }
         std::map<std::string_view, size_t, std::less<>> globalKeys;
         for (size_t s = 0; s < inputs_.size(); ++s)
             inputs_[s]->schema_->forEachAlias(
@@ -493,9 +538,21 @@ public:
                         name + "/root");
                 for (auto const& [featureId, root] : inputs_[s]->schema_->featureRoots(layer)) {
                     auto feature = inputs_[s]->schema_->name(featureId);
-                    auto [it, inserted] = features.emplace(feature, slot(s, root));
+                    auto index = slot(s, root);
+                    auto [it, inserted] = features.emplace(feature, index);
                     if (!inserted) {
-                        pair(it->second, slot(s, root), name + "/" + std::string(feature));
+                        // The stored feature emits the base ID fields. An add-on root
+                        // describes how to address it, not extra public feature fields.
+                        if (identityPolicy == IdentityPolicy::BaseWithAddOns && s &&
+                            origins_[it->second].first == 0) {
+                            // Legacy featureTypes without a model schema contribute
+                            // only identity. Remap their placeholder to the base root.
+                            if (isIdentityOnlyFeature(index))
+                                identityOnlyRoots_.insert(index);
+                            else
+                                addOnFeatureRoots_.emplace(index, inputs_[s]->getTypeInfo(feature));
+                        }
+                        pair(it->second, index, name + "/" + std::string(feature));
                     }
                 }
                 inputs_[s]->schema_->forEachAlias(
@@ -524,7 +581,7 @@ public:
 
         std::set<TypeId> initialized;
         for (size_t i = 1; i < origins_.size(); ++i)
-            if (!queryRoot(i))
+            if (!queryRoot(i) && !identityOnlyRoots_.contains(i))
                 materialize(i, initialized.insert(mapped_[i]).second);
 
         for (auto const& [name, sources] : layers_) {
