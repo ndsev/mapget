@@ -96,7 +96,7 @@ TEST_CASE("Rebinding feature IDs preserves the streamed dictionary", "[model][st
                 ->toJson()
                 .at("features")
                 .at(0);
-        CHECK(feature.at("typeId") == type);
+        CHECK(feature.at("typeId").get<std::string>() == type);
         CHECK(feature.at("tileId") == 7);
         CHECK(feature.at(std::string(idPart)) == 2);
         CHECK(client->stringPoolOffsets() == beforeExport);
