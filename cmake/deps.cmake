@@ -88,7 +88,7 @@ else()
     CPMAddPackage(
         NAME simfil
         GITHUB_REPOSITORY Klebert-Engineering/simfil
-        GIT_TAG 215f7d73ace13356f0881617b1e7434411b876f2
+        GIT_TAG b2cb807ebf7f3c44ec170806669ad9b37969160a
         GIT_SHALLOW FALSE
         OPTIONS
             "SIMFIL_WITH_MODEL_JSON ON"
