@@ -7,6 +7,12 @@ individually inspectable through the attribute's public `validity` field.
 Original vertices are available for filtering, picking and inspection on features
 with or without point-series declarations.
 
+If you're **using a map**, start with [finding a declaration in the schema explorer](#finding-a-point-series-declaration)
+and [reading it in a filter or inspector](#filtering-and-inspection). You do not need to
+decode the source records yourself. If you're **writing a datasource**, follow the
+DrivePath example below and [declare the series](#declaring-a-series) on the attribute's
+use in the layer schema, not on each tile.
+
 ## Where a DrivePath stores its speeds
 
 In the NDS.Live `ShapePoints` fixture, `DrivePath.545555028.4` has three vertices
@@ -124,8 +130,10 @@ is reached through `markerSample()` instead. [Validity and property links](../li
 
 ## Filtering and inspection
 
-Use `feature->shapePoints(geometryOrdinal)` to open the original vertices of a
-geometry. `range.at(pointIndex)` resolves the same original vertex after filtering.
+Open a geometry once with `auto range = feature->shapePoints(geometryOrdinal);`.
+The range shares lazy indexes across its vertices; `range.at(pointIndex)` returns
+an optional `ShapePointView` for one **original** vertex, not the Nth filter match.
+Keeping the view is enough to inspect that vertex after the range goes out of scope.
 Its query context exposes `$attributes.*` in attachment order, or a specific named
 use such as `$attributes.LaneAdasLayerWithGeo.CURVATURE.*`. Read the public field for
 its values, or `$samples.curvature.*` for each candidate and its contributors.

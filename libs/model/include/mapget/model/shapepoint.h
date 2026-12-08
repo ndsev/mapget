@@ -52,20 +52,25 @@ public:
     };
 };
 
-/** One feature's visible geometry and its query-local lazy indexes. Geometry/vertex
- * ordinals always refer to the original published order, never filtered ordinals. */
+/** The original vertices of **one** geometry of a feature. Obtain the range once with
+ * Feature::shapePoints(geometryOrdinal), then use at(i) for each desired vertex.
+ * All views from this range share its snapshot, cancellation callback and lazy indexes;
+ * creating a new range starts a separate scan. Opening a range does not decode attributes. */
 class ShapePointRange
 {
 public:
     /** Actual lazy work performed in this retained geometry, not estimates or global counters. */
     struct Work
     {
-        uint64_t inventories, recordIndexes, recordsIndexed, distanceTables;
+        uint64_t inventories;
+        uint64_t recordIndexes;
+        uint64_t recordsIndexed;
+        uint64_t distanceTables;
     };
     [[nodiscard]] Work work() const;
     [[nodiscard]] uint32_t size() const;
     [[nodiscard]] simfil::model_ptr<Geometry> geometry() const;
-    /** A missing source vertex is not silently clamped or redirected. */
+    /** Constant-time lookup by original vertex index; out of bounds returns no view. */
     [[nodiscard]] std::optional<ShapePointView> at(uint32_t pointIndex) const;
 
 private:
@@ -79,16 +84,18 @@ private:
     std::shared_ptr<State> state_;
 };
 
-/** Reads the attributes that apply at one original geometry vertex. Inspection and
- * shape-point filters use the same coverage and sampling rules. The query root and its
- * children retain the input snapshot independently of this handle. */
+/** One indexed vertex in a ShapePointRange. A view keeps its range state alive:
+ * it may outlive the range and does not copy the geometry or build a second index.
+ * The query root and its children also retain the input snapshot independently. */
 class ShapePointView
 {
 public:
     struct Sample
     {
         ShapePointSampleLocator locator_;
-        simfil::ModelNode::Ptr occurrence_, candidate_, context_;
+        simfil::ModelNode::Ptr occurrence_;
+        simfil::ModelNode::Ptr candidate_;
+        simfil::ModelNode::Ptr context_;  ///< Empty when forEachSample skips query contexts.
     };
     using SampleCallback = std::function<bool(Sample const&)>;
     using FieldSelector =

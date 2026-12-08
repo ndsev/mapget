@@ -157,6 +157,8 @@ public:
      *   + Unified tagged validities and attribute-local validity references.
      * - Version 6.5:
      *   - Removed the tile content fingerprint from partition headers and subset dependencies.
+     * - Version 6.6:
+     *   + Shape-point measurement rows can carry an occurrence, field and candidate locator.
      */
     static constexpr Version CurrentProtocolVersion{6, 6, 0};
 

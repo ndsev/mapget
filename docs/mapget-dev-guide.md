@@ -556,6 +556,10 @@ Protocol 5.3 readers must consume this sequence shape, not the former scalar slo
 
 ### Original shape points
 
+Datasource authors: [declare how an attribute's records map to its host geometry](shape-point-measurements.md#declaring-a-series).
+The [DrivePath example](shape-point-measurements.md#where-a-drivepath-stores-its-speeds)
+contrasts the stored assignment, the record positions and the resulting vertex readings.
+
 A shape-point channel selects original geometry vertices after its feature
 predicate succeeds. Shape-point channels on the same feature share one
 `ShapePointRange` per selected geometry, so different style rules can reuse

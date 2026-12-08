@@ -608,6 +608,8 @@ keywords: ["shapepoint", "original vertex", "curvature", "slope", "$pointIndex",
 -->
 ### Shape-point contexts
 
+For a worked example, see [how a DrivePath's two stored speeds become one reading at a vertex](shape-point-measurements.md#where-a-drivepath-stores-its-speeds).
+
 Set `scope` to `shapepoint` to query original vertices within a selected geometry.
 `geometryTypes` and `geometryName` select the **source geometry**. A line selector
 therefore returns point rows for its vertices. Omitting the name visits each
