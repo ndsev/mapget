@@ -159,40 +159,86 @@ bool Axis::near(double a, double b)
         8 * std::numeric_limits<double>::epsilon() * std::max({1., std::abs(a), std::abs(b)});
 }
 
+model_ptr<AttrPointSequence> logicalSequence(Validity const& validity)
+{
+    if (auto point = validity.attrPointIndex())
+        return point->sequence();
+    if (auto range = validity.attrPointIndexRange())
+        return range->sequence();
+    return {};
+}
+
 void Axis::inventoryGeometries() const
 {
-    std::call_once(
-        catalogued_,
-        [&]
+    std::call_once(catalogued_, [this] { collectGeometryInventory(); });
+}
+
+void Axis::collectGeometryInventory() const
+{
+    uint32_t ordinal = 0;
+    uint32_t sameType = 0;
+    uint32_t sameName = 0;
+    std::optional<uint32_t> firstLine;
+    std::optional<uint32_t> unnamedLine;
+    auto name = geometry_->name();
+    host_->geomOrNull()->forEachGeometry(
+        [this, &ordinal, &sameType, &sameName, &name, &firstLine, &unnamedLine](auto const& g)
         {
-            uint32_t ordinal = 0;
-            uint32_t sameType = 0;
-            uint32_t sameName = 0;
-            std::optional<uint32_t> firstLine;
-            std::optional<uint32_t> unnamedLine;
-            auto name = geometry_->name();
-            host_->geomOrNull()->forEachGeometry(
-                [&](auto const& g)
-                {
-                    if (!(ordinal % 128))
-                        check();
-                    if (g->geomType() == geometry_->geomType()) {
-                        ++sameType;
-                        if (g->name() == name)
-                            ++sameName;
-                    }
-                    if (g->geomType() == GeomType::Line) {
-                        if (!firstLine.has_value())
-                            firstLine = ordinal;
-                        if (!unnamedLine.has_value() && !g->name())
-                            unnamedLine = ordinal;
-                    }
-                    ++ordinal;
-                    return true;
-                });
-            sameType_ = sameType;
-            sameTypeAndName_ = sameName;
-            fallback_ = (unnamedLine.has_value() ? unnamedLine : firstLine) == ordinal_;
+            if (!(ordinal % 128))
+                check();
+            if (g->geomType() == geometry_->geomType()) {
+                ++sameType;
+                if (g->name() == name)
+                    ++sameName;
+            }
+            if (g->geomType() == GeomType::Line) {
+                if (!firstLine.has_value())
+                    firstLine = ordinal;
+                if (!unnamedLine.has_value() && !g->name())
+                    unnamedLine = ordinal;
+            }
+            ++ordinal;
+            return true;
+        });
+    sameType_ = sameType;
+    sameTypeAndName_ = sameName;
+    fallback_ = (unnamedLine.has_value() ? unnamedLine : firstLine) == ordinal_;
+}
+
+void Axis::selectByValidity(
+    PointSeries const& decl,
+    Validity const& v,
+    std::optional<uint32_t>& chosen) const
+{
+    if (v.tag())
+        return;  // Value geometries cannot choose the assignment geometry.
+    if (auto ref = v.featureId(); ref && !owns(*ref))
+        return;
+    auto seq = logicalSequence(v);
+    auto target = v.simpleGeometry();
+    auto name = v.geometryName();
+    if (!seq && !target && !name)
+        return;
+    if (seq && !owns(*seq->featureId()))
+        return;
+    uint32_t g = 0;
+    host_->geomOrNull()->forEachGeometry(
+        [&decl, &seq, &g, &name, &target, &chosen](auto const& candidate)
+        {
+            if (candidate->geomType() == decl.geometryType_ &&
+                (!decl.geometryName_ || candidate->name() == decl.geometryName_) &&
+                (!seq || seq->geometryIndex() == g) && (!name || candidate->name() == name) &&
+                (!target ||
+                 (target->borrowedModel() == candidate->borrowedModel() &&
+                  target->addr() == candidate->addr())))
+            {
+                if (chosen.has_value() && *chosen != g)
+                    throw PointQueryError(
+                        "Point series selects multiple geometries on this feature.");
+                chosen = g;
+            }
+            ++g;
+            return true;
         });
 }
 
@@ -215,38 +261,7 @@ bool Axis::selects(PointSeries const& decl, Attribute const& attr) const
         if (!(i % 128))
             check();
         auto v = attr.model().resolve<Validity>(*valid->at(i));
-        if (v->tag())
-            continue;  // Value geometries cannot choose the assignment geometry.
-        if (auto ref = v->featureId(); ref && !owns(*ref))
-            continue;
-        auto p = v->attrPointIndex();
-        auto r = v->attrPointIndexRange();
-        auto seq = p ? p->sequence() : (r ? r->sequence() : model_ptr<AttrPointSequence>{});
-        auto target = v->simpleGeometry();
-        auto name = v->geometryName();
-        if (!seq && !target && !name)
-            continue;
-        if (seq && !owns(*seq->featureId()))
-            continue;
-        uint32_t g = 0;
-        host_->geomOrNull()->forEachGeometry(
-            [&](auto const& candidate)
-            {
-                if (candidate->geomType() == decl.geometryType_ &&
-                    (!decl.geometryName_ || candidate->name() == decl.geometryName_) &&
-                    (!seq || seq->geometryIndex() == g) && (!name || candidate->name() == name) &&
-                    (!target ||
-                     (target->borrowedModel() == candidate->borrowedModel() &&
-                      target->addr() == candidate->addr())))
-                {
-                    if (chosen.has_value() && *chosen != g)
-                        throw PointQueryError(
-                            "Point series selects multiple geometries on this feature.");
-                    chosen = g;
-                }
-                ++g;
-                return true;
-            });
+        selectByValidity(decl, *v, chosen);
     }
     if (!chosen.has_value())
         throw PointQueryError("Point series selects multiple geometries on this feature.");
@@ -302,34 +317,40 @@ Axis::logicalDistanceAt(AttrPointSequence const& seq, double logical, PointSerie
     }
     std::call_once(
         table->built,
-        [&]
+        [this, &table, &seq, measure]
         {
-            std::vector<double> values(seq.positionCount());
-            auto points = seq.attrPoints();
-            uint32_t cursor = 0;
-            uint32_t original = 0;
-            Point previous;
-            auto inserted = points->attrPointAt(0);
-            for (uint32_t i = 0; i < values.size(); ++i) {
-                if (!(i % 256))
-                    check();
-                Point p;
-                if (inserted && inserted->index() == i) {
-                    p = inserted->point();
-                    inserted = ++cursor < seq.attrPointCount() ?
-                        points->attrPointAt(cursor) :
-                        model_ptr<AttrPoint>{};
-                }
-                else
-                    p = geometry_->pointAt(original++);
-                if (i)
-                    values[i] = values[i - 1] + segmentLength(previous, p, measure);
-                previous = p;
-            }
-            table->values = std::move(values);
+            table->values = logicalLengths(seq, measure);
             ++distanceTables;
         });
     return atStation(table->values, logical);
+}
+
+std::vector<double>
+Axis::logicalLengths(AttrPointSequence const& seq, PointSeries::Measure measure) const
+{
+    std::vector<double> values(seq.positionCount());
+    auto points = seq.attrPoints();
+    uint32_t cursor = 0;
+    uint32_t original = 0;
+    Point previous;
+    auto inserted = points->attrPointAt(0);
+    for (uint32_t i = 0; i < values.size(); ++i) {
+        if (!(i % 256))
+            check();
+        Point p;
+        if (inserted && inserted->index() == i) {
+            p = inserted->point();
+            inserted = ++cursor < seq.attrPointCount() ?
+                points->attrPointAt(cursor) :
+                model_ptr<AttrPoint>{};
+        }
+        else
+            p = geometry_->pointAt(original++);
+        if (i)
+            values[i] = values[i - 1] + segmentLength(previous, p, measure);
+        previous = p;
+    }
+    return values;
 }
 
 std::optional<double> Axis::vertexAt(double distance, PointSeries::Measure measure) const
@@ -404,6 +425,18 @@ std::optional<double> Axis::project(Point p) const
     return result;
 }
 
+static std::optional<Axis::Span> logicalCoverage(Axis const& axis, Validity const& v)
+{
+    auto p = v.attrPointIndex();
+    auto r = v.attrPointIndexRange();
+    auto seq = p ? p->sequence() : r->sequence();
+    if (!seq || seq->geometryIndex() != axis.ordinal_ || !axis.owns(*seq->featureId()))
+        return {};
+    return Axis::Span{
+        axis.logicalVertex(*seq, p ? p->index() : r->start()),
+        axis.logicalVertex(*seq, p ? p->index() : r->end())};
+}
+
 std::optional<Axis::Span>
 Axis::coverage(Validity const& v, PointSeries::Measure measure, bool declared) const
 {
@@ -422,49 +455,43 @@ Axis::coverage(Validity const& v, PointSeries::Measure measure, bool declared) c
         return Span{0, last()};
     }
     if (kind == Validity::AttrPointIndexValidity || kind == Validity::AttrPointIndexRangeValidity) {
-        auto p = v.attrPointIndex();
-        auto r = v.attrPointIndexRange();
-        auto seq = p ? p->sequence() : r->sequence();
-        if (!seq || seq->geometryIndex() != ordinal_ || !owns(*seq->featureId()))
-            return {};
-        return Span{
-            logicalVertex(*seq, p ? p->index() : r->start()),
-            logicalVertex(*seq, p ? p->index() : r->end())};
+        return logicalCoverage(*this, v);
     }
     if (!declared && !v.geometryName() && !fallbackGeometry())
         return {};
     if (kind == Validity::NoGeometry)
         return Span{0, last()};
-    auto offset = [&](Point p) -> std::optional<double>
-    {
-        switch (v.geometryOffsetType()) {
-        case Validity::BufferOffset:
-            return p.x >= 0 && p.x <= last() ? std::optional(p.x) : std::nullopt;
-        case Validity::MetricLengthOffset:
-            return vertexAt(p.x, PointSeries::Measure::GeographicMetres);
-        case Validity::RelativeLengthOffset:
-            if (p.x == 0)
-                return 0.;
-            if (p.x == 1)
-                return last();
-            if (p.x < 0 || p.x > 1 || !distanceAt(last(), measure))
-                return {};
-            return vertexAt(p.x * distanceAt(last(), measure), measure);
-        case Validity::GeoPosOffset: return project(p);
-        default: return {};
-        }
-    };
     if (auto p = v.offsetPoint()) {
-        if (auto i = offset(*p); i.has_value())
+        if (auto i = offsetVertex(v.geometryOffsetType(), *p, measure); i.has_value())
             return Span{*i, *i};
     }
     else if (auto r = v.offsetRange()) {
-        auto a = offset(r->first);
-        auto b = offset(r->second);
+        auto a = offsetVertex(v.geometryOffsetType(), r->first, measure);
+        auto b = offsetVertex(v.geometryOffsetType(), r->second, measure);
         if (a.has_value() && b.has_value())
             return std::minmax(*a, *b);
     }
     return {};
+}
+
+std::optional<double>
+Axis::offsetVertex(Validity::GeometryOffsetType kind, Point p, PointSeries::Measure measure) const
+{
+    switch (kind) {
+    case Validity::BufferOffset:
+        return p.x >= 0 && p.x <= last() ? std::optional(p.x) : std::nullopt;
+    case Validity::MetricLengthOffset: return vertexAt(p.x, PointSeries::Measure::GeographicMetres);
+    case Validity::RelativeLengthOffset:
+        if (p.x == 0)
+            return 0.;
+        if (p.x == 1)
+            return last();
+        if (p.x < 0 || p.x > 1 || !distanceAt(last(), measure))
+            return {};
+        return vertexAt(p.x * distanceAt(last(), measure), measure);
+    case Validity::GeoPosOffset: return project(p);
+    default: return {};
+    }
 }
 
 std::span<uint32_t const> RecordIndexes::verticesAt(Axis const& axis, Point p)
@@ -498,6 +525,103 @@ std::span<uint32_t const> RecordIndexes::verticesAt(Axis const& axis, Point p)
     return it->second;
 }
 
+template <class Emit>
+static void visitPointAnchor(
+    Axis const& axis,
+    model_ptr<Geometry> const& g,
+    model_ptr<PointBufferNode> const& vertices,
+    std::set<RecordIndexes::NodeKey> const& otherPointGeometries,
+    Emit const& emit)
+{
+    auto const& geometry = axis.geometry_;
+    if (g->geomType() != GeomType::Points || g->numPoints() != 1)
+        return;
+    if (g->borrowedModel() == geometry->borrowedModel() && g->addr() == geometry->addr()) {
+        emit(0.);
+        return;
+    }
+    if (g->addr().column() == PartitionFeatureLayer::ColumnId::GeometryViews) {
+        // A vertex slice has identity even if another vertex has identical XYZ.
+        auto slice = model_ptr<PointBufferNode>::make(g->owningModel(), g->addr());
+        if (g->borrowedModel() == geometry->borrowedModel() &&
+            slice->baseGeometryAddress() == vertices->baseGeometryAddress())
+        {
+            auto vertex = std::get<int64_t>(slice->at(0)->runtimeData()) -
+                std::get<int64_t>(vertices->at(0)->runtimeData());
+            if (vertex >= 0 && vertex < vertices->size())
+                emit(double(vertex));
+        }
+    }
+    else if (!otherPointGeometries.contains({g->borrowedModel(), g->addr().value_})) {
+        // A detached absolute point (e.g. a house) does not request projection.
+        for (auto vertex : axis.indexes->verticesAt(axis, g->pointAt(0)))
+            emit(vertex);
+    }
+}
+
+static std::optional<double> lineStation(
+    Axis const& axis,
+    Validity const& v,
+    std::optional<uint32_t> firstNamedLine,
+    PointSeries::Measure measure)
+{
+    auto p = v.offsetPoint();
+    if (!p || axis.geometry_->geomType() != GeomType::Line ||
+        !(v.geometryName() ? firstNamedLine == axis.ordinal_ : axis.fallbackGeometry()))
+        return {};
+    switch (v.geometryOffsetType()) {
+    case Validity::BufferOffset:
+        if (p->x >= 0 && p->x < axis.geometry_->numPoints())
+            return std::trunc(p->x);  // Native buffer offsets address an original vertex.
+        break;
+    case Validity::MetricLengthOffset:
+    case Validity::RelativeLengthOffset: {
+        // Stored validity lengths are geographic metres, even when interpolation
+        // between the resulting anchors uses the producer's planar measure.
+        constexpr auto metres = PointSeries::Measure::GeographicMetres;
+        auto length = axis.distanceAt(axis.last(), metres);
+        auto distance = v.geometryOffsetType() == Validity::RelativeLengthOffset ?
+            std::clamp(p->x, 0., 1.) * length :
+            std::clamp(p->x, 0., length);
+        return axis.vertexAt(distance, metres);
+    }
+    case Validity::GeoPosOffset:
+        // Unlike SimpleGeometry, a geographic line offset explicitly requests projection.
+        if (auto span = axis.coverage(v, measure, false))
+            return span->first;
+        break;
+    default: break;
+    }
+    return {};
+}
+
+struct StationTargets
+{
+    std::optional<uint32_t> firstNamedLine;
+    std::set<RecordIndexes::NodeKey> otherPoints;
+};
+
+static StationTargets stationTargets(Axis const& axis)
+{
+    auto name = axis.geometry_->name();
+    StationTargets result;
+    uint32_t ordinal = 0;
+    axis.host_->geomOrNull()->forEachGeometry(
+        [&axis, &ordinal, &name, &result](auto const& g)
+        {
+            if (!(ordinal % 128))
+                axis.check();
+            if (!result.firstNamedLine.has_value() && g->geomType() == GeomType::Line &&
+                g->name() == name)
+                result.firstNamedLine = ordinal;
+            if (ordinal != axis.ordinal_ && g->geomType() == GeomType::Points)
+                result.otherPoints.emplace(g->borrowedModel(), g->addr().value_);
+            ++ordinal;
+            return true;
+        });
+    return result;
+}
+
 void SeriesReader::forEachStoredStation(
     Index const& idx,
     std::function<void(uint32_t, double)> const& emit) const
@@ -508,22 +632,8 @@ void SeriesReader::forEachStoredStation(
 
     // Native line offsets resolve the first named line or the default line, not
     // necessarily the pinned series geometry. A standalone point is not a line offset.
+    auto targets = stationTargets(*axis_);
     auto name = geometry->name();
-    std::optional<uint32_t> firstNamedLine;
-    std::set<RecordIndexes::NodeKey> otherPointGeometries;
-    uint32_t ordinal = 0;
-    axis_->host_->geomOrNull()->forEachGeometry(
-        [&](auto const& g)
-        {
-            if (!(ordinal % 128))
-                axis_->check();
-            if (!firstNamedLine.has_value() && g->geomType() == GeomType::Line && g->name() == name)
-                firstNamedLine = ordinal;
-            if (ordinal != axis_->ordinal_ && g->geomType() == GeomType::Points)
-                otherPointGeometries.emplace(g->borrowedModel(), g->addr().value_);
-            ++ordinal;
-            return true;
-        });
     auto vertices = model_ptr<PointBufferNode>::make(geometry->owningModel(), geometry->addr());
     auto stored = occurrence_->validityOrNull();
     for (uint32_t i = 0; i < idx.count; ++i) {
@@ -536,29 +646,12 @@ void SeriesReader::forEachStoredStation(
         if (auto ref = v->featureId(); ref && !axis_->owns(*ref))
             continue;
         if (auto g = v->simpleGeometry()) {
-            if (g->geomType() != GeomType::Points || g->numPoints() != 1)
-                continue;
-            if (g->borrowedModel() == geometry->borrowedModel() && g->addr() == geometry->addr()) {
-                emit(i, 0.);
-                continue;
-            }
-            if (g->addr().column() == PartitionFeatureLayer::ColumnId::GeometryViews) {
-                // A vertex slice has identity even if another vertex has identical XYZ.
-                auto slice = model_ptr<PointBufferNode>::make(g->owningModel(), g->addr());
-                if (g->borrowedModel() == geometry->borrowedModel() &&
-                    slice->baseGeometryAddress() == vertices->baseGeometryAddress())
-                {
-                    auto vertex = std::get<int64_t>(slice->at(0)->runtimeData()) -
-                        std::get<int64_t>(vertices->at(0)->runtimeData());
-                    if (vertex >= 0 && vertex < vertices->size())
-                        emit(i, double(vertex));
-                }
-            }
-            else if (!otherPointGeometries.contains({g->borrowedModel(), g->addr().value_})) {
-                // A detached absolute point (e.g. a house) does not request projection.
-                for (auto vertex : axis_->indexes->verticesAt(*axis_, g->pointAt(0)))
-                    emit(i, vertex);
-            }
+            visitPointAnchor(
+                *axis_,
+                g,
+                vertices,
+                targets.otherPoints,
+                [&emit, i](double vertex) { emit(i, vertex); });
             continue;
         }
         if (v->geometryDescriptionType() == Validity::AttrPointIndexValidity) {
@@ -566,35 +659,8 @@ void SeriesReader::forEachStoredStation(
                 emit(i, span->first);
             continue;
         }
-        auto p = v->offsetPoint();
-        if (!p || geometry->geomType() != GeomType::Line ||
-            !(referencedName ? firstNamedLine == axis_->ordinal_ : axis_->fallbackGeometry()))
-            continue;
-        switch (v->geometryOffsetType()) {
-        case Validity::BufferOffset:
-            if (p->x >= 0 && p->x < vertices->size())
-                emit(i, std::trunc(p->x));  // Native buffer offsets address an original vertex.
-            break;
-        case Validity::MetricLengthOffset:
-        case Validity::RelativeLengthOffset: {
-            // Stored validity lengths are geographic metres, even when interpolation
-            // between the resulting anchors uses the producer's planar measure.
-            constexpr auto metres = PointSeries::Measure::GeographicMetres;
-            auto length = axis_->distanceAt(axis_->last(), metres);
-            auto distance = v->geometryOffsetType() == Validity::RelativeLengthOffset ?
-                std::clamp(p->x, 0., 1.) * length :
-                std::clamp(p->x, 0., length);
-            if (auto vertex = axis_->vertexAt(distance, metres))
-                emit(i, *vertex);
-            break;
-        }
-        case Validity::GeoPosOffset:
-            // Unlike SimpleGeometry, a geographic line offset explicitly requests projection.
-            if (auto span = axis_->coverage(*v, decl_.measure_, false))
-                emit(i, span->first);
-            break;
-        default: break;
-        }
+        if (auto vertex = lineStation(*axis_, *v, targets.firstNamedLine, decl_.measure_))
+            emit(i, *vertex);
     }
 }
 }  // namespace mapget::shape

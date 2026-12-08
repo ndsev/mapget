@@ -65,8 +65,11 @@ int RecordIndexes::Fraction::compare(Fraction const& other) const
             return a / b < c / d ? -sign : sign;
         a %= b;
         c %= d;
-        if (!a || !c)
-            return !a && !c ? 0 : (!a ? -sign : sign);
+        if (!a || !c) {
+            if (!a && !c)
+                return 0;
+            return !a ? -sign : sign;
+        }
         std::swap(a, b);
         std::swap(c, d);
         sign = -sign;
@@ -96,7 +99,9 @@ int RecordIndexes::Fraction::compare(double at) const
             at -= 1.;
         }
     } while (remainder && at);
-    return remainder ? 1 : at ? -1 : 0;
+    if (remainder)
+        return 1;
+    return at ? -1 : 0;
 }
 
 SeriesReader::SeriesReader(
@@ -152,7 +157,9 @@ void SeriesReader::selectBranch(Index& selection) const
     auto pinned = occurrence_->pointSeriesBranch();
     if (pinned && (!branches || *pinned >= branches->size()))
         throw PointQueryError("Stored point-series branch is out of bounds.");
-    auto end = pinned ? *pinned + 1 : (branches ? branches->size() : 0);
+    auto end = branches ? branches->size() : 0;
+    if (pinned.has_value())
+        end = *pinned + 1;
     for (uint32_t i = pinned.value_or(0); i < end; ++i) {
         if (!(i % 256))
             axis_->check();
@@ -419,62 +426,56 @@ SeriesReader::Index const& SeriesReader::index() const
 
 model_ptr<AttrPointSequence> const& SeriesReader::sequence() const
 {
-    std::call_once(
-        sequenceBound_,
-        [&]
-        {
-            auto valid = occurrence_->validityOrNull();
-            model_ptr<AttrPointSequence> selected;
-            for (uint32_t j = 0; valid && j < valid->size(); ++j) {
-                if (!(j % 128))
-                    axis_->check();
-                auto validity = occurrence_->model().resolve<Validity>(*valid->at(j));
-                auto p = validity->attrPointIndex();
-                auto r = validity->attrPointIndexRange();
-                auto seq = p ? p->sequence() : (r ? r->sequence() : model_ptr<AttrPointSequence>{});
-                if (!seq || seq->geometryIndex() != axis_->ordinal_ ||
-                    !axis_->owns(*seq->featureId()))
-                    continue;
-                if (selected && selected->addr() != seq->addr())
-                    throw PointQueryError(
-                        "More than one logical sequence matches this attachment.");
-                selected = seq;
-            }
-            if (!selected)
-                throw PointQueryError(
-                    "Logical point sample has no matching attribute-point sequence.");
-            sequence_ = std::move(selected);
-        });
+    std::call_once(sequenceBound_, [this] { sequence_ = findSequence(); });
     return sequence_;
+}
+
+model_ptr<AttrPointSequence> SeriesReader::findSequence() const
+{
+    auto valid = occurrence_->validityOrNull();
+    model_ptr<AttrPointSequence> selected;
+    for (uint32_t j = 0; valid && j < valid->size(); ++j) {
+        if (!(j % 128))
+            axis_->check();
+        auto validity = occurrence_->model().resolve<Validity>(*valid->at(j));
+        auto seq = logicalSequence(*validity);
+        if (!seq || seq->geometryIndex() != axis_->ordinal_ || !axis_->owns(*seq->featureId()))
+            continue;
+        if (selected && selected->addr() != seq->addr())
+            throw PointQueryError("More than one logical sequence matches this attachment.");
+        selected = seq;
+    }
+    if (!selected)
+        throw PointQueryError("Logical point sample has no matching attribute-point sequence.");
+    return selected;
 }
 
 std::vector<double> const& SeriesReader::measures() const
 {
-    std::call_once(
-        measured_,
-        [&]
-        {
-            auto axis = read(occurrence_, decl_.position_.vertexMeasures_);
-            if (!axis || axis->type() != ValueType::Array ||
-                axis->size() != axis_->geometry_->numPoints())
-                throw PointQueryError("Vertex measure array must match the original geometry.");
-            std::vector<double> values;
-            values.reserve(axis->size());
-            for (uint32_t i = 0; i < axis->size(); ++i) {
-                if (!(i % 256))
-                    axis_->check();
-                auto value = number(axis->at(i));
-                if (!value)
-                    throw PointQueryError("Invalid source geometry measure.");
-                if (!values.empty() &&
-                    (*value == values.back() ||
-                     (i > 1 && ((*value > values.back()) != (values[1] > values[0])))))
-                    throw PointQueryError("Geometry measures must be strictly monotone.");
-                values.push_back(*value);
-            }
-            measuredAxis_ = std::move(values);
-        });
+    std::call_once(measured_, [this] { measuredAxis_ = readMeasures(); });
     return measuredAxis_;
+}
+
+std::vector<double> SeriesReader::readMeasures() const
+{
+    auto axis = read(occurrence_, decl_.position_.vertexMeasures_);
+    if (!axis || axis->type() != ValueType::Array || axis->size() != axis_->geometry_->numPoints())
+        throw PointQueryError("Vertex measure array must match the original geometry.");
+    std::vector<double> values;
+    values.reserve(axis->size());
+    for (uint32_t i = 0; i < axis->size(); ++i) {
+        if (!(i % 256))
+            axis_->check();
+        auto value = number(axis->at(i));
+        if (!value)
+            throw PointQueryError("Invalid source geometry measure.");
+        if (!values.empty() &&
+            (*value == values.back() ||
+             (i > 1 && ((*value > values.back()) != (values[1] > values[0])))))
+            throw PointQueryError("Geometry measures must be strictly monotone.");
+        values.push_back(*value);
+    }
+    return values;
 }
 
 double SeriesReader::logicalIndex(AttrPointSequence const& seq, uint32_t original)

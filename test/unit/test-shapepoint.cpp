@@ -356,26 +356,36 @@ TEST_CASE("Terminal shape-point selection agrees with a dense SIMFIL scan, inclu
         simfil::BoundExpression dense(std::move(*program), *env);
         simfil::Diagnostics expected;
         size_t accepted = 0;
+        auto acceptedByDense = [&dense, &expected](simfil::ModelNode const& root)
+        {
+            simfil::Diagnostics one;
+            auto predicate = dense.eval(root, &one);
+            REQUIRE(predicate);
+            expected.append(one);
+            REQUIRE(predicate->size() == 1);
+            return predicate->front().as<simfil::ValueType::Bool>();
+        };
+        auto checkOriginal =
+            [&acceptedByDense,
+             &channel,
+             &accepted,
+             &f](ShapePointView const& point, uint32_t ordinal, uint32_t i)
+        {
+            auto root = point.queryContext();
+            if (!acceptedByDense(*root))
+                return;
+            auto row = channel->shapePointEntryAt(accepted++);
+            REQUIRE(row);
+            CHECK(row->geometryOrdinal() == ordinal);
+            CHECK(row->pointIndex() == i);
+            CHECK(row->position() == point.position());
+            CHECK(row->valueErrors().empty());
+            CHECK(row->values()->toJson().at(0).at(0) == f.field(root, "$heading")->toJson());
+        };
         for (uint32_t ordinal = 0; ordinal < 5; ++ordinal) {
             auto range = f.host->shapePoints(ordinal);
-            for (uint32_t i = 0; i < range.size(); ++i) {
-                auto point = range.at(i);
-                auto root = point->queryContext();
-                simfil::Diagnostics one;
-                auto predicate = dense.eval(*root, &one);
-                REQUIRE(predicate);
-                expected.append(one);
-                REQUIRE(predicate->size() == 1);
-                if (!predicate->front().as<simfil::ValueType::Bool>())
-                    continue;
-                auto row = channel->shapePointEntryAt(accepted++);
-                REQUIRE(row);
-                CHECK(row->geometryOrdinal() == ordinal);
-                CHECK(row->pointIndex() == i);
-                CHECK(row->position() == point->position());
-                CHECK(row->valueErrors().empty());
-                CHECK(row->values()->toJson().at(0).at(0) == f.field(root, "$heading")->toJson());
-            }
+            for (uint32_t i = 0; i < range.size(); ++i)
+                checkOriginal(*range.at(i), ordinal, i);
         }
         CHECK(channel->shapePointEntryCount() == accepted);
         std::ostringstream want;

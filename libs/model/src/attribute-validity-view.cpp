@@ -94,57 +94,64 @@ struct AttributeValidityView::State
     LayerSchema::Ptr schema;  // Pins the readers' declarations, even after the view is copied.
     std::span<PointSeries const> declarations;
 
-    /** Build the row numbering shared by size(), at() and markerSamples(). Only the
-     * schema declarations for this attribute attachment can contribute rows. Keep
-     * the readers and axes so selecting another row reuses the same host geometry. */
+    using Axes = std::map<uint32_t, std::shared_ptr<Axis>>;
+    std::shared_ptr<Axis> markerAxis(PointSeries const& decl, Axes& axes) const
+    {
+        auto geometries = host->geomOrNull();
+        auto selected = attr->pointSeriesGeometry();
+        auto count = geometries ? geometries->mergedSize() : 0;
+        for (uint32_t g = 0; g < count; ++g) {
+            if (selected.has_value() && g != *selected)
+                continue;
+            auto& axis = axes[g];
+            if (!axis)
+                axis = std::make_shared<Axis>(host, g, nullptr);
+            if (axis->geometry_ && axis->selects(decl, *attr))
+                return axis;
+        }
+        return {};
+    }
+
+    void appendRun(Layout& result, PointSeries const& decl, std::shared_ptr<Axis> const& axis) const
+    {
+        auto reader = std::make_shared<SeriesReader>(axis, attr, decl, schema);
+        if (decl.position_.kind_ == PointSeries::Position::Kind::TaggedValidity) {
+            // Stored anchors already have canonical public slots, even before a reading is
+            // requested.
+            result.storedRuns.push_back({axis, std::move(reader), 0, 0});
+            return;
+        }
+        auto n = reader->markerCount();
+        // Keep explicit [] distinguishable from omitted coverage when derived markers are appended.
+        if (n && stored && !result.size) {
+            result.explicitNone = true;
+            ++result.size;
+        }
+        if (n > std::numeric_limits<uint32_t>::max() - result.size)
+            throw PointQueryError("Too many point markers on one attribute.");
+        result.runs.push_back({axis, std::move(reader), result.size, n});
+        result.size += n;
+    }
+
+    Layout buildLayout() const
+    {
+        Layout result;
+        if (stored)
+            result.size = stored->size();
+        Axes axes;
+        for (auto const& decl : declarations) {
+            if (decl.markerTag_.empty())
+                continue;
+            if (auto axis = markerAxis(decl, axes))
+                appendRun(result, decl, axis);
+        }
+        return result;
+    }
+
+    /** All readers share one numbering: stored validity rows first, then record-derived markers. */
     Layout const& layout() const
     {
-        std::call_once(
-            prepared,
-            [&]
-            {
-                Layout result;
-                if (stored)
-                    result.size = stored->size();
-                std::map<uint32_t, std::shared_ptr<Axis>> axes;
-                for (auto const& decl : declarations) {
-                    if (decl.markerTag_.empty())
-                        continue;
-                    auto geometries = host->geomOrNull();
-                    auto selected = attr->pointSeriesGeometry();
-                    auto count = geometries ? geometries->mergedSize() : 0;
-                    for (uint32_t g = 0; g < count; ++g) {
-                        if (selected && g != *selected)
-                            continue;
-                        auto& axis = axes[g];
-                        if (!axis)
-                            axis = std::make_shared<Axis>(host, g, nullptr);
-                        if (!axis->geometry_ || !axis->selects(decl, *attr))
-                            continue;
-                        auto reader = std::make_shared<SeriesReader>(axis, attr, decl, schema);
-                        if (decl.position_.kind_ == PointSeries::Position::Kind::TaggedValidity) {
-                            // These anchors already occupy canonical slots. Read records only
-                            // when a caller asks for samples, never append another marker.
-                            result.storedRuns.push_back({axis, std::move(reader), 0, 0});
-                            break;
-                        }
-                        auto n = reader->markerCount();
-                        // [] explicitly covers nothing, whereas no assignment may mean full
-                        // coverage. A NONE slot keeps this distinction visible if markers would
-                        // hide the empty list.
-                        if (n && stored && !result.size) {
-                            result.explicitNone = true;
-                            ++result.size;
-                        }
-                        if (n > std::numeric_limits<uint32_t>::max() - result.size)
-                            throw PointQueryError("Too many point markers on one attribute.");
-                        result.runs.push_back({axis, std::move(reader), result.size, n});
-                        result.size += n;
-                        break;
-                    }
-                }
-                markers = std::move(result);
-            });
+        std::call_once(prepared, [this] { markers = buildLayout(); });
         return markers;
     }
 
@@ -199,13 +206,13 @@ struct AttributeValidityView::State
         return Validity::view(
             axis.geometry_,
             axis.ordinal_,
-            type,
-            offset,
-            vertex,
             tag,
-            decl.geometryName_.has_value(),
-            measure == PointSeries::Measure::Wgs84Planar2D,
-            explicitPosition);
+            {.offsetType = type,
+             .sourceOffset = offset,
+             .sourceVertex = vertex,
+             .namedGeometry = decl.geometryName_.has_value(),
+             .planar = measure == PointSeries::Measure::Wgs84Planar2D,
+             .explicitPosition = explicitPosition});
     }
 
 private:
@@ -253,7 +260,9 @@ PartitionFeatureLayer const& AttributeValidityView::model() const
 
 uint32_t AttributeValidityView::size() const
 {
-    return state_ ? state_->layout().size : (stored_ ? stored_->size() : 0);
+    if (state_)
+        return state_->layout().size;
+    return stored_ ? stored_->size() : 0;
 }
 
 model_ptr<Validity> AttributeValidityView::at(uint32_t i) const

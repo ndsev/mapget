@@ -139,6 +139,10 @@ private:
     mutable std::vector<double> measuredAxis_;
     mutable std::once_flag sequenceBound_;
     mutable model_ptr<AttrPointSequence> sequence_;
+    [[nodiscard]] model_ptr<AttrPointSequence> findSequence() const;
+    [[nodiscard]] std::vector<double> readMeasures() const;
+    [[nodiscard]] std::optional<Axis::Span> assignmentOrigin() const;
+    static void decodePhysical(Sample&, Node const&, simfil::SchemaType const&);
     [[nodiscard]] model_ptr<AttrPointSequence> const& sequence() const;
     [[nodiscard]] std::optional<double> markerStation(uint32_t record) const;
     [[nodiscard]] std::vector<double> const& measures() const;

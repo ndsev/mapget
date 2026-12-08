@@ -293,17 +293,22 @@ public:
     Validity() = delete;
 
 protected:
-    /** The source offset is public; vertex is its location on the selected source axis. */
+    /** A public source offset and its resolved position on the original geometry. A
+     * logical point can carry an authored coordinate rather than lie on the chord. */
+    struct MarkerPlacement
+    {
+        GeometryOffsetType offsetType;
+        double sourceOffset;
+        double sourceVertex;
+        bool namedGeometry;
+        bool planar;
+        std::optional<Point> explicitPosition;
+    };
     static model_ptr<Validity> view(
         model_ptr<Geometry> const& geometry,
         uint32_t ordinal,
-        GeometryOffsetType type,
-        double offset,
-        double vertex,
         simfil::StringId tag,
-        bool named,
-        bool planar,
-        std::optional<Point> const& explicitPosition = std::nullopt);
+        MarkerPlacement const& placement);
     void exposeFields();
 
     /**

@@ -241,7 +241,7 @@ void remapRelationReferences(nlohmann::json& json, std::vector<uint32_t> const& 
 [[nodiscard]] bool containsPropertyReference(nlohmann::json const& json)
 {
     return isPropertyReference(json) ||
-        (json.is_structured() && std::any_of(json.begin(), json.end(), containsPropertyReference));
+        (json.is_structured() && std::ranges::any_of(json, containsPropertyReference));
 }
 
 /** Typed metadata and ignored extension members have no attribute to own a validity token. */
@@ -250,7 +250,7 @@ void rejectValidityReferences(nlohmann::json const& json)
     if (json.is_object() && json.size() == 1 && json.contains("$mapgetValidity"))
         raiseImport("$mapgetValidity is only valid inside an attribute's payload.");
     if (json.is_structured())
-        std::for_each(json.begin(), json.end(), rejectValidityReferences);
+        std::ranges::for_each(json, rejectValidityReferences);
 }
 
 /** A simfil multimap wraps every field, even a singleton array-valued field, in an outer array. */
@@ -296,41 +296,38 @@ void forPropertyValues(bool multimap, nlohmann::json const& value, Fn&& visit)
         return tile.newRelationReference(relation);
     }
 
-    if (containsPropertyReference(json)) {
-        if (json.is_array()) {
-            auto array = tile.newArray(json.size(), true);
-            for (auto const& item : json) {
-                array->append(importGenericNode(tile, item, feature, bindValidity));
-            }
-            return array;
+    if (!containsPropertyReference(json)) {
+        auto node = simfil::json::buildModelNode(json, tile);
+        if (!node) {
+            raiseImport(node.error().message);
         }
-        if (json.is_object()) {
-            bool const multimap = json.contains("_multimap") && json.at("_multimap") == true;
-            auto object = tile.newObject(json.size(), !multimap);
-            for (auto const& [key, value] : json.items()) {
-                if (multimap && key == "_multimap")
-                    continue;
-                forPropertyValues(
-                    multimap,
-                    value,
-                    [&](nlohmann::json const& item)
-                    {
-                        auto result = object->addField(
-                            key,
-                            importGenericNode(tile, item, feature, bindValidity));
-                        if (!result)
-                            raiseImport(result.error().message);
-                    });
-            }
-            return object;
+        return *node;
+    }
+    if (json.is_array()) {
+        auto array = tile.newArray(json.size(), true);
+        for (auto const& item : json) {
+            array->append(importGenericNode(tile, item, feature, bindValidity));
         }
+        return array;
     }
 
-    auto node = simfil::json::buildModelNode(json, tile);
-    if (!node) {
-        raiseImport(node.error().message);
+    bool const multimap = json.contains("_multimap") && json.at("_multimap") == true;
+    auto object = tile.newObject(json.size(), !multimap);
+    for (auto const& [key, value] : json.items()) {
+        if (multimap && key == "_multimap")
+            continue;
+        forPropertyValues(
+            multimap,
+            value,
+            [&object, &key, &tile, &feature, &bindValidity](nlohmann::json const& item)
+            {
+                auto result =
+                    object->addField(key, importGenericNode(tile, item, feature, bindValidity));
+                if (!result)
+                    raiseImport(result.error().message);
+            });
     }
-    return *node;
+    return object;
 }
 
 /** Find either `_sourceData` or the legacy `sourceData` alias on a JSON object. */
@@ -1095,6 +1092,45 @@ mayBeProjectedMarker(nlohmann::json const& entry, std::span<PointSeries const> d
         });
 }
 
+struct AttributeImport
+{
+    GeoJsonImportOptions const& options;
+    AttrPointSequenceRegistry const& sequences;
+    std::vector<DeferredMarkerTail>& tails;
+};
+
+static std::span<nlohmann::json const>
+storedValidityEntries(nlohmann::json const& json, bool multimap, Attribute& attribute)
+{
+    auto it = json.find("validity");
+    if (it == json.end())
+        return {};
+    rejectValidityReferences(*it);
+    if (multimap && (!it->is_array() || it->size() != 1))
+        raiseImport("An attribute multimap must have exactly one validity field.");
+    auto entries = validityEntries(multimap ? it->front() : *it);
+    if (entries.empty())
+        (void)attribute.validity();  // Explicit [] is not omitted applicability.
+    return entries;
+}
+
+static size_t firstProjectedSlot(
+    PartitionFeatureLayer const& tile,
+    model_ptr<Feature> const& hostFeature,
+    std::string_view layerName,
+    std::string_view name,
+    std::span<nlohmann::json const> entries)
+{
+    size_t firstCandidate = entries.size();
+    if (auto schema = tile.layerSchema(); schema && !entries.empty()) {
+        auto declarations = schema->pointSeries(hostFeature->typeId(), layerName, name);
+        while (firstCandidate && mayBeProjectedMarker(entries[firstCandidate - 1], declarations))
+            --firstCandidate;
+    }
+
+    return firstCandidate;
+}
+
 /** Import one occurrence's stored validities before binding its property references.
  * JSON member order is not the dependency order: a reference may precede `validity`. */
 void importAttributeObject(
@@ -1103,32 +1139,17 @@ void importAttributeObject(
     std::string_view layerName,
     model_ptr<Attribute> attribute,
     nlohmann::json const& json,
-    GeoJsonImportOptions const& options,
-    AttrPointSequenceRegistry const& sequences,
-    std::vector<DeferredMarkerTail>& markerTails)
+    AttributeImport const& context)
 {
     if (!json.is_object() || isPropertyReference(json)) {
         raiseImport(fmt::format("Attribute '{}' must be encoded as an object.", attribute->name()));
     }
 
     bool const multimap = json.contains("_multimap") && json.at("_multimap") == true;
-    std::span<nlohmann::json const> entries;
-    if (auto it = json.find("validity"); it != json.end()) {
-        rejectValidityReferences(*it);
-        if (multimap && (!it->is_array() || it->size() != 1))
-            raiseImport("An attribute multimap must have exactly one validity field.");
-        entries = validityEntries(multimap ? it->front() : *it);
-        if (entries.empty())
-            (void)attribute->validity();  // Explicit [] is not omitted applicability.
-    }
+    auto entries = storedValidityEntries(json, multimap, *attribute);
 
-    size_t firstCandidate = entries.size();
-    if (auto schema = tile.layerSchema(); schema && !entries.empty()) {
-        auto declarations =
-            schema->pointSeries(hostFeature->typeId(), layerName, attribute->name());
-        while (firstCandidate && mayBeProjectedMarker(entries[firstCandidate - 1], declarations))
-            --firstCandidate;
-    }
+    auto const firstCandidate =
+        firstProjectedSlot(tile, hostFeature, layerName, attribute->name(), entries);
 
     size_t storedCount = 0;
     auto storeThrough = [&](size_t count)
@@ -1138,8 +1159,8 @@ void importAttributeObject(
                 tile,
                 attribute->validity(),
                 entries.subspan(storedCount, count - storedCount),
-                options,
-                sequences);
+                context.options,
+                context.sequences);
             storedCount = count;
         }
     };
@@ -1180,7 +1201,7 @@ void importAttributeObject(
             });
     }
     if (firstCandidate < entries.size())
-        markerTails.push_back({hostFeature, attribute, layerName, entries, firstCandidate});
+        context.tails.push_back({hostFeature, attribute, layerName, entries, firstCandidate});
 }
 
 /** Import one attribute-layer object, preserving duplicate attribute names and optional instance id
@@ -1190,9 +1211,7 @@ void importAttributeLayerObject(
     model_ptr<Feature> feature,
     std::string const& layerName,
     nlohmann::json const& layerJson,
-    GeoJsonImportOptions const& options,
-    AttrPointSequenceRegistry const& sequences,
-    std::vector<DeferredMarkerTail>& markerTails)
+    AttributeImport const& context)
 {
     if (!layerJson.is_object()) {
         raiseImport(fmt::format("Attribute layer '{}' must be a JSON object.", layerName));
@@ -1219,15 +1238,7 @@ void importAttributeLayerObject(
         auto importOneAttribute = [&](nlohmann::json const& attributeJson)
         {
             auto attribute = attrLayer->newAttribute(attrName);
-            importAttributeObject(
-                tile,
-                feature,
-                layerName,
-                attribute,
-                attributeJson,
-                options,
-                sequences,
-                markerTails);
+            importAttributeObject(tile, feature, layerName, attribute, attributeJson, context);
         };
 
         if (attrValue.is_array()) {
@@ -1241,6 +1252,41 @@ void importAttributeLayerObject(
     }
 }
 
+static void importProperty(
+    PartitionFeatureLayer& tile,
+    model_ptr<Feature> feature,
+    std::string const& key,
+    nlohmann::json const& value,
+    AttributeImport const& context)
+{
+    if (!context.options.strict_ && context.options.objectPropertiesAsAttributeLayers_ &&
+        value.is_object() && !isPropertyReference(value))
+    {
+        // Best-effort mode may reinterpret nested objects as attribute layers for plain
+        // GeoJSON.
+        auto attrLayer = feature->attributeLayers()->newLayer(key);
+        for (auto const& [attrName, attrValue] : value.items()) {
+            auto attribute = attrLayer->newAttribute(attrName);
+            if (attrValue.is_object()) {
+                importAttributeObject(tile, feature, key, attribute, attrValue, context);
+            }
+            else {
+                auto result =
+                    attribute->addField(attrName, importGenericNode(tile, attrValue, feature));
+                if (!result) {
+                    raiseImport(result.error().message);
+                }
+            }
+        }
+        return;
+    }
+
+    auto result = feature->attributes()->addField(key, importGenericNode(tile, value, feature));
+    if (!result) {
+        raiseImport(result.error().message);
+    }
+}
+
 /** Import feature properties and map attribute-layer payloads into their model containers. */
 void importProperties(
     PartitionFeatureLayer& tile,
@@ -1250,6 +1296,7 @@ void importProperties(
     AttrPointSequenceRegistry const& sequences,
     std::vector<DeferredMarkerTail>& markerTails)
 {
+    AttributeImport const context{options, sequences, markerTails};
     if (!propertiesJson.is_object() || isPropertyReference(propertiesJson)) {
         raiseImport("Feature properties must be encoded as an object.");
     }
@@ -1264,25 +1311,11 @@ void importProperties(
             }
             if (layerValue.is_array()) {
                 for (auto const& layerElement : layerValue) {
-                    importAttributeLayerObject(
-                        tile,
-                        feature,
-                        layerName,
-                        layerElement,
-                        options,
-                        sequences,
-                        markerTails);
+                    importAttributeLayerObject(tile, feature, layerName, layerElement, context);
                 }
             }
             else {
-                importAttributeLayerObject(
-                    tile,
-                    feature,
-                    layerName,
-                    layerValue,
-                    options,
-                    sequences,
-                    markerTails);
+                importAttributeLayerObject(tile, feature, layerName, layerValue, context);
             }
         }
     }
@@ -1298,44 +1331,7 @@ void importProperties(
             multimap,
             field,
             [&](nlohmann::json const& value)
-            {
-                if (!options.strict_ && options.objectPropertiesAsAttributeLayers_ &&
-                    value.is_object() && !isPropertyReference(value))
-                {
-                    // Best-effort mode may reinterpret nested objects as attribute layers for plain
-                    // GeoJSON.
-                    auto attrLayer = feature->attributeLayers()->newLayer(key);
-                    for (auto const& [attrName, attrValue] : value.items()) {
-                        auto attribute = attrLayer->newAttribute(attrName);
-                        if (attrValue.is_object()) {
-                            importAttributeObject(
-                                tile,
-                                feature,
-                                key,
-                                attribute,
-                                attrValue,
-                                options,
-                                sequences,
-                                markerTails);
-                        }
-                        else {
-                            auto result = attribute->addField(
-                                attrName,
-                                importGenericNode(tile, attrValue, feature));
-                            if (!result) {
-                                raiseImport(result.error().message);
-                            }
-                        }
-                    }
-                    return;
-                }
-
-                auto result =
-                    feature->attributes()->addField(key, importGenericNode(tile, value, feature));
-                if (!result) {
-                    raiseImport(result.error().message);
-                }
-            });
+            { importProperty(tile, feature, key, value, context); });
     }
 }
 

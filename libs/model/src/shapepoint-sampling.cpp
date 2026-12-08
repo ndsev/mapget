@@ -44,6 +44,71 @@ SeriesReader::valueType(Index const& idx, uint32_t ordinal, PointSeries::Field c
     return descend(element ? element : type.itemType(), field.path_);
 }
 
+static std::string specialStatus(simfil::SchemaType const& type, point_schema::Bound const& code)
+{
+    std::string status;
+    type.forEachNamedValue(
+        [&status, &code](auto const& named)
+        {
+            if (named.role != simfil::SchemaType::NamedValue::Role::Special)
+                return;
+            auto matches = [&code](auto const& namedCode)
+            {
+                using T = std::decay_t<decltype(namedCode)>;
+                if constexpr (std::is_arithmetic_v<T> && !std::is_same_v<T, bool>)
+                    return !point_schema::less(code, namedCode) &&
+                        !point_schema::less(namedCode, code);
+                return false;
+            };
+            if (named.rawValue ?
+                    std::visit(matches, *named.rawValue) :
+                    std::visit(matches, named.value))
+                status = named.name;
+        });
+    return status;
+}
+
+void SeriesReader::decodePhysical(Sample& s, Node const& raw, simfil::SchemaType const& type)
+{
+    auto domain = type ? type.numericDomain() : std::nullopt;
+    if (domain && s.unit.empty())
+        s.unit = domain->unit;
+    auto physical = number(raw);
+    auto encoded = integer(raw);
+    point_schema::Bound code = encoded ?
+        point_schema::Bound(*encoded) :
+        point_schema::Bound(physical.value_or(0.));
+    // A named ordinary constant is still a measurement. A sentinel is not.
+    if (type && physical) {
+        s.status = specialStatus(type, code);
+        if (!s.status.empty())
+            return;
+    }
+    if (domain && physical) {
+        auto const& ordinary = domain->ordinaryRanges;
+        if (!ordinary.empty() &&
+            std::ranges::none_of(
+                ordinary,
+                [&code](auto const& range) {
+                    return !point_schema::less(code, range.min) &&
+                        !point_schema::less(range.max, code);
+                }))
+        {
+            s.status = "outside ordinary range";
+            return;
+        }
+        if (domain->scale != 1. || domain->offset != 0.) {
+            auto decoded = *physical * domain->scale + domain->offset;
+            if (!std::isfinite(decoded))
+                throw PointQueryError("Non-finite physical measurement.");
+            s.value = Context::scalar(decoded);
+            return;
+        }
+    }
+    s.value = raw;
+    return;
+}
+
 SeriesReader::Sample SeriesReader::decode(
     uint32_t ordinal,
     PointSeries::Field const& field,
@@ -61,62 +126,12 @@ SeriesReader::Sample SeriesReader::decode(
         return s;
     // Even an explicit portable codec can inherit the unit of its typed source.
     auto type = valueType(index_, ordinal, field);
-    auto domain = type ? type.numericDomain() : std::nullopt;
-    if (domain && s.unit.empty())
-        s.unit = domain->unit;
     if (field.codec_.empty()) {
-        auto physical = number(raw);
-        auto encoded = integer(raw);
-        point_schema::Bound code = encoded ?
-            point_schema::Bound(*encoded) :
-            point_schema::Bound(physical.value_or(0.));
-        // A named ordinary constant is still a measurement. A sentinel is not.
-        if (type && physical) {
-            type.forEachNamedValue(
-                [&](auto const& named)
-                {
-                    if (named.role != simfil::SchemaType::NamedValue::Role::Special)
-                        return;
-                    auto matches = [&](auto const& namedCode)
-                    {
-                        using T = std::decay_t<decltype(namedCode)>;
-                        if constexpr (std::is_arithmetic_v<T> && !std::is_same_v<T, bool>)
-                            return !point_schema::less(code, namedCode) &&
-                                !point_schema::less(namedCode, code);
-                        return false;
-                    };
-                    if (named.rawValue ?
-                            std::visit(matches, *named.rawValue) :
-                            std::visit(matches, named.value))
-                        s.status = named.name;
-                });
-            if (!s.status.empty())
-                return s;
-        }
-        if (domain && physical) {
-            auto const& ordinary = domain->ordinaryRanges;
-            if (!ordinary.empty() &&
-                std::ranges::none_of(
-                    ordinary,
-                    [&code](auto const& range) {
-                        return !point_schema::less(code, range.min) &&
-                            !point_schema::less(range.max, code);
-                    }))
-            {
-                s.status = "outside ordinary range";
-                return s;
-            }
-            if (domain->scale != 1. || domain->offset != 0.) {
-                auto decoded = *physical * domain->scale + domain->offset;
-                if (!std::isfinite(decoded))
-                    throw PointQueryError("Non-finite physical measurement.");
-                s.value = Context::scalar(decoded);
-                return s;
-            }
-        }
-        s.value = raw;
+        decodePhysical(s, raw, type);
         return s;
     }
+    if (auto domain = type ? type.numericDomain() : std::nullopt; domain && s.unit.empty())
+        s.unit = domain->unit;
     auto codec = schema_->pointCodec(field.codec_);
     if (!codec)
         throw PointQueryError("Unknown point-series codec " + field.codec_);
@@ -521,6 +536,31 @@ std::span<uint32_t const> SeriesReader::storedMarkerOrdinals() const
     return index_.storedMarkerOrdinals;
 }
 
+std::optional<Axis::Span> SeriesReader::assignmentOrigin() const
+{
+    Axis::Span const whole{0, axis_->last()};
+    if (!decl_.position_.fromAssignmentStart_)
+        return whole;
+    auto validities = occurrence_->validityOrNull();
+    std::optional<Axis::Span> match;
+    bool hasAssignment = validities && !validities->size();
+    for (uint32_t j = 0; validities && j < validities->size(); ++j) {
+        auto v = occurrence_->model().resolve<Validity>(*validities->at(j));
+        if (v->tag())
+            continue;
+        hasAssignment = true;
+        auto span = axis_->coverage(*v, decl_.assignmentMeasure_.value_or(decl_.measure_), true);
+        if (!span)
+            continue;
+        if (match && *match != *span)
+            throw PointQueryError("Marker has more than one assignment origin.");
+        match = span;
+    }
+    if (match || hasAssignment || !decl_.omittedValidityCovers_)
+        return match;
+    return whole;
+}
+
 std::optional<double> SeriesReader::markerStation(uint32_t i) const
 {
     if (decl_.position_.kind_ == Kind::TaggedValidity)
@@ -531,31 +571,11 @@ std::optional<double> SeriesReader::markerStation(uint32_t i) const
     auto kind = decl_.position_.kind_;
     auto station = this->station(index_, i, decl_.position_.field_);
     if (decl_.position_.fromAssignmentStart_ || decl_.position_.reverse_) {
-        Axis::Span origin{0, axis_->last()};
-        if (decl_.position_.fromAssignmentStart_) {
-            auto validities = occurrence_->validityOrNull();
-            std::optional<Axis::Span> match;
-            bool hasAssignment = validities && !validities->size();
-            for (uint32_t j = 0; validities && j < validities->size(); ++j) {
-                auto v = occurrence_->model().resolve<Validity>(*validities->at(j));
-                if (v->tag())
-                    continue;
-                hasAssignment = true;
-                auto span =
-                    axis_->coverage(*v, decl_.assignmentMeasure_.value_or(decl_.measure_), true);
-                if (!span)
-                    continue;
-                if (match && *match != *span)
-                    throw PointQueryError("Marker has more than one assignment origin.");
-                match = span;
-            }
-            if (match)
-                origin = *match;
-            else if (hasAssignment || !decl_.omittedValidityCovers_)
-                return {};
-        }
-        auto a = axisValue(origin.first, kind);
-        auto b = axisValue(origin.second, kind);
+        auto origin = assignmentOrigin();
+        if (!origin)
+            return {};
+        auto a = axisValue(origin->first, kind);
+        auto b = axisValue(origin->second, kind);
         if (kind == Kind::Fraction && decl_.position_.fromAssignmentStart_)
             station *= b - a;
         if (decl_.position_.fromAssignmentStart_)

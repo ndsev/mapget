@@ -74,63 +74,74 @@ public:
     // Read stored assignments here. The public validity view also exposes record
     // positions, which can lie outside an assignment (e.g. DrivePath speed anchors).
     // Keep a failed binding local so sibling fields or layers can still be inspected.
-    void prepare()
+    void bind(PointSeries const* contract, std::vector<Bound>& output) const
     {
-        std::call_once(
-            prepared,
-            [&]
+        auto validities = attr->validityOrNull();
+        if (validities && !validities->size())
+            return;
+        if (contract && !axis->selects(*contract, *attr))
+            return;
+        Bound bound;
+        auto measure = PointSeries::Measure::GeographicMetres;
+        if (contract) {
+            measure = contract->assignmentMeasure_.value_or(contract->measure_);
+            bound.reader = std::make_shared<SeriesReader>(axis, attr, *contract, schema);
+        }
+        bool hasAssignment = false;
+        for (uint32_t i = 0; validities && i < validities->size(); ++i) {
+            if (!(i % 128))
+                axis->check();
+            auto v = attr->model().resolve<Validity>(*validities->at(i));
+            if (v->tag())
+                continue;  // A value annotation never extends assignment coverage.
+            hasAssignment = true;
+            if (auto span = axis->coverage(*v, measure, contract != nullptr))
+                bound.assignments.emplace_back(i, *span);
+        }
+        // The explicitly empty collection returned above. A nonempty list of
+        // annotations alone has no assignment of its own.
+        bound.unrestricted = !hasAssignment && contract && contract->omittedValidityCovers_;
+        if (bound.unrestricted || !bound.assignments.empty())
+            output.push_back(std::move(bound));
+    }
+
+    void collectBindings()
+    {
+        std::vector<Bound> next;
+        std::vector<BindingError> errors;
+        if (contracts.empty())
+            bind(nullptr, next);
+        for (auto const& contract : contracts) {
+            try {
+                bind(&contract, next);
+            }
+            catch (Axis::Cancelled const&) {
+                throw;
+            }
+            catch (PointQueryError const& error) {
+                errors.emplace_back(&contract, error);
+            }
+        }
+        applicable = std::move(next);
+        bindingErrors = std::move(errors);
+    }
+
+    void prepare() { std::call_once(prepared, &Occurrence::collectBindings, this); }
+
+    bool
+    hasSelectedField(Geometry const& geometry, ShapePointView::FieldSelector const& select) const
+    {
+        return std::ranges::any_of(
+            contracts,
+            [this, &geometry, &select](PointSeries const& series)
             {
-                std::vector<Bound> next;
-                std::vector<BindingError> errors;
-                auto bind = [&](PointSeries const* contract)
-                {
-                    auto validities = attr->validityOrNull();
-                    if (validities && !validities->size())
-                        return;
-                    if (contract && !axis->selects(*contract, *attr))
-                        return;
-                    Bound bound;
-                    auto measure = PointSeries::Measure::GeographicMetres;
-                    if (contract) {
-                        measure = contract->assignmentMeasure_.value_or(contract->measure_);
-                        bound.reader =
-                            std::make_shared<SeriesReader>(axis, attr, *contract, schema);
-                    }
-                    bool hasAssignment = false;
-                    for (uint32_t i = 0; validities && i < validities->size(); ++i) {
-                        if (!(i % 128))
-                            axis->check();
-                        auto v = attr->model().resolve<Validity>(*validities->at(i));
-                        if (v->tag())
-                            continue;  // A value annotation never extends assignment coverage.
-                        hasAssignment = true;
-                        if (auto span = axis->coverage(*v, measure, contract != nullptr))
-                            bound.assignments.emplace_back(i, *span);
-                    }
-                    // The explicitly empty collection returned above. A nonempty list of
-                    // annotations alone has no assignment of its own.
-                    bound.unrestricted = !hasAssignment && contract &&
-                        contract->omittedValidityCovers_;
-                    if (bound.unrestricted || !bound.assignments.empty())
-                        next.push_back(std::move(bound));
-                };
-                if (contracts.empty())
-                    bind(nullptr);
-                else {
-                    for (auto const& contract : contracts) {
-                        try {
-                            bind(&contract);
-                        }
-                        catch (Axis::Cancelled const&) {
-                            throw;
-                        }
-                        catch (PointQueryError const& error) {
-                            errors.emplace_back(&contract, error);
-                        }
-                    }
-                }
-                applicable = std::move(next);
-                bindingErrors = std::move(errors);
+                if (series.geometryType_ != geometry.geomType() ||
+                    (series.geometryName_ && series.geometryName_ != geometry.name()))
+                    return false;
+                return std::ranges::any_of(
+                    series.fields_,
+                    [this, &select](auto const& field)
+                    { return !select || select(layer, attr->name(), field.name_); });
             });
     }
 
@@ -148,6 +159,36 @@ public:
             ShapePointView::SampleError const& onError = {})
         {
             occurrence_->prepare();
+            reportBindingErrors(select, onError);
+            for (auto const& bound : occurrence_->applicable)
+                addCoveringBindings(bound);
+            std::ranges::sort(validities_);
+            validities_.erase(std::ranges::unique(validities_).begin(), validities_.end());
+            return covered_;
+        }
+
+        bool matchesOrReport(
+            ShapePointView::FieldSelector const& select,
+            ShapePointView::SampleError const& onError)
+        {
+            try {
+                return match(select, onError);
+            }
+            catch (Axis::Cancelled const&) {
+                throw;
+            }
+            catch (PointQueryError const& error) {
+                if (!onError)
+                    throw;
+                onError(occurrence_->layer, occurrence_->attr->name(), {}, error);
+                return false;
+            }
+        }
+
+        void reportBindingErrors(
+            ShapePointView::FieldSelector const& select,
+            ShapePointView::SampleError const& onError) const
+        {
             for (auto const& failure : occurrence_->bindingErrors) {
                 for (auto const& field : failure.declaration->fields_) {
                     if (select &&
@@ -162,41 +203,67 @@ public:
                         failure.error);
                 }
             }
-            for (auto const& bound : occurrence_->applicable) {
-                std::vector<Span> spans;
-                if (bound.unrestricted)
-                    spans.emplace_back(0, occurrence_->axis->last());
-                for (auto const& [i, span] : bound.assignments) {
-                    if ((point_ >= span.first || Axis::near(point_, span.first)) &&
-                        (point_ <= span.second || Axis::near(point_, span.second)))
-                    {
-                        spans.push_back(span);
-                        validities_.push_back(i);
-                    }
-                }
-                if (spans.empty())
-                    continue;
-                // Distinct validity rows can denote exactly the same local origin.
-                // Preserve both backlinks without making the origin ambiguous.
-                if (spans.size() > 1) {
-                    std::ranges::sort(spans);
-                    spans.erase(std::unique(spans.begin(), spans.end()), spans.end());
-                }
-                covered_ = true;
-                if (!bound.reader)
-                    continue;
-                for (auto const& field : bound.reader->declaration().fields_) {
-                    auto id = strings_->get(field.name_);
-                    if (!id)
-                        throw PointQueryError(
-                            "Decoded point field missing from the input dictionary.");
-                    projections_[id].bindings.push_back({bound.reader, &field, spans});
+        }
+
+        void addCoveringBindings(Bound const& bound)
+        {
+            std::vector<Span> spans;
+            if (bound.unrestricted)
+                spans.emplace_back(0, occurrence_->axis->last());
+            for (auto const& [i, span] : bound.assignments) {
+                if ((point_ >= span.first || Axis::near(point_, span.first)) &&
+                    (point_ <= span.second || Axis::near(point_, span.second)))
+                {
+                    spans.push_back(span);
+                    validities_.push_back(i);
                 }
             }
-            std::ranges::sort(validities_);
-            validities_
-                .erase(std::unique(validities_.begin(), validities_.end()), validities_.end());
-            return covered_;
+            if (spans.empty())
+                return;
+            // Distinct validity rows can denote exactly the same local origin.
+            // Preserve both backlinks without making the origin ambiguous.
+            if (spans.size() > 1) {
+                std::ranges::sort(spans);
+                spans.erase(std::ranges::unique(spans).begin(), spans.end());
+            }
+            covered_ = true;
+            if (!bound.reader)
+                return;
+            for (auto const& field : bound.reader->declaration().fields_) {
+                auto id = strings_->get(field.name_);
+                if (!id)
+                    throw PointQueryError("Decoded point field missing from the input dictionary.");
+                projections_[id].bindings.push_back({bound.reader, &field, spans});
+            }
+        }
+
+        // Raw carriers remain available to explicit lookups; wildcard traversal should expose
+        // the decoded outputs rather than report every physical record again at every vertex.
+        bool isRawCarrier(std::string_view key) const
+        {
+            if (occurrence_->contracts.empty())
+                return false;
+            if (key == "attributeValue")
+                return true;
+            auto startsAt = [key](PointSeries::Path const& path)
+            {
+                return !path.empty() && key == path.front();
+            };
+            return std::ranges::any_of(
+                occurrence_->contracts,
+                [&startsAt](PointSeries const& decl)
+                {
+                    if (startsAt(decl.records_) || startsAt(decl.branches_) ||
+                        startsAt(decl.position_.vertexMeasures_))
+                        return true;
+                    if (!decl.parallel_ || !decl.records_.empty())
+                        return false;
+                    return startsAt(decl.position_.field_) || startsAt(decl.position_.end_) ||
+                        startsAt(decl.position_.bits_) || startsAt(decl.alternative_) ||
+                        std::ranges::any_of(
+                               decl.fields_,
+                               [&startsAt](auto const& field) { return startsAt(field.path_); });
+                });
         }
         Node node()
         {
@@ -237,28 +304,8 @@ public:
                     if (!id || projections_.contains(id) || key.starts_with("_mapgetPointSeries") ||
                         key == "_sourceData")
                         return true;
-                    if (!occurrence_->contracts.empty()) {
-                        if (key == "attributeValue")
-                            return true;
-                        auto carrier = [&](PointSeries::Path const& path)
-                        {
-                            return !path.empty() && key == path.front();
-                        };
-                        for (auto const& decl : occurrence_->contracts) {
-                            if (carrier(decl.records_) || carrier(decl.branches_) ||
-                                carrier(decl.position_.vertexMeasures_))
-                                return true;
-                            if (decl.parallel_ && decl.records_.empty()) {
-                                if (carrier(decl.position_.field_) ||
-                                    carrier(decl.position_.end_) || carrier(decl.position_.bits_) ||
-                                    carrier(decl.alternative_))
-                                    return true;
-                                for (auto const& field : decl.fields_)
-                                    if (carrier(field.path_))
-                                        return true;
-                            }
-                        }
-                    }
+                    if (isRawCarrier(key))
+                        return true;
                     fields.emplace_back(id, [value] { return value; });
                     return true;
                 });
@@ -462,58 +509,66 @@ struct ShapePointRange::State : public std::enable_shared_from_this<State>
     using Occurrences = std::vector<std::shared_ptr<Occurrence>>;
     Occurrences all;
     std::map<std::pair<Id, Id>, Occurrences> named;
-    void prepare()
+    std::shared_ptr<Occurrence> makeOccurrence(
+        model_ptr<Attribute> const& attr,
+        std::string_view layerName,
+        std::optional<uint64_t> layerId,
+        uint32_t index,
+        LayerSchema::Ptr const& schema) const
     {
-        std::call_once(
-            initialized,
-            [&]
-            {
-                auto layers = axis->host_->attributeLayersOrNull();
-                if (!layers)
-                    return;
-                auto schema = axis->host_->model().layerSchema();
-                Occurrences next;
-                decltype(named) indexes;
-                layers->forEachLayer(
-                    [&](std::string_view layerName, auto const& layer)
-                    {
-                        auto layerId = strings->get(layerName);
-                        return layer->forEachAttribute(
-                            [&](auto const& attr)
-                            {
-                                if (!(next.size() % 128))
-                                    axis->check();
-                                auto attrId = strings->get(attr->name());
-                                auto use = std::make_shared<Occurrence>();
-                                use->axis = axis;
-                                use->attr = attr;
-                                use->layer = layerName;
-                                use->layerId = layer->id();
-                                use->index = static_cast<uint32_t>(next.size());
-                                use->schema = schema;
-                                use->queryType =
-                                    queryType.field("$attributes")
-                                        .type()
-                                        .field(layerName)
-                                        .type()
-                                        .field(attr->name())
-                                        .type()
-                                        .itemType();
-                                if (schema)
-                                    use->contracts = schema->pointSeries(
-                                        axis->host_->typeId(),
-                                        layerName,
-                                        attr->name());
-                                next.push_back(use);
-                                indexes[{layerId, attrId}].push_back(std::move(use));
-                                return true;
-                            });
-                    });
-                all = std::move(next);
-                named = std::move(indexes);
-                ++axis->inventories;
-            });
+        auto use = std::make_shared<Occurrence>();
+        use->axis = axis;
+        use->attr = attr;
+        use->layer = layerName;
+        use->layerId = layerId;
+        use->index = index;
+        use->schema = schema;
+        use->queryType =
+            queryType.field("$attributes")
+                .type()
+                .field(layerName)
+                .type()
+                .field(attr->name())
+                .type()
+                .itemType();
+        if (schema)
+            use->contracts = schema->pointSeries(axis->host_->typeId(), layerName, attr->name());
+        return use;
     }
+    void inventory()
+    {
+        auto layers = axis->host_->attributeLayersOrNull();
+        if (!layers)
+            return;
+        auto schema = axis->host_->model().layerSchema();
+        Occurrences next;
+        decltype(named) indexes;
+        layers->forEachLayer(
+            [this, &next, &indexes, &schema](std::string_view layerName, auto const& layer)
+            {
+                auto layerKey = strings->get(layerName);
+                return layer->forEachAttribute(
+                    [this, layerKey, layerName, &layer, &schema, &next, &indexes](auto const& attr)
+                    {
+                        if (!(next.size() % 128))
+                            axis->check();
+                        auto use = makeOccurrence(
+                            attr,
+                            layerName,
+                            layer->id(),
+                            static_cast<uint32_t>(next.size()),
+                            schema);
+                        next.push_back(use);
+                        indexes[{layerKey, strings->get(attr->name())}].push_back(std::move(use));
+                        return true;
+                    });
+            });
+        all = std::move(next);
+        named = std::move(indexes);
+        ++axis->inventories;
+    }
+
+    void prepare() { std::call_once(initialized, &State::inventory, this); }
 
     Node attributes(uint32_t point, Id layer = 0, Id name = 0)
     {
@@ -621,6 +676,29 @@ std::optional<ShapePointView> ShapePointRange::at(uint32_t point) const
         return {};
     return ShapePointView(state_, point);
 }
+static auto sampleLookup(
+    std::shared_ptr<Occurrence> const& use,
+    Node const& occurrence,
+    Node const& candidate,
+    ShapePointSampleLocator const& locator)
+{
+    return [use, occurrence, candidate, locator](Id key) -> Node
+    {
+        switch (key) {
+        case StringPool::OverlaySampleStr: return candidate;
+        case StringPool::OverlayAttributeStr: return occurrence;
+        case StringPool::OverlayNameStr: return Context::scalar(std::string(use->attr->name()));
+        case StringPool::OverlayLayerStr: return Context::scalar(use->layer);
+        case StringPool::OverlayAttributeIndexStr:
+            return Context::scalar(int64_t(locator.attributeIndex_));
+        case StringPool::OverlayFieldNameStr: return Context::scalar(locator.fieldName_);
+        case StringPool::OverlayCandidateIndexStr:
+            return Context::scalar(int64_t(locator.candidateIndex_));
+        default: return {};
+        }
+    };
+}
+
 bool ShapePointView::forEachSample(
     SampleCallback const& callback,
     FieldSelector const& select,
@@ -631,35 +709,11 @@ try {
     state_->rootType();
     state_->prepare();
     for (auto const& use : state_->all) {
-        bool selected = false;
-        for (auto const& series : use->contracts) {
-            if (series.geometryType_ != state_->axis->geometry_->geomType() ||
-                (series.geometryName_ && series.geometryName_ != state_->axis->geometry_->name()))
-                continue;
-            for (auto const& field : series.fields_)
-                if (!select || select(use->layer, use->attr->name(), field.name_)) {
-                    selected = true;
-                    break;
-                }
-            if (selected)
-                break;
-        }
-        if (!selected)
+        if (!use->hasSelectedField(*state_->axis->geometry_, select))
             continue;
         auto vertex = std::make_shared<Occurrence::Vertex>(use, index_);
-        try {
-            if (!vertex->match(select, onError))
-                continue;
-        }
-        catch (Axis::Cancelled const&) {
-            throw;
-        }
-        catch (PointQueryError const& error) {
-            if (!onError)
-                throw;
-            onError(use->layer, use->attr->name(), {}, error);
+        if (!vertex->matchesOrReport(select, onError))
             continue;
-        }
         Id previousField = simfil::StringPool::Empty;
         simfil::SchemaType type;
         auto visit = [&](Id id, Node const& occurrence, Node const& candidate, uint32_t ordinal)
@@ -676,25 +730,7 @@ try {
                 }
                 // Value::withSchemaType cannot retype an object. Bind the real point
                 // node to the exact site's root and expose the additional keys by name only.
-                context = pointContext(
-                    type,
-                    [use, occurrence, candidate, locator](Id key) -> Node
-                    {
-                        switch (key) {
-                        case StringPool::OverlaySampleStr: return candidate;
-                        case StringPool::OverlayAttributeStr: return occurrence;
-                        case StringPool::OverlayNameStr:
-                            return Context::scalar(std::string(use->attr->name()));
-                        case StringPool::OverlayLayerStr: return Context::scalar(use->layer);
-                        case StringPool::OverlayAttributeIndexStr:
-                            return Context::scalar(int64_t(locator.attributeIndex_));
-                        case StringPool::OverlayFieldNameStr:
-                            return Context::scalar(locator.fieldName_);
-                        case StringPool::OverlayCandidateIndexStr:
-                            return Context::scalar(int64_t(locator.candidateIndex_));
-                        default: return {};
-                        }
-                    });
+                context = pointContext(type, sampleLookup(use, occurrence, candidate, locator));
             }
             return callback(Sample{std::move(locator), occurrence, candidate, std::move(context)});
         };

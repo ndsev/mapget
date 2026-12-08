@@ -76,8 +76,9 @@ struct Context::Node final : simfil::MandatoryDerivedModelNodeBase<Context>
         if (i < 0 || static_cast<uint64_t>(i) >= size())
             return {};
         auto result = model().at_ ? model().at_(i) : model().fields_[i].second();
-        return result ? child(result, model().size_ ? std::nullopt : std::optional{keyAt(i)}) :
-                        Context::scalar(std::monostate{});
+        if (!result)
+            return Context::scalar(std::monostate{});
+        return child(result, model().size_ ? std::nullopt : std::optional{keyAt(i)});
     }
     catch (PointQueryError const&) {
         if (!PointQueryError::Capture::recordCurrent())

@@ -21,8 +21,7 @@ int compareReal(I integer, double real)
         return -1;
     if (real < (std::is_signed_v<I> ? -limit : 0.))
         return 1;
-    auto truncated = static_cast<I>(real);
-    if (integer != truncated)
+    if (auto truncated = static_cast<I>(real); integer != truncated)
         return integer < truncated ? -1 : 1;
     // The integer equals the truncated real; its fractional part decides the order.
     if (std::trunc(real) == real)

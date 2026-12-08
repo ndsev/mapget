@@ -634,19 +634,21 @@ Validity::Validity(
 model_ptr<Validity> Validity::view(
     model_ptr<Geometry> const& geometry,
     uint32_t ordinal,
-    GeometryOffsetType type,
-    double offset,
-    double vertex,
     simfil::StringId tag,
-    bool named,
-    bool planar,
-    std::optional<Point> const& explicitPosition)
+    MarkerPlacement const& placement)
 {
-    MarkerPosition position{offset, vertex, geometry->addr(), tag, type, named, planar};
+    MarkerPosition position{
+        placement.sourceOffset,
+        placement.sourceVertex,
+        geometry->addr(),
+        tag,
+        placement.offsetType,
+        placement.namedGeometry,
+        placement.planar};
     simfil::ByteArray payload{
         std::string_view{reinterpret_cast<char const*>(&position), sizeof(position)}};
-    if (explicitPosition) {
-        MarkerCoordinates xyz{explicitPosition->x, explicitPosition->y, explicitPosition->z};
+    if (auto const& point = placement.explicitPosition) {
+        MarkerCoordinates xyz{point->x, point->y, point->z};
         payload.bytes.append(reinterpret_cast<char const*>(xyz.data()), sizeof(xyz));
     }
     auto node = ModelNode::Ptr::make(

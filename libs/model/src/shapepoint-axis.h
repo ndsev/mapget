@@ -13,6 +13,9 @@ namespace mapget::shape
 
 class RecordIndexes;
 
+/** Logical anchors may be stored as one index or as an index range. */
+[[nodiscard]] model_ptr<AttrPointSequence> logicalSequence(Validity const&);
+
 /** Stations use the producer's measure. Fractional vertex ordinals are used only to
  * compare assignments on the SAME selected geometry; XY is never its identity. */
 class Axis
@@ -73,6 +76,13 @@ private:
     mutable uint32_t sameTypeAndName_ = 0;
     mutable bool fallback_ = false;
     void inventoryGeometries() const;
+    void collectGeometryInventory() const;
+    void
+    selectByValidity(PointSeries const&, Validity const&, std::optional<uint32_t>& chosen) const;
+    [[nodiscard]] std::vector<double>
+    logicalLengths(AttrPointSequence const&, PointSeries::Measure) const;
+    [[nodiscard]] std::optional<double>
+        offsetVertex(Validity::GeometryOffsetType, Point, PointSeries::Measure) const;
     [[nodiscard]] std::vector<double> const& lengths(PointSeries::Measure) const;
     [[nodiscard]] std::optional<double> project(Point p) const;
 };
