@@ -17,6 +17,8 @@ struct AttributeValidityView::State
 {
     using Node = simfil::ModelNode::Ptr;
 
+    // One point-series declaration on one host geometry. For derived markers, first
+    // and count reserve public row numbers. The reader keeps the original record order.
     struct Run
     {
         std::shared_ptr<Axis> axis;
@@ -55,7 +57,10 @@ struct AttributeValidityView::State
             return nullptr;
         }
 
-        /** Translate the public validity ordinal into a raw record ordinal, not a coordinate. */
+        /** Find the record behind an inspector or filter row. Derived markers occupy a
+         * consecutive suffix, so row first + N reads record N. Stored markers can be
+         * interleaved with assignments or other tags. Their public indices stay in place,
+         * and the Nth matching index reads record N. An assignment has no record here. */
         std::pair<Run const*, uint32_t> source(uint32_t index) const
         {
             if (auto run = find(index))
@@ -91,6 +96,9 @@ struct AttributeValidityView::State
     mutable std::once_flag prepared;
     mutable Layout markers;
 
+    /** Build the row numbering shared by size(), at() and markerSamples(). Only the
+     * schema declarations for this attribute attachment can contribute rows. Keep
+     * the readers and axes so selecting another row reuses the same host geometry. */
     Layout const& layout() const
     {
         std::call_once(
@@ -188,6 +196,8 @@ struct AttributeValidityView::State
         auto tag = attr->model().strings()->get(decl.markerTag_);
         if (!tag)
             throw PointQueryError("Missing measurement tag in the tile dictionary.");
+        // The returned Validity retains this geometry and resolved position. It can be
+        // drawn through computeGeometry() without adding a point or validity to the tile.
         return Validity::view(
             axis.geometry_,
             axis.ordinal_,

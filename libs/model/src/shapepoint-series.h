@@ -83,6 +83,9 @@ public:
         std::string unit;
         std::vector<std::pair<uint32_t, double>> contributors;
     };
+    /** Read a field at an original vertex already covered by the caller's assignment
+     * spans. Linear sampling can combine two records into one reading. Their ordinals
+     * and weights are carried into explain() so inspection can open either source. */
     [[nodiscard]] std::vector<Sample>
     samples(uint32_t vertex, PointSeries::Field const& field, std::span<Axis::Span const> spans)
         const;
@@ -97,6 +100,9 @@ public:
 
     [[nodiscard]] std::optional<std::pair<Validity::GeometryOffsetType, double>>
     marker(uint32_t i) const;
+
+    /** Decode one source record for the attribute's marker row, including its raw path.
+     * The record can be inspected even when the assignment covers no original vertices. */
     [[nodiscard]] Node markerSample(uint32_t record, PointSeries::Field const& field) const;
     /** An inserted logical point has its own authored coordinates, not the chord midpoint. */
     [[nodiscard]] std::optional<Point> logicalMarkerPosition(uint32_t record) const;

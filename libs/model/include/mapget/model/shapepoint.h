@@ -15,7 +15,9 @@ namespace mapget
 class Feature;
 class Geometry;
 class ShapePointView;
-/** Stable within one original vertex of the identified source snapshot. */
+/** Identifies one displayed reading within the picked feature, geometry and original
+ * vertex of a source snapshot. candidateIndex_ counts readings of fieldName_ on that
+ * attribute occurrence. Follow the candidate's contributors to find raw record indices. */
 struct ShapePointSampleLocator
 {
     uint32_t attributeIndex_ = 0;
@@ -77,8 +79,9 @@ private:
     std::shared_ptr<State> state_;
 };
 
-/** Inspection and S4E2 evaluation both start here. The root and any child
- * returned from it own the input snapshot independently of this handle. */
+/** Reads the attributes that apply at one original geometry vertex. Inspection and
+ * shape-point filters use the same coverage and sampling rules. The query root and its
+ * children retain the input snapshot independently of this handle. */
 class ShapePointView
 {
 public:
@@ -96,10 +99,18 @@ public:
         std::string_view field,
         PointQueryError const&)>;
 
-    /** Visit actual source candidates. Selection never renumbers records. Empty selectors
-     * enumerate all declared fields for inspection; returning false or cancelling the range stops
-     * traversal. Set withQueryContext=false for inspection that only needs the
-     * occurrence/candidate. */
+    /**
+     * Visit each reading of the declared fields whose attribute covers this vertex. On a
+     * DrivePath with endpoint speeds of 80 and 60 km/h, linear sampling at a covered
+     * midpoint gives one normalSpeed candidate of 70 with two raw contributors. Repeated
+     * exact readings give separate candidates, even when their values are equal.
+     *
+     * An empty selector visits every declared field. Selection preserves candidate
+     * ordinals for picking. Inspection passes withQueryContext=false and reads candidate_
+     * directly. A style can evaluate expressions against context_ with $sample bound.
+     * Returning false or cancelling the range stops traversal. Supply onError to report a
+     * PointQueryError for the affected binding or field and continue with other readings.
+     */
     bool forEachSample(
         SampleCallback const&,
         FieldSelector const& = {},

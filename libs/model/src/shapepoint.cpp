@@ -70,8 +70,10 @@ public:
     };
     std::vector<BindingError> bindingErrors;
 
-    // Visit only participating contracts; a failed record index cannot hide
-    // unrelated layers, a bare marker, or the host geometry.
+    // Bind this attachment to the spans of the host geometry where its values apply.
+    // Read stored assignments here. The public validity view also exposes record
+    // positions, which can lie outside an assignment (e.g. DrivePath speed anchors).
+    // Keep a failed binding local so sibling fields or layers can still be inspected.
     void prepare()
     {
         std::call_once(

@@ -107,7 +107,10 @@ public:
     model_ptr<GeometryCollection> geom();
     [[nodiscard]] model_ptr<GeometryCollection> geomOrNull() const;
 
-    /** Invalid geometry ordinals yield an empty range; cancellation is query-local. */
+    /** Open the original vertices of one published geometry. Reuse the range when reading
+     * several vertices so they share the attribute and distance indexes. A picked vertex
+     * is addressed by range.at(pointIndex), even if a filter emitted only that vertex.
+     * Invalid geometry ordinals yield an empty range. Cancellation is local to this query. */
     [[nodiscard]] ShapePointRange shapePoints(
         uint32_t geometryOrdinal, std::function<bool()> cancelled = {}) const;
 

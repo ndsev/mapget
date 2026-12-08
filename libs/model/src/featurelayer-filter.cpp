@@ -2623,9 +2623,10 @@ void FeatureLayerFilterRequest::SourceEvaluation::scanAttributes(
             for (uint32_t index = 0; index < count; ++index) {
                 if (cancellation_.periodic())
                     break;
-                // The public index addresses stored assignments, followed by
-                // declared measurement markers. The view owns the marker and
-                // its mapping to the original record, including repeated anchors.
+                // Carry the public validity index into the subset pick. Inspection can
+                // then reopen this same row, including a stored tagged point or one
+                // synthesized from a record. Coincident anchors can lead to different
+                // records, so their geometry alone would lose the selected reading.
                 try {
                     if (auto validity = validities.at(index))
                         evaluateCandidate(validity, true, index, count);

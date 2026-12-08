@@ -217,8 +217,10 @@ public:
         std::string_view layer,
         std::string_view name);
 
-    /** Declare original-vertex measurements on a named Attribute use site. Finalization
-     * validates the actual record and operand types, including referenced profiles. */
+    /** After bindAttribute(), describe how that named use supplies fields at vertices
+     * of its selected geometry. Supply the record paths from the existing payload and
+     * the public field names to read at a vertex. MapSchema::finalize() checks the
+     * record and operand types, including referenced profiles and registered codecs. */
     void addPointSeries(PointSeries series);
     /** Register a layer-local portable transform. Repeating an identical declaration is harmless.
      */

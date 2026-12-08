@@ -151,7 +151,9 @@ public:
     [[nodiscard]] GeometryOffsetType geometryOffsetType() const;
     [[nodiscard]] GeometryDescriptionType geometryDescriptionType() const;
 
-    /** Optional producer tag identifying a value/measurement rather than assignment coverage. */
+    /** Labels the location of an attribute value, e.g. "drivepath-speed-point".
+     * The tag belongs to this Validity. A geometry vertex can have several readings
+     * at the same position. Shape-point coverage is determined by untagged assignments. */
     [[nodiscard]] std::optional<std::string_view> tag() const;
     /** Materialize only this occurrence when setting a nonempty tag; empty clears it. */
     void setTag(std::string_view tag);
@@ -244,6 +246,9 @@ public:
      * or prefer an unnamed line and then the first line when no name was supplied.
      * A missing local feature reference retains the supplied collection; foreign
      * map references require external resolution and return empty here.
+     * For a record-derived marker, pass the host collection used by AttributeValidityView.
+     * This resolves where to draw the marker. Its value and raw record path are available
+     * from AttributeValidityView::markerSample() at the same public validity index.
      * The return value may be one of the following:
      * - Empty points when no usable geometry is available. Some failure paths set
      *   error; it is not cleared at entry or guaranteed to change on every failure.
@@ -486,7 +491,9 @@ public:
         simfil::ModelNodeAddress address,
         simfil::detail::mp_key key);
 
-    /** Ordinal in the owning attribute's validity view, including singleton ordinal zero. */
+    /** Ordinal in the owning attribute's stored MultiValidity, including singleton ordinal
+     * zero. appendTaggedValidities() supplies ordinals suitable for persistent references.
+     * A marker synthesized from a record exists only in AttributeValidityView. */
     [[nodiscard]] uint32_t index() const { return data_->index_; }
     /** Follow the slot rather than an immutable target address: a simple validity may upgrade. */
     [[nodiscard]] model_ptr<Validity> validity() const;

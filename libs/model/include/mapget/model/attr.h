@@ -14,35 +14,58 @@ class Geometry;
 class Attribute;
 
 /**
- * Presents the validities of an attribute as attached to a particular feature and layer.
- * For example, a DrivePath attribute can store one assignment range and two speed records.
- * If the point-series declaration gives those records a marker tag, this view exposes
- * their positions as two transient tagged Validity objects after the stored range.
- * Each marker links back to its record. The assignment still determines where speed applies.
+ * Derives temporary Validity objects from attribute records for filtering, inspection
+ * and GeoJSON export. The view looks up the point-series declaration for this feature
+ * type, attribute layer and attribute name in the feature-model schema. When the
+ * declaration requests markers, it specifies which fields hold the positions and how
+ * to locate them on the host geometry. The datasource stores each position once,
+ * alongside its value.
  *
- * A TaggedValidity series already has stored positions. The view links those entries
- * to their records in order. Attribute::validityOrNull() returns the stored list in
- * either case. Keep the view while iterating to reuse its record readers and geometry axes.
+ * For example, a DrivePath's DRIVING_SPEED attribute can store one assignment range
+ * and two speedPoints records. at(0) returns the stored range. at(1) and at(2) read
+ * the records' percentages along the path and return point validities tagged
+ * "drivepath-speed-point". markerSample(1, "normalSpeed") uses the same public index
+ * to read the first record's speed. The stored range still determines where that speed
+ * profile applies.
+ *
+ * Stored validities keep their indices. If the declaration uses TaggedValidity, the
+ * positions already exist in the stored list and the view pairs matching entries with
+ * records in order. With no marker declaration, the view exposes just the stored list
+ * returned by Attribute::validityOrNull().
  */
 class AttributeValidityView
 {
 public:
-    /** Returns the number of entries in the public validity list for this attachment. */
+    /** Number of rows shown under this attribute's public `validity` field. */
     [[nodiscard]] uint32_t size() const;
+
+    /**
+     * Read the validity displayed at this zero-based row. To draw it, call
+     * validity->computeGeometry(feature->geomOrNull()) with the host used to create the view.
+     * An out-of-range index returns null. A record whose position cannot be placed on
+     * this geometry can also return null while markerSamples(index) still has its reading.
+     */
     [[nodiscard]] model_ptr<Validity> at(uint32_t index) const;
 
-    /** Exact candidates keyed by output field. Assignments and annotations not selected by a
-     * series have no sample, whether or not they share coordinates with a measurement.
-     * Candidate contributors carry the path into the raw attribute and its record ordinal;
-     * lookup-only _sourceData on a candidate retains the enclosing Attribute's source references.
+    /**
+     * Read the source record for the selected public validity row. With one stored
+     * range followed by two speed markers, markerSamples(0) is empty and
+     * markerSamples(1) exposes the first record under normalSpeed[0]. Its contributors
+     * carry the raw attribute-relative path and record ordinal. Named _sourceData lookup
+     * returns any source references of the enclosing attribute. Coincident markers
+     * keep separate rows, so use the index returned by the pick or inspection tree.
      */
     [[nodiscard]] simfil::ModelNode::Ptr markerSamples(uint32_t index) const;
+
+    /** Read one declared field's candidate directly, e.g. markerSample(1, "normalSpeed").
+     * A validity with no associated record, or an unknown field, returns null. */
     [[nodiscard]] simfil::ModelNode::Ptr markerSample(uint32_t index, std::string_view field) const;
 
     /** Attribute payload with one public validity list (a singleton is unwrapped). */
     [[nodiscard]] simfil::ModelNode::Ptr node() const { return node_; }
 
-    /** Attribute filter/inspection context. Index zero is also the no-validity fallback. */
+    /** Bind $validityIndex and the selected row's $samples for an attribute filter.
+     * When size() is zero, index 0 gives the filter one row with $hasValidity false. */
     [[nodiscard]] model_ptr<simfil::OverlayNode>
     queryContext(uint32_t attributeIndex, uint32_t validityIndex) const;
 
@@ -82,6 +105,13 @@ public:
      * Returns the first added ordinal. Bind property references after this call. */
     uint32_t appendTaggedValidities(std::span<model_ptr<Validity> const> annotations);
 
+    /**
+     * Use this to enumerate the validities seen by attribute filters, inspection and
+     * feature GeoJSON. Pass the feature and attribute-layer name from the attachment
+     * being visited. The host supplies the geometry and can select a branch of a
+     * shared payload. Reading the view leaves the tile's stored validity list intact.
+     * To read an interpolated value at a geometry vertex, start with Feature::shapePoints().
+     */
     [[nodiscard]] AttributeValidityView
     validityView(model_ptr<Feature> const& feature, std::string_view layerName) const;
 
