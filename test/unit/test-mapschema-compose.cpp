@@ -267,10 +267,30 @@ TEST_CASE(
                                Policy::BaseWithAddOns),
             "Conflicting map-wide feature identity: Lane");
     }
+    SECTION("All add-on compositions must match, even the zero-part ID")
+    {
+        lane.uniqueIdCompositions_.emplace_back();
+        // The known alternate must not hide an undeclared empty ID.
+        std::vector<MapSchema::ConstPtr> inputs{base, make(lane)};
+        CHECK_THROWS_WITH(
+            MapSchema::compose({}, inputs, Policy::BaseWithAddOns),
+            "Conflicting map-wide feature identity: Lane");
+
+        auto canonical = base->getTypeInfo("Lane").toDeclaration();
+        canonical.uniqueIdCompositions_.emplace_back();
+        inputs.front() = make(canonical);
+        auto combined = MapSchema::compose({}, inputs, Policy::BaseWithAddOns);
+        CHECK(combined->getTypeInfo("Lane").sameIdentity(canonical));
+    }
     SECTION("Add-ons cannot redefine IDs of a type missing from the base")
     {
         lane.name_ = "AddOnOnly";
         auto first = make(lane);
+        auto combined = MapSchema::compose(
+            {},
+            std::vector<MapSchema::ConstPtr>{base, first},
+            Policy::BaseWithAddOns);
+        CHECK(combined->getTypeInfo("AddOnOnly").sameIdentity(first->getTypeInfo("AddOnOnly")));
         lane.uniqueIdCompositions_.front().front().datatype_ = IdPartDataType::U32;
         CHECK_THROWS_WITH(
             MapSchema::compose({}, std::vector<MapSchema::ConstPtr>{base, first, make(lane)},

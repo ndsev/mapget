@@ -466,27 +466,32 @@ class MapSchema::Impl::CompositionBuilder
         }
     }
 
+    /** A shared add-on type can address base features through any declared subset of their IDs. */
+    static bool baseDefinesAllCompositions(MapSchema const& base, FeatureIdentity const& addOn)
+    {
+        auto canonical = base.getTypeInfo(addOn.name(), false);
+        if (!canonical)
+            return false;
+        auto allowed = canonical.compositions();
+        return std::ranges::all_of(
+            addOn.compositions(),
+            [&allowed](auto declared)
+            {
+                return std::ranges::any_of(
+                    allowed,
+                    [&declared](auto candidate) { return declared.sameDefinition(candidate); });
+            });
+    }
+
     void mergeIdentities(IdentityPolicy policy)
     {
         auto const& base = inputs_.front();
         for (auto const& input : inputs_) {
+            bool const isAddOn = policy == IdentityPolicy::BaseWithAddOns && input != base;
             for (auto const& identity : input->featureIdentities()) {
-                // Add-ons can use alternate address compositions without replacing the base primary
-                // ID.
-                if (policy == IdentityPolicy::BaseWithAddOns && input != base) {
-                    auto canonical = base->getTypeInfo(identity.name(), false);
-                    if (canonical &&
-                        std::ranges::all_of(
-                            identity.compositions(),
-                            [&canonical](auto declared)
-                            {
-                                return std::ranges::any_of(
-                                    canonical.compositions(),
-                                    [&declared](auto allowed)
-                                    { return declared.sameDefinition(allowed); });
-                            }))
-                        continue;
-                }
+                // An add-on's choice of primary ID must not replace the base's.
+                if (isAddOn && baseDefinesAllCompositions(*base, identity))
+                    continue;
                 target_.pool.addFeatureType(identity);
             }
         }
