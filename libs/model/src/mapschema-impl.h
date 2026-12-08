@@ -213,6 +213,8 @@ struct MapSchema::Impl
     bool frozen = false;
     bool indexed = false;
     std::optional<MemoryUsageBreakdown> memorySummary;
+    using AnnotationSizes = std::vector<std::pair<TypeId, size_t>>;
+    AnnotationSizes annotationSizes;  // Sparse, populated while validating the immutable artifact.
     nlohmann::json statistics;
     std::vector<std::pair<std::string, MapFormat>> constituents;
     std::map<std::string, std::vector<TypeId>, std::less<>> contributorRemaps;
@@ -385,6 +387,19 @@ struct MapSchema::Impl
     /** Resolve a scope-local alias without falling back to another namespace. */
     TypeId findAlias(size_t layerIndex, std::string_view key) const;
 
+    auto aliasLowerBound(uint16_t scope, std::string_view key) const
+    {
+        return std::lower_bound(
+            aliases.begin(),
+            aliases.end(),
+            std::pair{scope, key},
+            [&](auto const& alias, auto const& wanted)
+            {
+                return alias.layer < wanted.first ||
+                    (alias.layer == wanted.first && text(alias.key) < wanted.second);
+            });
+    }
+
     /** Borrow map-specific metadata in the canonical generic type namespace. */
     TypeData const& data(TypeId id) const
     {
@@ -515,7 +530,7 @@ struct MapSchema::Impl
         return (*node)->addr();
     }
 
-    nlohmann::json annotation(ModelNodeAddress address) const
+    nlohmann::json annotation(ModelNodeAddress address, size_t* encodedSize = nullptr) const
     {
         if (!address)
             return nlohmann::json::object();
@@ -523,6 +538,8 @@ struct MapSchema::Impl
         auto const* bytes = std::get_if<simfil::ByteArray>(&value);
         if (!bytes)
             throw std::invalid_argument("MapSchema annotation reference is not binary.");
+        if (encodedSize)
+            *encodedSize = bytes->bytes.size();
         nlohmann::json result;
         AnnotationReader reader(result);
         if (!nlohmann::json::sax_parse(bytes->bytes, &reader, nlohmann::json::input_format_t::cbor))
@@ -588,7 +605,7 @@ struct MapSchema::Impl
     /** Journal the first reservation so failed appends do not leave policy for retired IDs. */
     void reserveFields(TypeId id, std::set<std::string, std::less<>> fields);
     void index();
-    void validate() const;
+    void validate(AnnotationSizes* sizes = nullptr) const;
     void validatePool() const;
     void prepareQueryRoots();
 

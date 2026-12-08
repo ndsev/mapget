@@ -202,15 +202,7 @@ TypeId MapSchema::Impl::findAlias(size_t layerIndex, std::string_view key) const
             });
         return result;
     }
-    auto found = std::lower_bound(
-        aliases.begin(),
-        aliases.end(),
-        std::pair{scope, key},
-        [&](auto const& alias, auto const& wanted)
-        {
-            return alias.layer < wanted.first ||
-                (alias.layer == wanted.first && text(alias.key) < wanted.second);
-        });
+    auto found = aliasLowerBound(scope, key);
     return found != aliases.end() && found->layer == scope && text(found->key) == key ?
         found->id :
         0;
@@ -219,6 +211,34 @@ TypeId MapSchema::Impl::findAlias(size_t layerIndex, std::string_view key) const
 TypeId MapSchema::findSchema(std::string_view key) const
 {
     return schema_->findAlias(Impl::GlobalLayer, key);
+}
+
+bool MapSchema::visitSchemaKeys(
+    std::string_view layerName,
+    std::string_view prefix,
+    size_t offset,
+    size_t limit,
+    std::function<void(std::string_view, TypeId)> const& visit) const
+{
+    auto const& graph = *schema_;
+    if (!finalized())
+        throw std::logic_error("Key inspection requires a published artifact.");
+    auto selected = layer(layerName);
+    if (!layerName.empty() && !selected)
+        throw std::invalid_argument("Unknown schema key namespace.");
+    auto scope = graph.aliasScope(layerName.empty() ? Impl::GlobalLayer : selected->addr().index());
+    auto it = graph.aliasLowerBound(scope, prefix);
+    it += std::min(offset, size_t(graph.aliases.end() - it));
+    for (; it != graph.aliases.end() && it->layer == scope; ++it) {
+        auto key = graph.text(it->key);
+        if (!key.starts_with(prefix))
+            break;
+        if (!limit)
+            return true;
+        --limit;
+        visit(key, it->id);
+    }
+    return false;
 }
 
 void MapSchema::setZserioType(TypeId id, std::string name)
@@ -1088,8 +1108,10 @@ void MapSchema::Impl::index()
         });
 }
 
-void MapSchema::Impl::validate() const
+void MapSchema::Impl::validate(AnnotationSizes* sizes) const
 {
+    if (sizes)
+        sizes->clear();
     (void)MapFormat::fromJson(format.toJson());
     std::set<std::string_view> constituentIds;
     for (auto const& [id, format] : constituents) {
@@ -1140,8 +1162,12 @@ void MapSchema::Impl::validate() const
             if (owner.featureLayer)
                 name(owner.featureLayer);
         }
-        if (d.annotations)
-            (void)annotation(d.annotations);
+        if (d.annotations) {
+            size_t bytes;
+            (void)annotation(d.annotations, &bytes);
+            if (sizes)
+                sizes->emplace_back(TypeId(id), bytes);
+        }
         if (wireVersion >= ExpandedPointVersion && !d.flags) {
             // Producer data must never depend on a generated view: composition copies
             // physical definitions first, then rebuilds query contexts in its own namespace.
@@ -1664,7 +1690,7 @@ void MapSchema::finalize()
     // Failed publication never exposes a partially validated owner.
     // Callers retry getOrBuild with a fresh graph, never publish partially frozen state.
     schema_->compile();
-    schema_->validate();
+    schema_->validate(&schema_->annotationSizes);
     schema_->index();
     for (auto const& name : layerNames())
         addRoot(layer(name));
@@ -1746,7 +1772,7 @@ MapSchema::read(std::span<uint8_t const> bytes, std::string_view expectedId, siz
             result->schema_->wireVersion = version;
             result->schema_
                 ->readBody(std::vector<uint8_t>(payload.begin(), payload.end()), maxBytes);
-            result->schema_->validate();
+            result->schema_->validate(&result->schema_->annotationSizes);
             result->schema_->validatePool();
             result->schema_->index();
             result->schema_->preparePointSchemas(true);
@@ -1882,6 +1908,23 @@ simfil::ModelNode::Ptr MapSchema::typeNode(TypeId id) const
     if (!schemaType(id))
         return {};
     return simfil::SchemaPool::typeNode(id);
+}
+
+size_t MapSchema::typeAnnotationBytes(TypeId id) const
+{
+    auto const& sizes = schema_->annotationSizes;
+    auto it = std::ranges::lower_bound(sizes, id, {}, &Impl::AnnotationSizes::value_type::first);
+    return it != sizes.end() && it->first == id ? it->second : 0;
+}
+
+nlohmann::json MapSchema::typeAnnotations(TypeId id, size_t maxBytes) const
+{
+    if (!finalized() || !schema_->valid(id))
+        throw std::invalid_argument("Expected a published schema type.");
+    if (typeAnnotationBytes(id) > maxBytes)
+        throw std::length_error("Schema annotations exceed the inspection budget.");
+    auto const& graph = *schema_;
+    return graph.annotation(graph.data(id).annotations);
 }
 
 std::vector<std::string> MapSchema::checkForErrors() const
@@ -2474,6 +2517,52 @@ bool LayerSchema::RelationDeclaration::permitsIncoming(
         std::ranges::find(targetTypes_, target) != targetTypes_.end();
 }
 
+static char const* relationLocalityName(unsigned locality)
+{
+    using Locality = LayerSchema::RelationDeclaration::Locality;
+    if (locality == unsigned(Locality::SameContainer))
+        return "same-container";
+    if (locality == unsigned(Locality::MayCrossContainer))
+        return "may-cross-container";
+    return "unknown";
+}
+
+nlohmann::json MapSchema::incomingRelationContracts(
+    std::string_view target,
+    std::function<void(size_t)> const& reserve) const
+{
+    auto const& graph = *schema_;
+    auto targetId = graph.dictionary.get(target);
+    auto items = nlohmann::json::array();
+    size_t undeclared = 0;
+    for (auto const& layer : graph.layers) {
+        reserve(0);
+        if (LayerType(layer.type) == LayerType::Features && !graph.relationsKnown(layer))
+            ++undeclared;
+    }
+    // The target index refers to source-owned declarations. One indexed target
+    // does not require copying all the other targets in its relation family.
+    auto matches = std::ranges::equal_range(
+        graph.relationTargetIndex,
+        targetId,
+        {},
+        &Impl::RelationTargetData::target);
+    for (auto const& match : matches) {
+        auto const& row = graph.relationRows[match.relation];
+        auto layer = graph.name(graph.layerAt(match.layer).name);
+        auto feature = graph.name(row.owner);
+        auto name = graph.name(row.name);
+        reserve(192 + 6 * (layer.size() + feature.size() + name.size()));
+        items.push_back(
+            {{"layerId", layer},
+             {"featureType", feature},
+             {"name", name},
+             {"complete", graph.relationComplete(row)},
+             {"locality", relationLocalityName(row.locality)}});
+    }
+    return {{"items", std::move(items)}, {"undeclaredFeatureLayers", undeclared}};
+}
+
 nlohmann::json
 LayerSchema::featureTypeContract(std::string_view name, std::function<void(size_t)> const& reserve)
     const
@@ -2529,17 +2618,11 @@ LayerSchema::featureTypeContract(std::string_view name, std::function<void(size_
             chargeString(spelling);
             targets.push_back(spelling);
         }
-        auto locality = declaration.locality ==
-                unsigned(RelationDeclaration::Locality::SameContainer) ?
-            "same-container" :
-            declaration.locality == unsigned(RelationDeclaration::Locality::MayCrossContainer) ?
-            "may-cross-container" :
-            "unknown";
         result["forwardRelations"].push_back(
             {{"name", graph.name(declaration.name)},
              {"targetTypes", std::move(targets)},
              {"complete", graph.relationComplete(declaration)},
-             {"locality", locality}});
+             {"locality", relationLocalityName(declaration.locality)}});
     }
     return result;
 }
@@ -2657,6 +2740,7 @@ MemoryUsageBreakdown MapSchema::memoryUsage() const
     result.add("dictionary", strings()->memoryUsage());
     result.add("type-column", schema_->types.memory_usage());
     result.add("attribute-owners", schema_->owners.memory_usage());
+    result.add("annotation-size-index", vectorMemoryUsage(schema_->annotationSizes));
     result.add("aliases", schema_->aliases.memory_usage());
     result.add("layers", schema_->layers.memory_usage());
     result.add("attribute-owner-rows", schema_->ownerRows.memory_usage());

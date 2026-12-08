@@ -2,6 +2,7 @@
 
 #include <compare>
 #include <functional>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -226,6 +227,13 @@ public:
     /** Borrow the immutable declaration inventory after publication; retain this layer or its map.
      */
     [[nodiscard]] std::span<PointSeries const> pointSeries() const;
+
+    /** Contiguous slice for a produced feature in the finalized, layer-local inventory. */
+    [[nodiscard]] std::span<PointSeries const> pointSeries(std::string_view feature) const;
+
+    using PointCodecs = std::map<std::string, PointSeries::Codec, std::less<>>;
+    /** Includes codecs not selected by any output. Borrow while retaining the layer. */
+    [[nodiscard]] PointCodecs const& pointCodecs() const;
 
     /** Borrow only this concrete use site's series. Requires a finalized schema. */
     [[nodiscard]] std::span<PointSeries const>

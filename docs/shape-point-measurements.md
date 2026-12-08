@@ -45,6 +45,17 @@ the identifying names are `DrivePath` (feature type), `DrivePathAttributeLayer`
 describes the fields of a speed record. The **layer schema** holds the additional
 declaration that says how to locate each record on this feature and sample its values.
 
+In the status UI, open **Schemas → Explore**, select the layer and feature in
+the left navigator, then **Point measurements → Browse … point series**. Expand
+the row for the attribute **and geometry** you want. Its source paths, sampling
+rule, outputs, units and any named codec are available without loading a tile.
+For example, the Sample Munich Road schema declares `CURVATURE` once for
+`AdasRoadGeometryLayer` on `centerline` and once for `AdasRoadLayer` on `ADAS`.
+The Lane layer in that same artifact declares no point series. In **Find in
+root**, `pointMeasurements` finds the use-site declarations, not similarly named
+raw fields. See the [schema explorer API](mapget-api.md#get-schemas-and-get-schemainspect)
+for the equivalent HTTP queries.
+
 For a running datasource, retrieve its [exact schema](mapget-python-schema.md#retrieval-and-binary)
 with a matching mapget reader. In Python, `schema.layer("DrivePath").to_json_schema()`
 returns the layer document. In C++, use `schema->layer("DrivePath")->toJsonSchema()`.

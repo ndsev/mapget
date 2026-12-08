@@ -335,6 +335,9 @@ Layer and feature roots use numeric `typeId` and report `open` and
 `reachabilityComplete`. A layer's presentation `category` is `Features`,
 `SourceData`, or `Metadata`; the last category is explicitly a heuristic for
 SourceData layer names beginning with `Metadata-`, not another transport type.
+Layers report `pointSeriesCount` and `pointCodecCount`; a produced feature
+reports its own `pointSeriesCount`. These count declarations in that artifact,
+not records or vertices in a tile. The inventory never embeds the series or codec tables.
 
 `/schema/inspect?mapSchemaId=<exact-artifact>&typeId=<numeric-type>` returns
 one native descriptor's metadata and `fields`, `elements`, `alternatives` links.
@@ -353,6 +356,12 @@ Opening a produced feature root also returns its
 `featureTypes` contracts: ID compositions, production status and source-owned
 forward relation declarations with explicit completeness/locality. An absent
 relation inventory is not an assertion of no possible relations.
+Where present, descriptors also report `baseTypeId`, composition mode, field
+aliases, multimap field edges, and `annotationBytes`. A physical attribute's
+`descriptor.attributeOwners` identifies each named use and its measurement
+count. Its optional `attributeQueryTypeId` points to a generated query context,
+not a second stored attribute.
+
 Add `layerId=<layer>&find=<name>` to search descendants of the selected `typeId`
 instead of opening its descriptor. This uses the same `LayerSchema::find`
 implementation as MCP `mapget_query_schema(find=...)`: case, spaces, underscores
@@ -367,17 +376,53 @@ are explicitly marked; an empty partial response does not establish absence.
 Use a narrower root or search term rather than treating partial results as a
 complete inventory. The `find` term is limited to 128 bytes.
 
+The same response has a separate `pointMeasurements` group: declarations are
+not physical children and do not change the native/MCP type ranking. For
+feature-root searches, pass `featureType` as well, particularly when roots
+share a type. Search by use-site attribute/layer, feature, output field, codec,
+unit, geometry, marker tag, or the term `pointMeasurements` for all matching
+series. For additional pages use the declaration view with the **same**
+`layerId`, `typeId`, `featureType` (if given) and `find`.
+
+**Declaration views.** All calls below are `GET /schema/inspect` with the exact
+`mapSchemaId`. Unless listed, a `typeId` is neither needed nor meaningful.
+
+| `view` | Selectors | Result |
+|---|---|---|
+| `pointMeasurements` | `layerId`; optionally `featureType`, then both `attributeLayer` and `attribute`; optional `find`, `typeId`, `offset` | A page of bindings with geometry and output names. Each `index` is local to this exact artifact **and layer**, not a type ID. |
+| `pointMeasurements` | `layerId`, `series=<index>` | One full declaration in the layer JSON interchange vocabulary, plus `attributeTypeId` when there is a physical payload. Paths are arrays of literal field names. Codecs are referenced by name. |
+| `codecs` | `layerId`; optionally `after=<name>` | Layer codec names and code counts, including registered but unused codecs. Continue with `nextAfter`. |
+| `codecs` | `layerId`, `codec=<name>`; optionally `offset` **or** `raw=<signed decimal>` | Table-only versus affine fallback, scale, offset, and exact entries with declared values, status or bounds. Raw codes are returned as decimal strings, including full 64-bit values. An empty exact lookup means no explicit entry, not that the reader should ignore the fallback. |
+| `identities` | `offset`, or `identity=<feature type>` for detail | Map-wide identity names and their actual producing layers, or one identity's primary and alternate reference ID compositions. An identity can legitimately have no producer in this map. |
+| `incomingRelations` | `featureType`; optional `layerId` checks production membership | Forward families in this artifact that explicitly declare this target type, even a reference-only identity; includes declaring layer, source type, locality and completeness. `undeclaredFeatureLayers` counts layers with no relation inventory. This is not a search for relation instances in tiles. |
+| `typeKeys` | optionally `layerId`, case-sensitive `prefix`, `offset` | Registered keys and type IDs in the map-wide or selected layer namespace. Same-spelled keys can bind different IDs. |
+| `annotations` | `typeId` | Retained type annotations; the encoded block is limited to 32 KiB before decoding. Reading the physical descriptor never requires reading the block. |
+
+Series, identities, registered keys and codec code tables return at most 32
+rows per page. Continue with the returned `nextOffset` rather than counting
+hits: a filtered series page can scan 256 declarations and return **zero**
+matches plus a continuation. A null cursor means the list is exhausted.
+
 The status page's **Schemas** tab uses these endpoints. The overview includes
 subsystem name/version pairs and can be filtered by format, module, version or
 consumer. **Explore** opens a focused view with a Back button and a bookmarkable
-`#schemas/<artifact>[/<layer>/<root>]` fragment, hiding the overview and monitoring
+`#schemas/<artifact>[/<layer>/<root>]` fragment (with a final feature name if
+two bindings share the same root ID), hiding the overview and monitoring
 graph while exploring. A searchable layer/type navigator
 selects one root at a time. It starts with **Features**; **Raw Source Data** and
 **Metadata** are separate category choices. Open/partial contracts are explicit.
 The inventory and artifact details separate physical types, query contexts and
 remaining type-ID capacity. Equal format labels may have different layer
 inventories, so navigation always retains the exact artifact identity.
-**Find in root** runs the shared descendant search;
+Open **Point measurements → Browse … point series** on a feature, or expand
+**Named attribute uses** on a physical attribute, to see bindings distinguished
+by feature, attribute layer and geometry. Open a row for raw paths, position,
+sampling, applicability, outputs and marker semantics. Named codecs load only
+when opened. An empty panel means no series was declared for that selection;
+it does not mean the attribute or its raw fields are absent. **Artifact,
+versions, consumers and memory** also provides the map-wide identity index,
+registered schema keys and direct type-ID lookup.
+**Find in root** runs both searches;
 **Filter immediate members** only filters that expanded node's visible children
 and does not fetch descendants. Descriptors, identifier compositions, relations,
 units and named values appear as structured facts/tables, not JSON blocks.
@@ -392,8 +437,9 @@ Both endpoints check datasource authorization. Removed, inaccessible or stale
 artifacts return 404; malformed selectors return 400. An inventory changing during
 collection returns 409; retry the snapshot rather than combining generations.
 Inventory traversal has a 16,384-step/two-second budget; non-search type inspection is bounded to
-16,384 metadata nodes and a one-MiB response, returning 413 with guidance for a
-focused MCP query rather than silently omitting information. Responses are
+16,384 work units, two seconds and a one-MiB response. Over-budget requests
+return 413: narrow the selection or retrieve the authorized binary artifact.
+Responses are
 `Cache-Control: no-store`. Binary `/schema` remains the source-bound installation
 API; a format description is not an authorization token.
 

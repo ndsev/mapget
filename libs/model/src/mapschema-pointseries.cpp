@@ -74,18 +74,24 @@ bool equalMembers(T const& a, T const& b, bool selectorOnly = false)
 /** The native and binary APIs do not pass through JSON. This is the layer JSON interchange
  * boundary. */
 template <class T>
-Json exportMember(T const& value)
+Json exportMember(T const& value, std::function<void(size_t)> const& reserve = {})
 {
+    if (reserve) {
+        if constexpr (std::is_same_v<T, std::string>)
+            reserve(8 + value.size() * 6);
+        else
+            reserve(32);
+    }
     if constexpr (std::is_enum_v<T>)
         return enumNames<T>().at(size_t(value));
     else if constexpr (std::is_arithmetic_v<T> || std::is_same_v<T, std::string>)
         return value;
     else if constexpr (requires { value.has_value(); })
-        return value ? exportMember(*value) : Json(nullptr);
+        return value ? exportMember(*value, reserve) : Json(nullptr);
     else if constexpr (requires { value.capacity(); }) {
         auto result = Json::array();
         for (auto const& item : value)
-            result.push_back(exportMember(item));
+            result.push_back(exportMember(item, reserve));
         return result;
     }
     else {
@@ -99,7 +105,7 @@ Json exportMember(T const& value)
                     std::is_same_v<std::decay_t<decltype(member)>, bool>)
                     if (key == "occurrenceContinuations" && !member)
                         return;  // Keep the interchange projection stable for older declarations.
-                result[key] = exportMember(member);
+                result[key] = exportMember(member, reserve);
             });
         return result;
     }
@@ -285,6 +291,11 @@ std::string childKey(std::string_view prefix, std::string_view spelling)
 }
 }  // namespace
 
+Json PointSeries::toJson(std::function<void(size_t)> const& reserve) const
+{
+    return exportMember(*this, reserve);
+}
+
 void LayerSchema::addPointSeries(PointSeries series)
 {
     auto& graph = *mutableOwner().schema_;
@@ -320,6 +331,14 @@ std::span<PointSeries const> LayerSchema::pointSeries() const
     return {};
 }
 
+std::span<PointSeries const> LayerSchema::pointSeries(std::string_view feature) const
+{
+    if (!mapSchema()->finalized())
+        throw std::logic_error("Point-series owner lookup requires a finalized schema.");
+    auto rows = std::ranges::equal_range(pointSeries(), feature, {}, &PointSeries::featureType_);
+    return {rows.begin(), rows.end()};
+}
+
 std::span<PointSeries const> LayerSchema::pointSeries(
     std::string_view feature,
     std::string_view attributeLayer,
@@ -341,13 +360,20 @@ std::span<PointSeries const> LayerSchema::pointSeries(
     return {range.begin(), range.end()};
 }
 
-PointSeries::Codec const* LayerSchema::pointCodec(std::string_view name) const
+LayerSchema::PointCodecs const& LayerSchema::pointCodecs() const
 {
+    static const PointCodecs empty;
     auto const& entries = mapSchema()->schema_->pointDeclarations;
     if (auto it = entries.find(addr_.index()); it != entries.end())
-        if (auto codec = it->second.codecs.find(name); codec != it->second.codecs.end())
-            return &codec->second;
-    return nullptr;
+        return it->second.codecs;
+    return empty;
+}
+
+PointSeries::Codec const* LayerSchema::pointCodec(std::string_view name) const
+{
+    auto const& codecs = pointCodecs();
+    auto it = codecs.find(name);
+    return it != codecs.end() ? &it->second : nullptr;
 }
 
 simfil::SchemaType LayerSchema::shapePointQueryType(std::string_view feature) const

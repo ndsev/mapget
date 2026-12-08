@@ -3,6 +3,8 @@
 #include "geometry-data.h"
 
 #include <cstdint>
+#include <functional>
+#include <nlohmann/json_fwd.hpp>
 #include <optional>
 #include <string>
 #include <vector>
@@ -91,6 +93,10 @@ struct PointSeries
     bool occurrenceContinuations_ =
         false;          ///< Allow source-authored, attachment-local record identities.
     Path alternative_;  ///< Optional continuation or direction key on each record.
+
+    /** Project one declaration in the layer interchange vocabulary, without its codec tables.
+     * An optional budget callback charges work and prospective bytes before copying members. */
+    [[nodiscard]] nlohmann::json toJson(std::function<void(size_t)> const& reserve = {}) const;
 };
 
 }  // namespace mapget

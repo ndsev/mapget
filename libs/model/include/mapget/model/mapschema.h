@@ -154,6 +154,15 @@ public:
 
     /** Retain a schema descriptor in this pool, or return null for an unknown numeric type ID. */
     [[nodiscard]] simfil::ModelNode::Ptr typeNode(simfil::TypeId id) const;
+    /** Size of this type's retained JSON validation/producer annotations (encoded CBOR).
+     * Zero means absent. Inspection can reject a large value before decoding or copying it. */
+    [[nodiscard]] size_t typeAnnotationBytes(simfil::TypeId id) const;
+    [[nodiscard]] nlohmann::json typeAnnotations(simfil::TypeId id, size_t maxBytes) const;
+
+    /** Reverse index of declared forward families, never an assertion of actual incoming edges. */
+    [[nodiscard]] nlohmann::json
+    incomingRelationContracts(std::string_view target, std::function<void(size_t)> const& reserve)
+        const;
     using ModelPool::resolve;
     tl::expected<void, simfil::Error>
     resolve(simfil::ModelNode const&, ResolveFn const&) const override;
@@ -199,6 +208,14 @@ public:
 
     /** Find a global declaration key; zero means absent, not the artifact's string schemaId. */
     [[nodiscard]] simfil::TypeId findSchema(std::string_view key) const;
+    /** Page registered keys in lexical order directly from the frozen alias column.
+     * An empty layer selects the global namespace, never both. Returns true if more match. */
+    [[nodiscard]] bool visitSchemaKeys(
+        std::string_view layer,
+        std::string_view prefix,
+        size_t offset,
+        size_t limit,
+        std::function<void(std::string_view, simfil::TypeId)> const& visit) const;
     [[nodiscard]] size_t typeCount() const;
 
 protected:
