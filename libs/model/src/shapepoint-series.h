@@ -173,8 +173,8 @@ private:
         uint32_t record,
         PointSeries::Path const&,
         RecordIndexes::Fraction* fraction = nullptr) const;
+    /** Map an original (possibly fractional) vertex ordinal onto a sampling or marker axis. */
     [[nodiscard]] double axisValue(double vertex, Kind) const;
-    [[nodiscard]] static double logicalIndex(AttrPointSequence const&, uint32_t original);
 };
 
 }  // namespace mapget::shape

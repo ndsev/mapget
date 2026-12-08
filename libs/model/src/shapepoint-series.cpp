@@ -8,7 +8,6 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
-#include <numeric>
 
 namespace mapget::shape
 {
@@ -475,48 +474,6 @@ std::vector<double> SeriesReader::readMeasures() const
         values.push_back(*value);
     }
     return values;
-}
-
-double SeriesReader::logicalIndex(AttrPointSequence const& seq, uint32_t original)
-{
-    auto inserted = seq.attrPoints();
-    // Insertion i precedes original vertex (logicalIndex[i] - i).
-    uint32_t lo = 0;
-    uint32_t hi = seq.attrPointCount();
-    while (lo < hi) {
-        auto mid = std::midpoint(lo, hi);
-        if (inserted->attrPointAt(mid)->index() - mid <= original)
-            lo = mid + 1;
-        else
-            hi = mid;
-    }
-    return double(original) + lo;
-}
-
-double SeriesReader::axisValue(double vertex, Kind kind) const
-{
-    if (kind == Kind::LogicalIndex) {
-        auto const& seq = *sequence();
-        auto i = static_cast<uint32_t>(vertex);
-        auto a = logicalIndex(seq, i);
-        return vertex == i ? a : std::lerp(a, logicalIndex(seq, i + 1), vertex - i);
-    }
-    if (kind == Kind::VertexMeasure) {
-        auto const& values = measures();
-        auto i = static_cast<size_t>(vertex);
-        return i + 1 >= values.size() ?
-            values.at(i) :
-            std::lerp(values[i], values[i + 1], vertex - double(i));
-    }
-    if (kind == Kind::Fraction) {
-        auto total = axis_->distanceAt(axis_->last(), decl_.measure_);
-        if (total == 0)
-            return std::numeric_limits<double>::quiet_NaN();
-        return axis_->distanceAt(vertex, decl_.measure_) / total;
-    }
-    if (kind == Kind::Distance)
-        return axis_->distanceAt(vertex, PointSeries::Measure::GeographicMetres);
-    return vertex;
 }
 
 }  // namespace mapget::shape

@@ -6,6 +6,8 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
+#include <numeric>
 
 namespace mapget::shape
 {
@@ -162,6 +164,49 @@ SeriesReader::Sample SeriesReader::decode(
     return s;
 }
 
+/** Map an original vertex to its station in the sequence with inserted attribute points. */
+static double logicalIndexOfVertex(AttrPointSequence const& seq, uint32_t original)
+{
+    auto inserted = seq.attrPoints();
+    // Insertion i precedes original vertex (logicalIndex[i] - i).
+    uint32_t lo = 0;
+    uint32_t hi = seq.attrPointCount();
+    while (lo < hi) {
+        auto mid = std::midpoint(lo, hi);
+        if (inserted->attrPointAt(mid)->index() - mid <= original)
+            lo = mid + 1;
+        else
+            hi = mid;
+    }
+    return double(original) + lo;
+}
+
+double SeriesReader::axisValue(double vertex, Kind kind) const
+{
+    if (kind == Kind::LogicalIndex) {
+        auto const& seq = *sequence();
+        auto i = static_cast<uint32_t>(vertex);
+        auto a = logicalIndexOfVertex(seq, i);
+        return vertex == i ? a : std::lerp(a, logicalIndexOfVertex(seq, i + 1), vertex - i);
+    }
+    if (kind == Kind::VertexMeasure) {
+        auto const& values = measures();
+        auto i = static_cast<size_t>(vertex);
+        return i + 1 >= values.size() ?
+            values.at(i) :
+            std::lerp(values[i], values[i + 1], vertex - double(i));
+    }
+    if (kind == Kind::Fraction) {
+        auto total = axis_->distanceAt(axis_->last(), decl_.measure_);
+        if (total == 0)
+            return std::numeric_limits<double>::quiet_NaN();
+        return axis_->distanceAt(vertex, decl_.measure_) / total;
+    }
+    if (kind == Kind::Distance)
+        return axis_->distanceAt(vertex, PointSeries::Measure::GeographicMetres);
+    return vertex;
+}
+
 std::array<double, 3> SeriesReader::taggedDistances(
     Index const& idx,
     Record const& left,
@@ -190,12 +235,12 @@ std::array<double, 3> SeriesReader::taggedDistances(
     auto original = [&](double station)
     {
         auto i = static_cast<uint32_t>(station);
-        auto d = axis_->logicalDistanceAt(*seq, logicalIndex(*seq, i), measure);
+        auto d = axis_->logicalDistanceAt(*seq, logicalIndexOfVertex(*seq, i), measure);
         return station == i ?
             d :
             std::lerp(
                 d,
-                axis_->logicalDistanceAt(*seq, logicalIndex(*seq, i + 1), measure),
+                axis_->logicalDistanceAt(*seq, logicalIndexOfVertex(*seq, i + 1), measure),
                 station - i);
     };
     return {
