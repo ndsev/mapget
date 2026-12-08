@@ -2971,18 +2971,23 @@ TEST_CASE(
     "REST filter JSON keeps definition on its envelope",
     "[feature-layer-filter][tiles-request]")
 {
-    auto definition = detail::parseRestFilterEnvelopeJson({
-        {"channels", {{
-            {"channelId", "roads"},
-            {"scope", "auto"},
-            {"entryFilter", "Road"},
-            {"rewrite", true},
-        }}},
+    nlohmann::json envelope = {
+        {"channels",
+         {{
+             {"channelId", "roads"},
+             {"scope", "auto"},
+             {"entryFilter", "Road"},
+             {"rewrite", true},
+         }}},
         {"bindings", {{"selected", false}}},
-    });
+    };
+    auto definition = detail::parseRestFilterEnvelopeJson(envelope);
     REQUIRE(definition.filterId_.empty());
     REQUIRE(definition.generation_ == 0);
     REQUIRE(definition.channels_.size() == 1);
+    CHECK(definition.channels_[0].rewrite_);
+    envelope["channels"][0]["rewrite"] = "true";
+    CHECK_THROWS_AS(detail::parseRestFilterEnvelopeJson(envelope), std::invalid_argument);
     REQUIRE(definition.channels_[0].scope_ ==
             FeatureLayerFilterScope::Auto);
 

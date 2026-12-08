@@ -25,6 +25,7 @@ namespace
 class NativeSource : public DataSource
 {
 public:
+    using DataSource::fill;
     DataSourceInfo metadata = DataSourceInfo::fromJson(NativeJson::parse(R"({
         "mapId":"Native", "stringPoolId":"native", "maxParallelJobs":1,
         "layers":{"Road":{"featureTypes":[{"name":"Road","uniqueIdCompositions":[[
@@ -1083,7 +1084,14 @@ TEST_CASE(
     "Native attribute extraction includes an appended measurement anchor",
     "[mcp-native][point-marker]")
 {
-    NativeFixture fixture(false, std::make_shared<NativeMarkerSource>());
+    auto source = std::make_shared<NativeMarkerSource>();
+    auto cancelled = []
+    {
+        return true;
+    };
+    CHECK_THROWS_AS(source->fill(PartitionFeatureLayer::Ptr{}, cancelled), TileLoadCancelled);
+    CHECK_THROWS_AS(source->fill(PartitionSourceDataLayer::Ptr{}, cancelled), TileLoadCancelled);
+    NativeFixture fixture(false, source);
     auto args = NativeFixture::selection("Lane");
     args["partitions"][0]["id"] = 545555028;
     args["scope"] = "attribute";

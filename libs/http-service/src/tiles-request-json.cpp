@@ -337,7 +337,7 @@ FeatureLayerFilterChannel parseChannel(nlohmann::json const& channelJson)
 
     if (auto found = channelJson.find("rewrite"); found != channelJson.end()) {
         if (!found->is_boolean()) {
-            throw std::runtime_error("channel.rewrite must be a boolean");
+            throw std::invalid_argument("channel.rewrite must be a boolean");
         }
         channel.rewrite_ = found->get<bool>();
     }
@@ -881,7 +881,7 @@ static nlohmann::json filterChannelJson(FeatureLayerFilterChannel const& channel
             out["field"] = *opt.field_;
         json["pointSeries"] = std::move(out);
     }
-    if (channel.pointCloudMaxPoints_)
+    if (channel.pointCloudMaxPoints_.has_value())
         json["pointCloudMaxPoints"] = *channel.pointCloudMaxPoints_;
     if (channel.schemaId_)
         json["schemaId"] = *channel.schemaId_;

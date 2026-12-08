@@ -35,6 +35,7 @@ namespace
 class SchemaTestSource final : public DataSource
 {
 public:
+    using DataSource::fill;
     explicit SchemaTestSource(
         std::string map,
         std::string field = "speed",
@@ -1129,9 +1130,19 @@ TEST_CASE("HTTP-decoded layers outlive the client without retaining its schema r
     CHECK_FALSE(escaped->schemaPool("uninstalled-after-client-destruction"));
 }
 
-TEST_CASE("Remote datasource cancellation is checked before connection setup", "[HttpSchema]")
+TEST_CASE(
+    "Datasource cancellation precedes local fills and remote connection setup",
+    "[HttpSchema]")
 {
-    CHECK_THROWS_AS(RemoteDataSource("127.0.0.1", 1, [] { return true; }), TileLoadCancelled);
+    SchemaTestSource source("Cancelled");
+    auto cancelled = []
+    {
+        return true;
+    };
+    CHECK_THROWS_AS(source.fill(PartitionFeatureLayer::Ptr{}, cancelled), TileLoadCancelled);
+    CHECK_THROWS_AS(source.fill(PartitionSourceDataLayer::Ptr{}, cancelled), TileLoadCancelled);
+    CHECK(source.fills == 0);
+    CHECK_THROWS_AS(RemoteDataSource("127.0.0.1", 1, cancelled), TileLoadCancelled);
 }
 
 TEST_CASE("Remote schema wait cancellation leaves shared loading available to other sources", "[HttpSchema][HttpDataSource]")
