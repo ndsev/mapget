@@ -1,4 +1,5 @@
 #pragma once
+#include "coverage.h"
 
 #include <compare>
 #include <cstddef>
@@ -32,6 +33,8 @@ enum class FeatureLayerFilterScope : uint8_t {
     Attribute,
     Relation,
     Auto,
+    ShapePoint,
+    ShapePointAttribute,
 };
 
 NLOHMANN_JSON_SERIALIZE_ENUM(
@@ -41,6 +44,8 @@ NLOHMANN_JSON_SERIALIZE_ENUM(
         {FeatureLayerFilterScope::Attribute, "attribute"},
         {FeatureLayerFilterScope::Relation, "relation"},
         {FeatureLayerFilterScope::Auto, "auto"},
+        {FeatureLayerFilterScope::ShapePoint, "shapepoint"},
+        {FeatureLayerFilterScope::ShapePointAttribute, "shapepoint-attribute"},
     })
 
 /** Scalar request binding available as both a SIMFIL constant and overlay field. */
@@ -94,6 +99,18 @@ struct FeatureLayerStoredRelationOptions
     bool operator==(FeatureLayerStoredRelationOptions const&) const = default;
 };
 
+/** Select readings in a ShapePointAttribute channel. The two type patterns match
+ * the complete attribute and attribute-layer names. field_ names a decoded output
+ * exactly. Omit it to infer the single output at each matching attachment; an
+ * attachment with several outputs reports its choices as a channel issue. */
+struct FeatureLayerPointSeriesOptions
+{
+    std::optional<std::string> attributeType_;
+    std::optional<std::string> attributeLayerType_;
+    std::optional<std::string> field_;
+    bool operator==(FeatureLayerPointSeriesOptions const&) const = default;
+};
+
 /** Definition of one ordered terminal result channel. */
 struct FeatureLayerFilterChannel
 {
@@ -131,6 +148,18 @@ struct FeatureLayerFilterChannel
 
     /** Required exactly when scope is Relation. */
     std::optional<FeatureLayerStoredRelationOptions> relation_;
+
+    /** Optional selectors for ShapePointAttribute. Both point scopes emit ShapePointEntry rows. */
+    std::optional<FeatureLayerPointSeriesOptions> pointSeries_;
+    [[nodiscard]] bool isShapePoint() const
+    {
+        return scope_ == FeatureLayerFilterScope::ShapePoint ||
+            scope_ == FeatureLayerFilterScope::ShapePointAttribute;
+    }
+
+    /** Validate projection and candidate-expansion options before any source partition is
+     * scheduled. */
+    [[nodiscard]] tl::expected<void, simfil::Error> validateScopeOptions() const;
 };
 
 /** One exact relation-traversal root, retained in stable request order. */
@@ -250,6 +279,8 @@ struct FeatureLayerFilterRequest
     uint64_t generation_ = 0;
     std::vector<FeatureLayerFilterChannel> channels_;
     std::map<std::string, FeatureLayerFilterBinding> bindings_;
+    /** Owner-view policy inherited by every server-expanded dependency. */
+    SpatialExtentPolicy spatialExtentPolicy_;
 
     /**
      * Identify channels whose membership is not provably false after binding constants.
@@ -306,10 +337,9 @@ struct FeatureLayerFilterRequest
         SimfilExpressionCache* expressionCache = nullptr) const;
 
     /**
-     * Evaluate source-local feature and attribute channels in one source pass.
-     *
-     * Point grouping and stored relations require service coordination and are
-     * rejected by this convenience operation.
+     * Evaluate feature, attribute and shape-point channels on a single source partition.
+     * Use the service executor for point groups or stored relations: it combines
+     * members or resolves targets across the requested partitions.
      */
     [[nodiscard]] tl::expected<PartitionSubsetLayer::Ptr, simfil::Error>
     filter(PartitionFeatureLayer const& sourceLayer) const;

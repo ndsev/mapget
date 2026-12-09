@@ -86,6 +86,12 @@ public:
     /** Stop and join workers before releasing scheduler-owned state. */
     ~ServiceScheduler() noexcept;
 
+    /** Allow composite producers to use the same expiry policies as the tile scheduler. */
+    [[nodiscard]] DataSourceCacheDefaults cacheDefaults() const
+    {
+        return {defaultTtl_, emptyTileTtl_, errorTileTtl_};
+    }
+
     ServiceScheduler(ServiceScheduler const&) = delete;
 
     ServiceScheduler& operator=(ServiceScheduler const&) = delete;

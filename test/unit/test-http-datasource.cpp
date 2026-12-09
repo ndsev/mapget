@@ -9,6 +9,7 @@
 #include <future>
 #include <iostream>
 #include <iterator>
+#include <limits>
 #include <map>
 #include <mutex>
 #include <optional>
@@ -52,6 +53,8 @@
 #include "nlohmann/json.hpp"
 
 #include "../../libs/http-service/src/tiles-ws-controller.h"
+#include "../../libs/http-service/src/tiles-request-json.h"
+#include "shape-point-lane-fixture.h"
 #include "test-http-service-fixture.h"
 #include "utility.h"
 
@@ -177,7 +180,7 @@ class BlockingInteractiveDataSource final : public DataSource
 public:
     /** Construct isolated metadata with enough source concurrency for overlap tests. */
     explicit BlockingInteractiveDataSource(
-        std::string mapId = "BlockingInteractiveMap")
+        std::string mapId = "BlockingInteractiveMap", bool completeCoverage = false)
         : info_(DataSourceInfo::fromJson(nlohmann::json{
               {"stringPoolId", mapId + "-pool"},
               {"mapId", mapId},
@@ -190,6 +193,11 @@ public:
                  }}}},
           }))
     {
+        if (completeCoverage) {
+            auto layer = info_.layers_.at("BlockingLayer");
+            layer->coverageComplete_ = true;
+            layer->coverage_ = {{TileId::fromValue(kHttpTileIdValue), TileId::fromValue(kHttpTileIdValue), {}}};
+        }
     }
 
     /** Return the synthetic datasource metadata. */
@@ -377,6 +385,10 @@ public:
                   if (requireFeatureLayer_ && tile->id().layer_ != LayerType::Features) {
                       setError("Unexpected tile layer type");
                       return;
+                  }
+                  if (auto subset = std::dynamic_pointer_cast<PartitionSubsetLayer>(tile)) {
+                      std::lock_guard lock(mutex_);
+                      lastSubset_ = std::move(subset);
                   }
                   receivedTileCount_.fetch_add(1, std::memory_order_relaxed);
                   cv_.notify_all();
@@ -656,6 +668,12 @@ public:
         return cv_.wait_for(lock, timeout, [this] { return !clientId_.empty(); });
     }
 
+    PartitionSubsetLayer::Ptr lastSubset() const
+    {
+        std::lock_guard lock(mutex_);
+        return lastSubset_;
+    }
+
     int receivedTileCount() const { return receivedTileCount_.load(std::memory_order_relaxed); }
 
     void stop() { client_->stop(); }
@@ -748,6 +766,7 @@ private:
     mutable std::mutex mutex_;
     std::condition_variable cv_;
     std::optional<nlohmann::json> lastStatus_;
+    PartitionSubsetLayer::Ptr lastSubset_;
     std::vector<nlohmann::json> statusHistory_;
     std::optional<nlohmann::json> lastActionControl_;
     std::string error_;
@@ -1216,6 +1235,121 @@ TEST_CASE("Interactive aggregate status is sampled when sent", "[HttpDataSource]
     CHECK(client.receivedTileCount() == 2);
     client.stop();
     service.remove(source);
+}
+
+TEST_CASE(
+    "HTTP and interactive filters carry individual point sample locators",
+    "[HttpDataSource][point-samples]")
+{
+    class SampleSource final : public DataSource
+    {
+    public:
+        using DataSource::fill;
+        SampleSource()
+        {
+            auto fixture = test::shapePointLane(true);
+            catalog.mapId_ = "SampleFilterTransport";
+            catalog.stringPoolId_ = "sample-transport";
+            catalog.layers_.emplace("Lane", fixture->layerInfo());
+            catalog.setMapSchema(fixture->layerInfo()->schemaOwner());
+        }
+        DataSourceInfo info() override { return catalog; }
+        void fill(PartitionFeatureLayer::Ptr const& out) override
+        {
+            test::fillShapePointLane(out, true);
+        }
+        void fill(PartitionSourceDataLayer::Ptr const&) override
+        {
+            throw std::logic_error("Not a source-data fixture");
+        }
+        DataSourceInfo catalog;
+    };
+    auto& service = test::httpService();
+    auto source = std::make_shared<SampleSource>();
+    service.add(source);
+    auto unregister = [&](SampleSource*)
+    {
+        service.remove(source);
+    };
+    std::unique_ptr<SampleSource, decltype(unregister)> guard(source.get(), unregister);
+
+    using Json = nlohmann::json;
+    auto layer = source->catalog.getLayer("Lane");
+    Json binding{
+        {"attributeType", "CURV.*"},
+        {"attributeLayerType", "LaneAdasLayerWithGeo"},
+        {"field", "curvature"}};
+    Json request = {
+        {"channels",
+         {{{"channelId", "samples"},
+           {"scope", "shapepoint-attribute"},
+           {"geometryName", "ADAS"},
+           {"pointSeries", binding},
+           {"entryFilter", "$candidateIndex == 1"},
+           {"entryFields", {"$sample.value", "$sample.contributors.*.recordIndex", "$heading"}}}}},
+        {"requests",
+         {{{"mapId", source->catalog.mapId_}, {"layerId", "Lane"}, {"tileIds", {545555028}}}}},
+        {"responseType", "binary"}};
+    auto parsed = detail::parseRestFilterEnvelopeJson(request);
+    CHECK(detail::filterRequestToJson(parsed).at("channels").at(0).at("pointSeries") == binding);
+    auto invalid = request;
+    invalid["channels"][0]["pointSeries"]["field"] = Json::array({"curvature"});
+    CHECK_THROWS(detail::parseRestFilterEnvelopeJson(invalid));
+    invalid = request;
+    invalid["channels"][0]["scope"] = "shapepoint";
+    CHECK_THROWS(detail::parseRestFilterEnvelopeJson(invalid));
+
+    SyncHttpClient http("127.0.0.1", service.port());
+    constexpr auto maxSigned = std::numeric_limits<int64_t>::max();
+    for (auto outside : {uint64_t(maxSigned) + 1, std::numeric_limits<uint64_t>::max()}) {
+        auto outOfRange = request;
+        outOfRange["bindings"]["bound"] = outside;
+        auto [result, rejected] = http.postJson("/filter", outOfRange.dump());
+        REQUIRE(result == drogon::ReqResult::Ok);
+        REQUIRE(rejected);
+        CHECK(rejected->statusCode() == drogon::k400BadRequest);
+        CHECK(
+            rejected->body().find("binding 'bound' exceeds signed 64-bit range") !=
+            std::string_view::npos);
+    }
+    request["bindings"]["bound"] = uint64_t(maxSigned);
+    request["channels"][0]["entryFields"].push_back("bound");
+    auto [status, response] = http.postJson("/filter", request.dump());
+    REQUIRE(status == drogon::ReqResult::Ok);
+    REQUIRE(response);
+    REQUIRE(response->statusCode() == drogon::k200OK);
+    PartitionSubsetLayer::Ptr rest;
+    TileLayerStream::Reader reader(
+        [&layer](auto const&, auto const&) { return layer; },
+        [&rest](auto const& partition)
+        { rest = std::dynamic_pointer_cast<PartitionSubsetLayer>(partition); });
+    reader.read(std::string(response->body()));
+    REQUIRE(rest);
+    INFO(rest->toJson().dump());
+    REQUIRE(rest->issues().empty());
+    REQUIRE(rest->at(0)->shapePointEntryCount() == 1);
+    auto row = rest->at(0)->shapePointEntryAt(0);
+    CHECK(row->geometryOrdinal() == 1);
+    CHECK(row->pointIndex() == 1);
+    REQUIRE(row->sampleLocator());
+    CHECK(*row->sampleLocator() == ShapePointSampleLocator{0, "curvature", 1});
+    CHECK(row->values()->toJson().at(1) == Json::array({1}));
+    CHECK(row->values()->toJson().at(3) == Json::array({maxSigned}));
+
+    request.erase("responseType");
+    request["filterId"] = "sample-parity";
+    request["generation"] = 1;
+    WsTilesClient client(service.port(), layer, false);
+    REQUIRE(client.connect(false));
+    REQUIRE(client.connection());
+    client.connection()->send(request.dump(), drogon::WebSocketMessageType::Text);
+    REQUIRE(client.waitForDone(std::chrono::seconds(10)));
+    REQUIRE(client.error().empty());
+    auto interactive = client.lastSubset();
+    client.stop();
+    REQUIRE(interactive);
+    CHECK(interactive->at(0)->toJson() == rest->at(0)->toJson());
+    CHECK(interactive->dependencies() == rest->dependencies());
 }
 
 TEST_CASE("HttpDataSource", "[HttpDataSource]")
@@ -1871,6 +2005,66 @@ TEST_CASE("HttpDataSource", "[HttpDataSource]")
             auto runWsTilesRequest = [&](bool sendAuthHeader, const std::string& requestJson) {
                 return runWsTilesRequestAtPath("/interactive", sendAuthHeader, requestJson);
             };
+
+            // The identical channel selects original vertex 1 through both transports.
+            // Compare the decoded binary rows including projection errors and source identity.
+            {
+                nlohmann::json request = {
+                    {"channels",
+                     {{{"channelId", "vertices"},
+                       {"scope", "shapepoint"},
+                       {"featureFilter", "typeId == 'Way'"},
+                       {"geometryTypes", 2},
+                       {"geometryName", "centerline"},
+                       {"entryFilter", "$pointIndex == $pointCount - 1"},
+                       {"featureFields", {"typeId"}},
+                       {"entryFields", {"$pointIndex", "$feature.typeId", "brokenProjection()",
+                                        "$heading", "$pointCount"}}}}},
+                    {"requests",
+                     {{{"mapId", "Tropico"},
+                       {"layerId", "WayLayer"},
+                       {"tileIds", {kHttpTileIdValue}}}}},
+                    {"responseType", "binary"},
+                };
+                SyncHttpClient http("127.0.0.1", service.port());
+                auto [result, resp] =
+                    http.postJson("/filter", request.dump(), {{"X-USER-ROLE", "Tropico-Viewer"}});
+                REQUIRE(result == drogon::ReqResult::Ok);
+                REQUIRE(resp);
+                REQUIRE(resp->statusCode() == drogon::k200OK);
+                PartitionSubsetLayer::Ptr rest;
+                TileLayerStream::Reader reader(
+                    [&layerInfo](auto const&, auto const&) { return layerInfo; },
+                    [&rest](auto const& tile)
+                    { rest = std::dynamic_pointer_cast<PartitionSubsetLayer>(tile); });
+                reader.read(std::string(resp->body()));
+                REQUIRE(rest);
+                REQUIRE(rest->at(0)->shapePointEntryCount() == 1);
+                auto point = rest->at(0)->shapePointEntryAt(0);
+                CHECK(point->geometryOrdinal() == 0);
+                CHECK(point->pointIndex() == 1);
+                CHECK(point->position() == Point{42., 12.});
+                auto values = point->values()->toJson();
+                CHECK(values.at(3) == nlohmann::json::array({0.}));
+                CHECK(values.at(4) == nlohmann::json::array({2}));
+                REQUIRE(point->valueErrors().size() == 1);
+                CHECK(point->valueErrors()[0].expressionIndex_ == 2);
+
+                request.erase("responseType");
+                request["filterId"] = "shape-point-transport-parity";
+                request["generation"] = 1;
+                WsTilesClient wsClient(service.port(), layerInfo, false);
+                REQUIRE(wsClient.connect(true));
+                requireConnected(wsClient)
+                    ->send(request.dump(), drogon::WebSocketMessageType::Text);
+                REQUIRE(wsClient.waitForDone(std::chrono::seconds(10)));
+                REQUIRE(wsClient.error().empty());
+                auto interactive = wsClient.lastSubset();
+                wsClient.stop();
+                REQUIRE(interactive);
+                CHECK(interactive->at(0)->toJson() == rest->at(0)->toJson());
+                CHECK(interactive->dependencies() == rest->dependencies());
+            }
 
             // WebSocket tiles: `/tiles` remains a legacy alias for `/interactive`.
             {
@@ -3138,4 +3332,43 @@ TEST_CASE("Configuration Endpoint Tests", "[Configuration]")
 
     DataSourceConfigService::get().end();
     fs::remove_all(tempDir);
+}
+
+TEST_CASE("Spatial exclusions complete over HTTP and interactive policy handoffs", "[Coverage][HttpDataSource]")
+{
+    auto& service = test::httpService();
+    auto source = std::make_shared<BlockingInteractiveDataSource>("SpatialTransportMap", true);
+    source->releaseAll();
+    service.add(source);
+    auto cleanup = [&service, &source](auto*) { service.remove(source); };
+    std::unique_ptr<BlockingInteractiveDataSource, decltype(cleanup)> owner(source.get(), cleanup);
+    auto const outside = TileId::fromValue(kSecondHttpTileIdValue);
+    HttpClient http("127.0.0.1", service.port());
+    auto request = std::make_shared<LayerTilesRequest>("SpatialTransportMap", "BlockingLayer", std::vector<PartitionId>{outside});
+    request->spatialExtentPolicy_.defaultLimit_ = true;
+    request->onFeatureLayer([](auto) { FAIL("Excluded HTTP requests must not synthesize empty payloads"); });
+    http.request(request);
+    CHECK(request->getStatus() == RequestStatus::Success);
+    CHECK(request->excludedPartitionIds_ == std::vector<PartitionId>{outside});
+    CHECK(source->fillCount(outside) == 0);
+
+    WsTilesClient ws(service.port(), source->info().getLayer("BlockingLayer"));
+    REQUIRE(ws.connect(true));
+    auto send = [&](bool limit) {
+        ws.resetStatus(); ws.resetTileCount();
+        nlohmann::json item{{"mapId", "SpatialTransportMap"}, {"layerId", "BlockingLayer"},
+            {"tileIds", {outside.value()}}, {"spatialExtentPolicy", {{"defaultLimit", limit}}}};
+        ws.send(nlohmann::json{{"requests", nlohmann::json::array({item})}}.dump());
+        REQUIRE(ws.waitForDone(std::chrono::seconds(5)));
+    };
+    send(true);
+    CHECK(ws.receivedTileCount() == 0);
+    CHECK(source->fillCount(outside) == 0);
+    send(false);
+    CHECK(ws.receivedTileCount() == 1);
+    CHECK(source->fillCount(outside) == 1);
+    send(true);
+    CHECK(ws.receivedTileCount() == 0);
+    CHECK(source->fillCount(outside) == 1);
+    ws.stop();
 }

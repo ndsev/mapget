@@ -16,5 +16,6 @@ The guide is split into several focused documents:
 - [**Offline Place Lookup**](mapget-location.md) covers preparing a global or selected Who's On First gazetteer with multilingual names, country/state extents, optional polygons, and source attribution.
 - [**Simfil Language Extensions**](mapget-simfil-extensions.md) introduces the feature model, tiling scheme, geometry and validity concepts, and the binary tile stream format. This chapter is especially relevant if you are writing datasources or low‑level clients.
 - [**Layered Data Model**](mapget-model.md) introduces the feature model, tiling scheme, geometry and validity concepts, and the binary tile stream format. This chapter is especially relevant if you are writing datasources or low‑level clients.
+- [**Measurements on Original Vertices**](shape-point-measurements.md) shows how to find a declared speed, slope or curvature series and follow a displayed reading back to its source records.
 
 You can read the chapters independently. If you are new to mapget, a good starting sequence is the setup guide, the REST API guide and then the caching guide.

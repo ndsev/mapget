@@ -590,13 +590,23 @@ If `dataSourceInfo` is omitted, mapget emits a strong warning and falls back to 
 
 ### GeoJSON feature lookup
 
-Both `GeoJsonFolder` and `GeoJsonEndpoint` support locating features whose
-**primary ID composition contains an integer `tileId`**. This enables reference
-resolution used by hover information, relations, and feature navigation.
-Locate first returns candidates for every feature layer whose metadata matches
-the requested ID. It does not read files or fetch tiles during candidate
-planning; the service loads candidate tiles through its ordinary cache/scheduler
-and checks that the exact feature exists before returning a location.
+To make a road selectable through a relation or a hover link, declare an
+integer `tileId` in its **primary ID composition**. `GeoJsonFolder` and
+`GeoJsonEndpoint` use the ID parts to select candidate tiles in each matching
+feature layer. The service then loads those candidates through its usual
+cache and scheduler and verifies the feature before returning its location.
+
+For a cross-map target, send the target map, type and **named** ID parts.
+For example: `{"mapId":"Other","typeId":"Road","id":{"tileId":123,"roadId":"main"}}`.
+If the input instead supplies `"id":"Road.123.main"`, the importer needs an
+explicit Road identity declaration to recover the part names and types. A
+reference-only declaration is sufficient.
+
+If a relation is invalid, these datasource adapters include the owning
+feature and relation in a tile warning and keep the feature, geometry and
+remaining relations. A property pointing to the skipped relation becomes
+`null`; surviving references still point to the same relations. A strict
+model import raises an error for an invalid relation.
 
 Declare the actual feature types and ID parts in `dataSourceInfo`, for example:
 
@@ -620,14 +630,12 @@ Convertible legacy tile parts are translated for tile routing only; the feature
 ID itself is preserved. Synthesized metadata already uses a primary composition
 of `tileId` and `featureIndex`.
 
-Loading a tile successfully does not guarantee that all references in it are
-resolvable. A reference may name an undeclared feature type, use a secondary ID,
-or omit `tileId`. Merely declaring a secondary composition does not describe how
-to translate it to a stored primary ID. These cases require matching metadata
-and primary references, or a custom datasource `locate()` resolver. The generic
-implementation does not scan the whole source or guess secondary-to-primary
-mappings. Unsupported requests reaching the GeoJSON resolver log the requested
-reference and the reason it cannot be routed.
+If the feature displays but its link fails, check the target map, feature
+type and primary ID parts. The generic resolver routes by the primary
+`tileId`. For an alternate ID such as a road code, provide the primary parts
+in the link or implement a custom `locate()` that translates the code.
+The GeoJSON resolver logs the requested reference and reason when it cannot
+route a request.
 
 ## HTTP settings for tools and UIs
 
@@ -744,3 +752,47 @@ Datasource editor visibility is controlled by `allow-post-config` and `no-get-co
 | `true` | `true` | Model is empty, schema is returned. | Empty editor; applying overwrites datasource config. |
 
 <!-- --8<-- [end:yamlconf] -->
+
+
+## Map and layer display labels
+
+Each datasource accepts an optional `labels` array. Labels change presentation metadata;
+`mapId`, `layerId`, slash-based map groups, schema IDs and tile keys remain unchanged.
+
+```yaml
+sources:
+  - type: GeoJsonFolder
+    folder: ./validation-results
+    mapId: Results/SMap/2026-09-24
+    labels:
+      - mapId: 'Results/SMap/*'
+        mapLabel: September validation
+      - layerId: '05.12.06.*'
+        layerLabel: Connectivity checks
+      - layerId: '05.12.06.37'
+        layerLabel: Road connectivity
+```
+
+A map rule contains `mapLabel` and an optional `mapId` selector. A layer rule
+contains `layerId`, `layerLabel` and an optional `mapId` selector. Rules apply only
+to the containing datasource, including layers supplied by its addons. Matching
+uses the full ID, is case-sensitive, and supports `*` for zero or more characters,
+including `/`. Escape a literal asterisk as `\*` and a backslash as `\\` in a
+single-quoted YAML selector. Other glob syntax and regular expressions are not
+supported. Labels are literal plain text, without capture substitutions.
+
+An entirely exact target takes precedence over a target containing any wildcard;
+otherwise the last matching rule wins. Duplicate target patterns are rejected,
+including equivalent repeated stars. Rules require nonblank labels; at most 512
+rules and 4096 UTF-8 bytes per selector or label are accepted. Numeric-looking
+YAML labels and selectors remain text. Configured labels override producer
+metadata; erdblick's personal label preferences can override them for one browser.
+Removing a mapping restores the next available label or the original ID.
+Changing these YAML rules follows normal datasource configuration reload and can
+reconstruct the source. Editing browser preferences only updates presentation.
+
+The ready source catalog exposes optional `mapLabel` and per-layer `layerLabel`.
+The primary source owns its map and predeclared layer captions. A new addon-only
+layer inherits a unique contributed label; conflicting labels are omitted with a
+warning, independently of registration order. Primary datasource rules can supply
+an explicit label for that composed layer.

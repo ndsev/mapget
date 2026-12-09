@@ -354,6 +354,37 @@ th {
 #schemaDetails, #schemaRootTitle { scroll-margin-top: 78px; }
 #schemaRootTitle { min-width: 0; overflow-wrap: anywhere; }
 #schemaMetadata { margin-bottom: 14px; }
+)STATUS"
+        R"STATUS(.schema-measurements {
+    --measure: #086665; --wash: #eff8f5;
+    background: var(--wash); border-inline-start: 4px solid var(--measure);
+    padding: 14px 16px; margin: 0 0 18px; min-width: 0;
+}
+:root[data-theme="dark"] .schema-measurements { --measure: #83d8c6; --wash: #112021; }
+.schema-contract-heading { display: flex; flex-wrap: wrap; align-items: baseline; gap: 8px 14px; margin-bottom: 10px; }
+.schema-contract-heading h4 { margin: 0; font-size: 1.05rem; }
+.schema-kicker { color: var(--measure); font-size: .68rem; font-weight: 800; letter-spacing: .09em; }
+.schema-list { display: grid; min-width: 0; gap: 6px; }
+.schema-list > details { margin: 0; min-width: 0; }
+.schema-sheet { padding: 10px 0 2px; min-width: 0; }
+.schema-sheet, .schema-contract-group, .schema-series > summary { overflow-wrap: anywhere; }
+.schema-contract-group h5 { margin: 10px 0 4px; font-size: .84rem; }
+.schema-fact-grid { display: grid; grid-template-columns: repeat(auto-fit,minmax(min(100%, 265px), 1fr)); gap: 8px 14px; }
+.schema-fact-grid .schema-properties { margin: 0; }
+.schema-fact-grid .schema-properties > div { grid-template-columns: minmax(6em, 38%) minmax(0, 1fr); gap: 8px; }
+.schema-output { display: flex; align-items: baseline; gap: 6px 12px; flex-wrap: wrap; padding: 8px; background: var(--surface); border: 1px solid var(--line-soft); }
+.schema-output details { flex-basis: 100%; }
+.schema-chip { display: inline-block; font-size: .74rem; border: 1px solid currentColor; padding: 1px 5px; }
+.schema-series > summary { display: grid; grid-template-columns: auto minmax(0,1.3fr) minmax(0,1fr) auto; align-items: center; gap: 8px; }
+.schema-series-owner { display: grid; }
+.schema-series-owner small, .schema-series-outputs { font-weight: normal; font-size: .78rem; }
+.schema-series[open] > summary { background: var(--surface); color: var(--ink); box-shadow: inset 3px 0 var(--focus); }
+.schema-output code { color: var(--muted); }
+.schema-sheet > .schema-message:first-child { margin-top: 2px; }
+.schema-navigation .schema-root { flex-wrap: wrap; justify-content: start; gap: 2px 8px; }
+.schema-navigation .schema-root > span { flex-basis: 100%; }
+.schema-series details .table-wrap { max-width: 100%; }
+#schemaContracts:empty { display: none; }
 .muted { color: var(--muted); }
 .explanation { margin: 12px 0 0; color: var(--muted); font-size: 0.8rem; }
 
@@ -467,6 +498,10 @@ pre {
     .schema-workspace { grid-template-columns: 1fr; }
     .schema-toolbar input { flex-basis: 100%; }
     .schema-navigation { position: static; max-height: 260px; }
+    .schema-series > summary { grid-template-columns: auto minmax(0,1fr) auto; }
+    .schema-series-owner { grid-column: 2 / -1; grid-row: 1; }
+    .schema-series-outputs { grid-column: 2; grid-row: 2; }
+    .schema-series > summary > .schema-chip { grid-column: 3; grid-row: 2; align-self: start; }
     .schema-properties > div { grid-template-columns: 1fr; gap: 3px; }
     .schema-content { padding-left: 5px; }
     .metric-grid { grid-template-columns: repeat(2, minmax(135px, 1fr)); }
@@ -669,7 +704,7 @@ pre {
             </div>
             <div id="schemaDetails" hidden>
                 <div class="schema-heading"><button id="schemaBack" class="button" type="button">Back to schemas</button><h2 id="schemaTitle" tabindex="-1">Schema</h2></div>
-                <details id="schemaMetadata"><summary>Artifact, versions, consumers and memory</summary><div id="schemaSummary" class="panel"></div></details>
+                <details id="schemaMetadata"><summary>Artifact, versions, consumers and memory</summary><div class="panel"><div id="schemaArtifactTools"></div><div id="schemaSummary"></div></div></details>
                 <div class="schema-workspace">
                     <nav class="panel schema-navigation" aria-label="Schema layers and types">
                         <h3>Layers &amp; types</h3>
@@ -684,10 +719,11 @@ pre {
                     <section class="panel" aria-labelledby="schemaRootTitle">
                         <div class="panel-head"><h3 id="schemaRootTitle" tabindex="-1">Select a root</h3></div>
                         <form id="schemaSearch" class="schema-toolbar" role="search" aria-label="Search selected schema root">
-                            <label for="schemaFind">Find in root</label><input id="schemaFind" type="search" maxlength="128" placeholder="Field, type or enum name" disabled>
+                            <label for="schemaFind">Find in root</label><input id="schemaFind" type="search" maxlength="128" placeholder="Field, enum, attribute, output or geometry" disabled>
                             <button id="schemaFindSubmit" class="button" type="submit" disabled>Find</button><button id="schemaFindClear" class="button" type="button" hidden>Show root</button>
                         </form>
                         <p id="schemaSearchStatus" class="schema-message" role="status" aria-live="polite">Descendant search shares the MCP schema finder. Context-only links are not searched.</p>
+                        <div id="schemaContracts"></div>
                         <div id="schemaTree" aria-label="Schema types"></div>
                     </section>
                 </div>
@@ -1465,9 +1501,11 @@ function updateCacheReportStaleness(currentCache) {
 }
 
 )STATUS"
+#include "status-schema-contracts.inc"
         R"STATUS(/** Focused schema navigation; only explicitly opened types or submitted searches do graph work. */
 class SchemaExplorer {
     constructor() {
+        this.declarations = new SchemaDeclarations(this);
         this.refreshing = false;
         this.selection = null;
         this.root = null;
@@ -1480,7 +1518,7 @@ class SchemaExplorer {
         byId("schemaRootFilter").addEventListener("input", () => this.renderRoots());
         byId("schemaCategory").addEventListener("change", () => {
             const root = this.roots().find(root => root.category === byId("schemaCategory").value);
-            if (root) location.hash = `schemas/${encodeURIComponent(this.selection)}/${encodeURIComponent(root.layerId)}/${root.typeId}`;
+            if (root) location.hash = this.rootHash(root);
             else {
                 this.selectRoot(null);
                 location.hash = `schemas/${encodeURIComponent(this.selection)}`;
@@ -1597,7 +1635,7 @@ class SchemaExplorer {
         for (const controller of this.controllers) controller.abort();
         this.controllers.clear();
         this.types.clear();
-        byId("schemaFindSubmit").disabled = !this.root;
+        byId("schemaFindSubmit").disabled = !this.root?.typeId;
     }
 
     /** Discard artifact-local IDs and their UI when returning to inventory or losing access. */
@@ -1606,8 +1644,10 @@ class SchemaExplorer {
         this.cancelPending();
         this.selection = null;
         byId("schemaTree").replaceChildren();
+        byId("schemaContracts").replaceChildren();
         byId("schemaRoots").replaceChildren();
         byId("schemaSummary").replaceChildren();
+        byId("schemaArtifactTools").replaceChildren();
         byId("schemaDetails").hidden = true;
         byId("schemaOverview").hidden = false;
         qs(".history-graph").hidden = false;
@@ -1637,8 +1677,8 @@ class SchemaExplorer {
         }
         if (this.selection !== item.mapSchemaId) this.select(item);
         if (route[2] && route[3]) {
-            const root = this.roots().find(r => r.layerId === route[2] && String(r.typeId) === route[3]);
-            if (root && (this.root?.layerId !== root.layerId || this.root?.typeId !== root.typeId)) {
+            const root = this.roots().find(r => r.layerId === route[2] && String(r.typeId) === route[3] && (!route[4] || r.name === route[4]));
+            if (root && (this.root?.layerId !== root.layerId || this.root?.typeId !== root.typeId || this.root?.name !== root.name)) {
                 this.selectRoot(root);
                 byId("schemaRootTitle").scrollIntoView({block: "start"});
                 byId("schemaRootTitle").focus({preventScroll: true});
@@ -1665,15 +1705,27 @@ class SchemaExplorer {
         byId("schemaTitle").focus({preventScroll: true});
     }
 
+)STATUS"
+        R"STATUS(
     /** Keep the navigation inventory cheap: roots come from /schemas, not descriptor requests. */
     roots() {
         const item = this.inventory.find(candidate => candidate.mapSchemaId === this.selection);
         const layers = item?.layers || [];
         return layers.flatMap(layer => {
-            const roots = layer.featureTypes.length ? layer.featureTypes : [{...layer, name: "Root"}];
-            return roots.filter(root => root.typeId).map(root => ({...root,
-                layerId: layer.layerId, type: layer.type, category: layer.category}));
+            const roots = layer.featureTypes.map(r => ({...r, produced: true}));
+            if (!roots.length || (layer.typeId && !roots.some(r => r.typeId === layer.typeId)))
+                roots.push({...layer, name: roots.length ? "Layer root" : "Root"});
+            return roots.map(root => ({...root, layerSeriesCount: layer.pointSeriesCount,
+                layerCodecCount: layer.pointCodecCount, layerId: layer.layerId, type: layer.type, category: layer.category}));
         });
+    }
+
+    /** A shared physical type cannot identify which produced feature's declarations to browse. */
+    rootHash(root) {
+        const shared = this.roots().some(r => r.layerId === root.layerId && r.typeId === root.typeId && r.name !== root.name);
+        const path = [this.selection, root.layerId, String(root.typeId)];
+        if (shared) path.push(root.name);
+        return "schemas/" + path.map(encodeURIComponent).join("/");
     }
 
     /** Filter layer/type names locally; preserve the selected root when its menu row is filtered. */
@@ -1690,12 +1742,14 @@ class SchemaExplorer {
             }
             const button = this.element("button", "", "button schema-root");
             button.type = "button";
-            button.setAttribute("aria-current", String(this.root?.layerId === root.layerId && this.root?.typeId === root.typeId));
-            button.append(this.element("span", root.name), this.element("small", root.type));
+            button.setAttribute("aria-current", String(this.root?.layerId === root.layerId &&
+                this.root?.typeId === root.typeId && this.root?.name === root.name));
+            button.append(this.element("span", root.name), this.element("small",
+                root.pointSeriesCount ? `${root.pointSeriesCount} series` : root.type));
             if (root.reachabilityComplete === false) button.appendChild(this.element("small", "Partial contract"));
             else if (root.open) button.appendChild(this.element("small", "Open contract"));
             button.addEventListener("click", () => {
-                const hash = `schemas/${encodeURIComponent(this.selection)}/${encodeURIComponent(root.layerId)}/${root.typeId}`;
+                const hash = this.rootHash(root);
                 if (location.hash === `#${hash}`) this.selectRoot(root);
                 else location.hash = hash;
             });
@@ -1709,8 +1763,15 @@ class SchemaExplorer {
         this.root = root;
         if (root) byId("schemaCategory").value = root.category;
         this.renderRoots();
+        const pane = qs(".schema-navigation");
+        const selected = pane.querySelector('[aria-current="true"]');
+        if (selected) {
+            const row = selected.getBoundingClientRect(), nav = pane.getBoundingClientRect();
+            if (row.bottom > nav.bottom) pane.scrollTop += row.bottom - nav.bottom;
+            else if (row.top < nav.top) pane.scrollTop += row.top - nav.top;
+        }
         setText("schemaRootTitle", root ? `${root.layerId} / ${root.name}` : "No declared roots");
-        byId("schemaFind").disabled = !root;
+        byId("schemaFind").disabled = !root?.typeId;
         this.showRoot();
     }
 
@@ -1719,10 +1780,19 @@ class SchemaExplorer {
         this.cancelPending();
         byId("schemaFind").value = "";
         byId("schemaFindClear").hidden = true;
-        setText("schemaSearchStatus", "Find searches descendant field, type and enum names, ignoring case, spaces, underscores and hyphens. Context-only links are excluded.");
+        setText("schemaSearchStatus", "Find physical fields, types and symbols, or declared point series by attribute, output, codec or geometry. Context-only links are not traversed.");
         const tree = byId("schemaTree");
         tree.replaceChildren();
-        if (this.root) tree.appendChild(this.typeNode(this.root.name, this.root.typeId, new Set(), true));
+        const artifact = this.inventory.find(item => item.mapSchemaId === this.selection);
+        if (artifact) byId("schemaArtifactTools").replaceChildren(this.declarations.identityIndex(),
+            this.declarations.keyIndex(this.root?.layerId), this.declarations.typeLookup(artifact.statistics.counts.types));
+        const contracts = byId("schemaContracts");
+        contracts.replaceChildren();
+        if (!this.root) return;
+        if (this.root.pointSeriesCount != null && (this.root.category === "Features" || this.root.layerCodecCount))
+            contracts.appendChild(this.declarations.measurementPanel(this.root));
+        if (this.root.typeId) tree.appendChild(this.typeNode(this.root.name, this.root.typeId, new Set(), true));
+        else tree.appendChild(this.element("p", "No physical root type declared.", "schema-message"));
     }
 
     /** Fetch under the current view generation; repeated references share only this view's request. */
@@ -1750,13 +1820,25 @@ class SchemaExplorer {
         byId("schemaFindSubmit").disabled = true;
         byId("schemaFindClear").hidden = false;
         byId("schemaTree").replaceChildren();
+        byId("schemaContracts").replaceChildren();
         setText("schemaSearchStatus", `Searching ${this.root.layerId} / ${this.root.name}...`);
         try {
-            const result = await this.request({layerId: this.root.layerId, typeId: this.root.typeId, find});
+            const params = {layerId: this.root.layerId, typeId: this.root.typeId, find};
+            if (this.root.produced && this.root.pointSeriesCount != null) params.featureType = this.root.name;
+            const result = await this.request(params);
             if (generation !== this.generation) return;
             const count = result.items.length;
             const partial = result.complete === false ? ` Partial results (${result.reason || "budget reached"}); refine the term or search within a narrower root.` : "";
-            setText("schemaSearchStatus", `${count} matching type(s). Paths are representative, not an exhaustive list of occurrences.${partial}`);
+            const points = result.pointMeasurements;
+            const hits = points?.items?.length || 0;
+            setText("schemaSearchStatus", `${count} matching type(s)${points ? `, ${hits}${points.nextOffset != null ? "+" : ""} point series` : ""}. Type paths are representative.${partial}`);
+            if (hits || points?.nextOffset != null) {
+                const list = await this.declarations.seriesList({view: "pointMeasurements", ...params}, points);
+                if (generation !== this.generation) return;
+                const group = this.declarations.group("Matching point series · use-site declarations", list);
+                group.className += " schema-measurements";
+                byId("schemaContracts").appendChild(group);
+            }
             for (const item of result.items) {
                 const context = item.contexts?.[0];
                 const label = context?.fieldName || item.typename || `Type #${item.typeId}`;
@@ -1779,7 +1861,7 @@ class SchemaExplorer {
                 byId("schemaTree").appendChild(block);
             }
 )STATUS"
-        R"STATUS(            if (!count) byId("schemaTree").appendChild(this.element("p",
+        R"STATUS(            if (!count && !hits && points?.nextOffset == null) byId("schemaTree").appendChild(this.element("p",
                 result.complete === false ? "No matches in the inspected portion. This is not proof of absence." : "No matching declarations in this root.", "empty-state"));
         } catch (error) {
             if (generation === this.generation) setText("schemaSearchStatus", `Search failed: ${error}. You can retry.`);
@@ -1835,6 +1917,7 @@ class SchemaExplorer {
 
     /** Preserve exact integer wrappers; arrays of records become tables, not JSON inside the tree. */
     value(value) {
+        if (value instanceof Node) return value;  // A local, text-only path with component break opportunities.
         if (value === null || value === undefined) return this.element("span", "Unknown", "muted");
         if (typeof value !== "object") return this.element("span", typeof value === "boolean" ? (value ? "Yes" : "No") : String(value));
         if (["int64", "uint64"].includes(value.$mapget)) return this.element("code", value.value);
@@ -1871,19 +1954,30 @@ class SchemaExplorer {
 
     /** Put scalar semantics and feature contracts ahead of the navigable child fields. */
     renderType(content, node) {
-        const {"$ref": reference, namedValues, enum: literals, numericDomain, ...metadata} = node.descriptor;
+        const {"$ref": reference, namedValues, enum: literals, numericDomain, attributeOwners, ...metadata} = node.descriptor;
         content.appendChild(this.properties(metadata));
+        if (node.composition) content.appendChild(this.element("p", {
+            anyOf: "Union: one or more alternatives may match.",
+            oneOf: "Exclusive choice: exactly one alternative must match.",
+            allOf: "Intersection: every listed constraint applies to the same value."
+        }[node.composition], "schema-message"));
+        if (attributeOwners?.length) content.appendChild(this.declarations.owners(attributeOwners));
+        if (node.fieldAliases?.length) content.appendChild(this.disclosure("Lookup-only field aliases", this.value(node.fieldAliases)));
+        if (node.annotationBytes) content.appendChild(this.declarations.lazy("Provider annotations and JSON validation", async () =>
+            this.properties(await this.request({view: "annotations", typeId: node.typeId}))));
+        if (node.baseTypeId) content.appendChild(this.typeNode("Inherited base type", node.baseTypeId, new Set([node.typeId])));
         if (numericDomain) content.appendChild(this.disclosure("Numeric encoding and units", this.properties(numericDomain)));
-        if (namedValues?.length) content.appendChild(this.disclosure(`Named values (${namedValues.length})`, this.value(namedValues)));
+        if (namedValues?.length) content.appendChild(this.disclosure(`${metadata.bitWidth ? "Named masks" : "Named values"} (${namedValues.length})`, this.value(namedValues)));
         if (literals?.length) content.appendChild(this.disclosure(`Enum values (${literals.length})`, this.value(literals)));
         if (node.descriptor.open) content.appendChild(this.element("p",
             "Open contract: additional fields can occur beyond the declarations shown here.", "schema-message"));
         if (["any", "unknown"].includes(node.descriptor.kind)) content.appendChild(this.element("p",
             "The provider has not declared a more specific value contract for this type.", "schema-message"));
         for (const type of node.featureTypes || []) {
-            content.appendChild(this.disclosure(`${type.name}: identifier compositions`, this.value(type.uniqueIdCompositions || [])));
+            content.appendChild(this.disclosure(`${type.name}: identifier compositions`, this.declarations.compositions(type.uniqueIdCompositions || [])));
             content.appendChild(this.disclosure(`${type.name}: outgoing relations`, type.forwardRelationsKnown
                 ? this.value(type.forwardRelations || []) : this.element("p", "This provider has not declared its relation inventory.", "schema-message")));
+            content.appendChild(this.declarations.incoming(type.name, type.layerId));
         }
     }
 
@@ -1924,7 +2018,7 @@ class SchemaExplorer {
         const element = this.element("details", "", "schema-branch");
         element.dataset.typeId = id;
         const summary = this.element("summary", label);
-        const badge = this.element("span", `${this.typeLabel(descriptor)} / #${id}`, "schema-kind");
+        const badge = this.element("span", Object.keys(descriptor).length ? `${this.typeLabel(descriptor)} / #${id}` : `#${id}`, "schema-kind");
         summary.append(document.createTextNode(" "), badge);
         element.appendChild(summary);
         if (ancestors.has(id)) {
@@ -1957,8 +2051,8 @@ class SchemaExplorer {
                 for (const group of ["fields", "elements", "alternatives"]) {
                     for (const [index, edge] of (node[group] || []).entries()) {
                         const refs = Array.isArray(edge.$ref) ? edge.$ref : [edge.$ref];
-                        const field = group === "fields" ? edge.name : group === "elements" ? "Array elements" : `Choice ${index + 1}:`;
-                        const flags = [edge.required === true ? "required" : edge.required === false ? "optional" : "", edge.role || ""].filter(Boolean);
+                        const field = group === "fields" ? edge.name : group === "elements" ? "Array elements" : `${node.composition === "allOf" ? "Constraint" : "Choice"} ${index + 1}:`;
+                        const flags = [edge.required === true ? "required" : edge.required === false ? "optional" : "", edge.role || "", edge.multimap ? "repeated key" : ""].filter(Boolean);
                         const name = flags.length ? `${field} (${flags.join(", ")})` : field;
                         for (const ref of refs) members.push({name: `${name} ${this.typeLabel(edge.descriptor)}`, element: Number.isInteger(ref) && ref > 0
                             ? this.typeNode(name, ref, next, false, edge.descriptor) : this.element("p", `${name}: unspecified type`, "schema-message")});

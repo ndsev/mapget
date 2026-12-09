@@ -68,6 +68,20 @@ DataSourceCatalogSourceUpdate makeSourceCatalogSourceUpdate(DataSourceCatalogEnt
 
 namespace mapget::detail
 {
+void RegisteredDataSource::prepareCoverage()
+{
+    coverage.clear();
+    for (auto const& [id, layer] : info->layers_)
+        coverage.emplace(id, CoverageQuery(*layer));
+}
+
+bool RegisteredDataSource::permits(SpatialExtentPolicy const& policy, std::string const& layerId,
+    PartitionId partition) const
+{
+    if (!policy.limits(info->mapId_) || partition.kind() != PartitionKind::Tile) return true;
+    auto found = coverage.find(layerId);
+    return found == coverage.end() || found->second.permits(partition.tileId());
+}
 
 bool RegisteredDataSource::authorized(std::optional<ClientAuthorization> const& headers) const
 {
@@ -116,7 +130,9 @@ DataSourceRegistry::add(DataSource::Ptr dataSource, std::optional<std::string> s
         raise("Tried to add a null data source.");
     }
 
-    auto info = std::make_shared<DataSourceInfo const>(cloneDataSourceInfo(dataSource->info()));
+    auto metadata = cloneDataSourceInfo(dataSource->info());
+    dataSource->displayLabels().apply(metadata);
+    auto info = std::make_shared<DataSourceInfo const>(std::move(metadata));
     if (info->stringPoolId_.empty()) {
         raise("Tried to register a datasource with an empty string-pool ID.");
     }
@@ -164,6 +180,7 @@ DataSourceRegistry::add(DataSource::Ptr dataSource, std::optional<std::string> s
         .sourceId = std::move(effectiveSourceId),
     });
     registered->metadataMemory = registered->info->memoryUsage().total();
+    registered->prepareCoverage();
     auto next = sources_;
     next.push_back(registered);
     compose(next);  // Failure leaves the published registry and all running generations untouched.
@@ -590,6 +607,7 @@ void Service::Impl::launchDataSourceConstruction(
                             },
                         };
                         context.retryAttempt = retryAttempt;
+                        context.cacheDefaults = scheduler_.cacheDefaults();
                         auto dataSource =
                             DataSourceConfigService::get().makeDataSource(configNode, context);
                         if (!dataSource) {
@@ -632,21 +650,20 @@ void Service::Impl::launchDataSourceConstruction(
                 }
                 catch (std::exception const& error) {
                     if (isCurrentConstruction(generation)) {
-                        markCatalogConstructionFailed(
-                            generation,
-                            fmt::format(
-                                "Exception while making datasource at index {}: {}",
-                                configIndex,
-                                error.what()));
+                        auto message = fmt::format(
+                            "Exception while making datasource at index {}: {}",
+                            configIndex,
+                            error.what());
+                        log().error("{}", message);
+                        markCatalogConstructionFailed(generation, std::move(message));
                     }
                 }
                 catch (...) {
                     if (isCurrentConstruction(generation)) {
-                        markCatalogConstructionFailed(
-                            generation,
-                            fmt::format(
-                                "Unknown exception while making datasource at index {}.",
-                                configIndex));
+                        auto message = fmt::format(
+                            "Unknown exception while making datasource at index {}.", configIndex);
+                        log().error("{}", message);
+                        markCatalogConstructionFailed(generation, std::move(message));
                     }
                 }
                 finish();

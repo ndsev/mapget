@@ -7,6 +7,7 @@
 #include "mapget/service/locate.h"
 #include "mapget/service/memcache.h"
 #include "mcp-test-issuer.h"
+#include "shape-point-lane-fixture.h"
 
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
@@ -24,6 +25,7 @@ namespace
 class NativeSource : public DataSource
 {
 public:
+    using DataSource::fill;
     DataSourceInfo metadata = DataSourceInfo::fromJson(NativeJson::parse(R"({
         "mapId":"Native", "stringPoolId":"native", "maxParallelJobs":1,
         "layers":{"Road":{"featureTypes":[{"name":"Road","uniqueIdCompositions":[[
@@ -187,6 +189,33 @@ public:
         if (request.getIntIdPart("id") == 1)
             return {LocateCandidate(key, "Road.1")};
         return {};
+    }
+};
+
+/** Serve the same measured lane as the filter/inspection fixture over the native MCP tool. */
+class NativeMarkerSource final : public NativeSource
+{
+    PartitionFeatureLayer::Ptr lane_ = test::shapePointLane(false, "adas-measurement-point");
+
+public:
+    using NativeSource::fill;
+    NativeMarkerSource()
+    {
+        metadata.layers_.clear();
+        metadata.layers_.emplace("Lane", lane_->layerInfo());
+        metadata.schemaId_.clear();
+        metadata.setMapSchema(lane_->layerSchema()->mapSchema());
+    }
+    void fill(PartitionFeatureLayer::Ptr const& tile) override
+    {
+        PartitionFeatureLayer::CloneCache clones;
+        tile->setGeometryAnchor(lane_->geometryAnchor());
+        tile->clone(
+            clones,
+            lane_,
+            *lane_->at(0),
+            "Lane",
+            {{"tileId", int64_t{545555028}}, {"laneId", int64_t{2}}});
     }
 };
 
@@ -824,6 +853,28 @@ TEST_CASE("Native coverage summarizes large sparse masks with real covered sampl
     CHECK(source->fills == 0);
 }
 
+TEST_CASE("Native coverage selects data-level domains without confusing their grid resolution", "[mcp-native]")
+{
+    auto source = std::make_shared<NativeSource>();
+    auto coarse = TileId::fromTileXY(10, 10, 9), fine = TileId::fromTileXY(160, 160, 13);
+    auto layer = source->metadata.layers_.at("Road");
+    layer->zoomLevels_ = {13, 15};
+    layer->coverage_ = {{coarse, coarse, {}}};
+    layer->coverageByLevel_ = std::map<int, LevelCoverage>{
+        {13, {{{fine, fine, {}}}, true}}, {15, {{{coarse, coarse, {}}}, true}}};
+    NativeFixture fixture(false, source);
+    for (auto [level, tile] : {std::pair{13, fine}, std::pair{15, coarse}}) {
+        auto info = fixture.call("mapget_get_coverage",
+            {{"mapId", "Native"}, {"layerId", "Road"}, {"level", level}})["result"]["items"][0];
+        CHECK(info["coverageComplete"] == true);
+        CHECK(info["dataLevel"] == level);
+        REQUIRE(info["ranges"].size() == 1);
+        CHECK(info["ranges"][0]["min"] == tile.value());
+        CHECK(info["ranges"][0]["level"] == tile.level());
+    }
+    CHECK(source->fills == 0);
+}
+
 TEST_CASE("Native coverage never returns a truncated sparse mask", "[mcp-native]")
 {
     auto source = std::make_shared<NativeSource>();
@@ -1049,6 +1100,34 @@ TEST_CASE(
          {"featureIds", {"Road.1"}},
          {"query", "typeId"}});
     CHECK(locate["result"]["items"].size() == 1);
+}
+
+TEST_CASE(
+    "Native attribute extraction includes an appended measurement anchor",
+    "[mcp-native][point-marker]")
+{
+    auto source = std::make_shared<NativeMarkerSource>();
+    auto cancelled = []
+    {
+        return true;
+    };
+    CHECK_THROWS_AS(source->fill(PartitionFeatureLayer::Ptr{}, cancelled), TileLoadCancelled);
+    CHECK_THROWS_AS(source->fill(PartitionSourceDataLayer::Ptr{}, cancelled), TileLoadCancelled);
+    NativeFixture fixture(false, source);
+    auto args = NativeFixture::selection("Lane");
+    args["partitions"][0]["id"] = 545555028;
+    args["scope"] = "attribute";
+    args["attributeName"] = "CURVATURE";
+    args["query"] = "$samples.curvature.*.contributors.*.recordIndex";
+    args["geometry"] = true;
+    auto reply = fixture.call("mapget_extract_features", args);
+    INFO(reply.dump());
+    auto const& rows = reply.at("result").at("items");
+    REQUIRE(rows.size() == 2);
+    CHECK(rows[0]["validityIndex"] == 0);
+    CHECK(rows[1]["validityIndex"] == 1);
+    CHECK(rows[1]["values"].at(0) == NativeJson::array({0}));
+    CHECK(rows[1]["geometry"]["coordinates"].size() == 1);
 }
 
 TEST_CASE(

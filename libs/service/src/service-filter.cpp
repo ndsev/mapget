@@ -82,6 +82,10 @@ makeFilterStatusJson(FeatureLayerFilterTilesRequest const& request, std::string 
     if (request.sourceId_) {
         status["sourceId"] = *request.sourceId_;
     }
+    status["excludedPartitions"] = nlohmann::json::array();
+    for (auto const& partition : request.excludedPartitionIds_)
+        status["excludedPartitions"].push_back(partition.toJson());
+    status["spatialExtentRestricted"] = request.spatialExtentRestricted_.load();
     return status;
 }
 
@@ -113,6 +117,7 @@ bool FilterRequestExecution::SourceTileContribution::Lifetime::expiresBefore(Lif
 void FilterRequestExecution::SourceTileContribution::addMemoryUsage(MemoryUsageBreakdown& usage)
     const
 {
+    usage.add("dependency-strings", stringMemoryUsage(dependency_.sourceId_));
     usage.add("warnings", stringVectorMemoryUsage(warnings_));
     if (error_)
         usage.add("error", stringMemoryUsage(*error_));
@@ -269,6 +274,30 @@ void FilterRequestExecution::RelationTargetTileState::addMemoryUsage(MemoryUsage
     }
 }
 
+static void accountChannel(MemoryUsageBreakdown& usage, FeatureLayerFilterChannel const& channel)
+{
+    auto optionalString = [&usage](std::optional<std::string> const& value)
+    {
+        if (value)
+            usage.add("filter-channel-strings", stringMemoryUsage(*value));
+    };
+    usage.add("filter-channel-strings", stringMemoryUsage(channel.channelId_));
+    optionalString(channel.featureFilter_);
+    optionalString(channel.schemaId_);
+    optionalString(channel.entryFilter_);
+    optionalString(channel.geometryName_);
+    if (channel.pointSeries_) {
+        optionalString(channel.pointSeries_->attributeLayerType_);
+        optionalString(channel.pointSeries_->attributeType_);
+        optionalString(channel.pointSeries_->field_);
+    }
+    if (channel.relation_)
+        optionalString(channel.relation_->relationNamePattern_);
+    usage.add("filter-feature-types", stringVectorMemoryUsage(channel.featureTypes_));
+    usage.add("filter-feature-fields", stringVectorMemoryUsage(channel.featureFields_));
+    usage.add("filter-entry-fields", stringVectorMemoryUsage(channel.entryFields_));
+}
+
 /** Estimate request orchestration storage while holding the coordination mutex. */
 [[nodiscard]] uint64_t FilterRequestExecution::orchestrationBytesLocked() const
 {
@@ -314,28 +343,8 @@ void FilterRequestExecution::RelationTargetTileState::addMemoryUsage(MemoryUsage
     }
     usage.add("filter-id", stringMemoryUsage(request->filter_.filterId_));
     usage.add("filter-channels", vectorMemoryUsage(request->filter_.channels_));
-    for (auto const& channel : request->filter_.channels_) {
-        usage.add("filter-channel-strings", stringMemoryUsage(channel.channelId_));
-        if (channel.featureFilter_) {
-            usage.add("filter-channel-strings", stringMemoryUsage(*channel.featureFilter_));
-        }
-        if (channel.schemaId_)
-            usage.add("filter-channel-strings", stringMemoryUsage(*channel.schemaId_));
-        if (channel.entryFilter_) {
-            usage.add("filter-channel-strings", stringMemoryUsage(*channel.entryFilter_));
-        }
-        if (channel.geometryName_) {
-            usage.add("filter-channel-strings", stringMemoryUsage(*channel.geometryName_));
-        }
-        if (channel.relation_ && channel.relation_->relationNamePattern_) {
-            usage.add(
-                "filter-channel-strings",
-                stringMemoryUsage(*channel.relation_->relationNamePattern_));
-        }
-        usage.add("filter-feature-types", stringVectorMemoryUsage(channel.featureTypes_));
-        usage.add("filter-feature-fields", stringVectorMemoryUsage(channel.featureFields_));
-        usage.add("filter-entry-fields", stringVectorMemoryUsage(channel.entryFields_));
-    }
+    for (auto const& channel : request->filter_.channels_)
+        accountChannel(usage, channel);
     usage.add(
         "filter-bindings",
         {
@@ -523,8 +532,11 @@ void FilterRequestExecution::configure(
                     // Sorting nine direct lookups by source index preserves
                     // processing order without scanning the complete source
                     // union once for every output.
-                    dependenciesBySourceIndex
-                        .emplace_back(sourceIndexByTile.at(sourcePartitionId), sourcePartitionId);
+                    // Coverage can remove halo cells before scheduling. They are
+                    // not outstanding dependencies and must not delay completion.
+                    if (auto found = sourceIndexByTile.find(sourcePartitionId);
+                        found != sourceIndexByTile.end())
+                        dependenciesBySourceIndex.emplace_back(found->second, sourcePartitionId);
                 }
             }
             std::ranges::sort(
@@ -1143,10 +1155,7 @@ FilterRequestExecution::commitSource(
             });
         }
 
-        auto const dependency = TileSubsetDependency{
-            MapPartitionKey(source),
-            result.sourceFeatureCount_,
-        };
+        auto const dependency = TileSubsetDependency::fromSource(source);
         for (auto const& dependent : dependentOutputsBySource[sourceIndex]) {
             auto& output = outputs[dependent.outputIndex_];
             if (output.state_ != OutputTileState::State::Pending) {
@@ -1243,10 +1252,7 @@ tl::expected<void, simfil::Error> FilterRequestExecution::addRelationTargetContr
         });
     }
     SourceTileContribution targetContribution{
-        TileSubsetDependency{
-            targetKey,
-            static_cast<uint32_t>(targetLayer.size()),
-        },
+        TileSubsetDependency::fromSource(targetLayer),
         {},
         {},
         {},
@@ -1654,14 +1660,19 @@ void FilterRequestExecution::scheduleRelationTarget(MapPartitionKey const& targe
         targetKey.layerId_,
         std::vector<PartitionId>{targetKey.partitionId_});
     child->sourceId_ = request->sourceId_;
+    child->spatialExtentPolicy_ = request->filter_.spatialExtentPolicy_;
     child->setWorkAdmissionGate(request->workAdmissionGate_);
     auto self = shared_from_this();
     child->onFeatureLayer([self, targetKey](PartitionFeatureLayer::Ptr layer)
                           { self->collectRelationTarget(targetKey, std::move(layer)); });
-    child->onDone_ = [self, targetKey](RequestStatus status)
+    child->onDone_ = [self, targetKey, weakChild = std::weak_ptr<LayerTilesRequest>(child)](RequestStatus status)
     {
+        auto completedChild = weakChild.lock();
+        if (completedChild && !completedChild->excludedPartitionIds_.empty()) self->request->spatialExtentRestricted_ = true;
         self->completeUnavailableRelationTarget(
             targetKey,
+            (completedChild && !completedChild->excludedPartitionIds_.empty()) ?
+                fmt::format("Relation target outside spatial extent: {}.", targetKey.toString()) :
             status == RequestStatus::Success ?
                 fmt::format(
                     "Relation target request completed without tile {}.",
@@ -2026,6 +2037,8 @@ FilterRequestExecution::finalizeOutput(ReadyOutput ready)
             ready.layer_->addWarning(local ? warning : fmt::format("{}: {}", key.toString(), warning));
     };
     // Rebuild diagnostics from all dependencies, including halo and relation tiles.
+    if (request->spatialExtentRestricted_)
+        ready.layer_->addWarning("Spatial extent restricted the dependency scope of this result.");
     ready.layer_->setError(std::nullopt);
     ready.layer_->setErrorCode(std::nullopt);
     for (auto& contribution : ready.contributions_) {
@@ -2674,6 +2687,20 @@ detail::FilterRequestExecution::processingPartitionIds(
     return result;
 }
 
+static std::optional<std::string>
+invalidChannel(FeatureLayerFilterRequest const& filter, std::string const& schemaId)
+{
+    for (auto const& channel : filter.channels_) {
+        if (channel.isShapePoint() || channel.pointSeries_) {
+            if (auto valid = channel.validateScopeOptions(); !valid)
+                return valid.error().message;
+        }
+        if (channel.schemaId_ && *channel.schemaId_ != schemaId)
+            return "Search schema changed; prepare the confirmed query again.";
+    }
+    return {};
+}
+
 bool detail::FilterRequestExecution::start(
     Service::Impl& service,
     FeatureLayerFilterTilesRequest::Ptr const& request,
@@ -2703,17 +2730,30 @@ bool detail::FilterRequestExecution::start(
         return false;
     }
 
-    for (auto const& channel : request->filter_.channels_) {
-        if (channel.schemaId_ && *channel.schemaId_ != registration->info->schemaId_)
-            return rejectStart(
-                request,
-                "Search schema changed; prepare the confirmed query again.");
-    }
+    if (auto error = invalidChannel(request->filter_, registration->info->schemaId_))
+        return rejectStart(request, *error);
 
     if (std::ranges::any_of(
             request->tileIds_,
             [&](auto const& id) { return id.kind() != context.partitionKind_; }))
         return rejectStart(request, "Requested partition kind does not match layer metadata.");
+    // Retire excluded roots before expansion, capacity, or payload acquisition.
+    std::erase_if(request->tileIds_, [&](PartitionId const& partition) {
+        if (registration->permits(request->filter_.spatialExtentPolicy_, request->layerId_, partition))
+            return false;
+        request->excludedPartitionIds_.push_back(partition);
+        request->spatialExtentRestricted_ = true;
+        request->priorityPartitionIds_.erase(partition);
+        return true;
+    });
+    std::erase_if(request->exactRoots_, [&](FeatureLayerFilterRoot const& root) {
+        return std::ranges::find(request->tileIds_, root.partitionId_) == request->tileIds_.end();
+    });
+    if (request->tileIds_.empty()) {
+        request->notifyProgress(makeFilterStatusJson(*request, "Success"));
+        request->setStatus(RequestStatus::Success);
+        return true;
+    }
     auto const activeChannels = request->filter_.activeChannels();
     bool hasPointGroups = false;
     for (size_t index = 0; index < activeChannels.size(); ++index) {
@@ -2740,6 +2780,14 @@ bool detail::FilterRequestExecution::start(
         return rejectStart(request, tileIdsToProcess.error().message);
     }
 
+    // Configure only admitted dependencies so excluded halo tiles never remain pending.
+    std::erase_if(*tileIdsToProcess, [&](PartitionId const& partition) {
+        bool excluded = !registration->permits(
+            request->filter_.spatialExtentPolicy_, request->layerId_, partition);
+        if (excluded) request->spatialExtentRestricted_ = true;
+        return excluded;
+    });
+
     std::vector<PartitionId> prioritySourcePartitionIds;
     prioritySourcePartitionIds.reserve(prioritySourceMembership.size());
     std::ranges::copy_if(
@@ -2753,6 +2801,7 @@ bool detail::FilterRequestExecution::start(
         *tileIdsToProcess,
         prioritySourcePartitionIds);
     childRequest->sourceId_ = request->sourceId_;
+    childRequest->spatialExtentPolicy_ = request->filter_.spatialExtentPolicy_;
     childRequest->setWorkAdmissionGate(request->workAdmissionGate_);
     {
         std::lock_guard lock(request->childRequestsMutex_);

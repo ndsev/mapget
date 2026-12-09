@@ -204,6 +204,102 @@ TEST_CASE(
 }
 
 TEST_CASE(
+    "MapSchema add-ons can address features by a declared alternate ID",
+    "[mapschema][composition]")
+{
+    using Policy = MapSchema::IdentityPolicy;
+    FeatureTypeInfo lane{
+        "Lane",
+        {
+            {{"tileId", {}, IdPartDataType::I32}, {"laneId", {}, IdPartDataType::U32}},
+            {{"tileId", {}, IdPartDataType::I32},
+             {"laneGroupId", {}, IdPartDataType::U32}, {"laneIndex", {}, IdPartDataType::I32}},
+        },
+    };
+    auto make = [](FeatureTypeInfo const& identity) {
+        auto schema = std::make_shared<MapSchema>();
+        (void)schema->newLayer("Lane", LayerType::Features)->newFeature(identity);
+        schema->finalize();
+        return schema;
+    };
+    auto base = make(lane);
+    lane.uniqueIdCompositions_.erase(lane.uniqueIdCompositions_.begin());
+
+    SECTION("The effective schema retains both base IDs and their order")
+    {
+        lane.uniqueIdCompositions_.front().front().description_ = "Add-on tile ID";
+        auto addon = make(lane);
+        std::vector<MapSchema::ConstPtr> inputs{base, addon};
+        auto combined = MapSchema::compose({}, inputs, Policy::BaseWithAddOns);
+        CHECK(combined->getTypeInfo("Lane").sameIdentity(base->getTypeInfo("Lane")));
+        CHECK(decode(*combined)->getTypeInfo("Lane").sameIdentity(base->getTypeInfo("Lane")));
+        auto feature = combined->schemaType(combined->layer("Lane")->featureSchema("Lane"));
+        CHECK(feature.field("tileId"));
+        CHECK(feature.field("laneId"));
+        CHECK_FALSE(feature.field("laneGroupId"));
+        CHECK_FALSE(feature.field("laneIndex"));
+        CHECK(addon->getTypeInfo("Lane").compositions().size() == 1);
+        CHECK_THROWS_WITH(MapSchema::compose({}, inputs), "Conflicting map-wide feature identity: Lane");
+        std::ranges::reverse(inputs);
+        CHECK_THROWS_WITH(
+            MapSchema::compose({}, inputs, Policy::BaseWithAddOns),
+            "Conflicting map-wide feature identity: Lane");
+    }
+    SECTION("Identity-only add-ons have no payload contract to merge")
+    {
+        auto addon = std::make_shared<MapSchema>();
+        auto layer = addon->importLayer("Lane", LayerType::Features, nullptr, std::span(&lane, 1));
+        addon->finalize();
+        auto combined = MapSchema::compose(
+            {}, std::vector<MapSchema::ConstPtr>{base, addon}, Policy::BaseWithAddOns);
+        auto root = combined->layer("Lane")->featureSchema("Lane");
+        auto feature = combined->schemaType(root);
+        CHECK(feature.field("laneId"));
+        CHECK(feature.nullable() == std::optional<bool>{false});
+        CHECK_FALSE(feature.open());
+        CHECK(combined->remapSchema(addon->schemaId(), layer->featureSchema("Lane")) == root);
+    }
+    SECTION("An unknown alternate ID is still a conflict")
+    {
+        lane.uniqueIdCompositions_.front().front().datatype_ = IdPartDataType::U32;
+        CHECK_THROWS_WITH(
+            MapSchema::compose({}, std::vector<MapSchema::ConstPtr>{base, make(lane)},
+                               Policy::BaseWithAddOns),
+            "Conflicting map-wide feature identity: Lane");
+    }
+    SECTION("All add-on compositions must match, even the zero-part ID")
+    {
+        lane.uniqueIdCompositions_.emplace_back();
+        // The known alternate must not hide an undeclared empty ID.
+        std::vector<MapSchema::ConstPtr> inputs{base, make(lane)};
+        CHECK_THROWS_WITH(
+            MapSchema::compose({}, inputs, Policy::BaseWithAddOns),
+            "Conflicting map-wide feature identity: Lane");
+
+        auto canonical = base->getTypeInfo("Lane").toDeclaration();
+        canonical.uniqueIdCompositions_.emplace_back();
+        inputs.front() = make(canonical);
+        auto combined = MapSchema::compose({}, inputs, Policy::BaseWithAddOns);
+        CHECK(combined->getTypeInfo("Lane").sameIdentity(canonical));
+    }
+    SECTION("Add-ons cannot redefine IDs of a type missing from the base")
+    {
+        lane.name_ = "AddOnOnly";
+        auto first = make(lane);
+        auto combined = MapSchema::compose(
+            {},
+            std::vector<MapSchema::ConstPtr>{base, first},
+            Policy::BaseWithAddOns);
+        CHECK(combined->getTypeInfo("AddOnOnly").sameIdentity(first->getTypeInfo("AddOnOnly")));
+        lane.uniqueIdCompositions_.front().front().datatype_ = IdPartDataType::U32;
+        CHECK_THROWS_WITH(
+            MapSchema::compose({}, std::vector<MapSchema::ConstPtr>{base, first, make(lane)},
+                               Policy::BaseWithAddOns),
+            "Conflicting map-wide feature identity: AddOnOnly");
+    }
+}
+
+TEST_CASE(
     "MapSchema composition rejects contradictory common field meaning",
     "[mapschema][composition]")
 {

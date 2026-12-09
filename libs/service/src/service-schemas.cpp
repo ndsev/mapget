@@ -28,6 +28,7 @@ void DataSourceRegistry::compose(std::vector<RegisteredDataSource::Ptr>& sources
         replacement->addOns = std::move(addons);
         replacement->info = replacement->nativeInfo;
         if (replacement->addOns.empty()) {
+            replacement->prepareCoverage();
             replacement->metadataMemory = replacement->info->memoryUsage().total();
             source = std::move(replacement);
             continue;
@@ -39,11 +40,14 @@ void DataSourceRegistry::compose(std::vector<RegisteredDataSource::Ptr>& sources
         // Native add-on iteration remains in registration order. Only graph composition is
         // canonicalized by immutable content so startup timing cannot change its identity.
         std::map<std::string, MapSchema::ConstPtr> contributions;
+        std::map<std::string, std::set<std::string>> addedLayerLabels;
         for (auto const& addon : replacement->addOns) {
             auto const& native = *addon->nativeInfo;
             if (!native.mapSchema_ || !base)
                 throw std::invalid_argument("Add-on composition requires finalized schema owners.");
             for (auto const& [name, layer] : native.layers_) {
+                if (!source->nativeInfo->layers_.contains(name) && layer->layerLabel_)
+                    addedLayerLabels[name].insert(*layer->layerLabel_);
                 if (layer->type_ != LayerType::Features)
                     throw std::invalid_argument("Add-on contributions must be feature layers.");
                 if (auto existing = metadata.getLayer(name, false)) {
@@ -51,6 +55,10 @@ void DataSourceRegistry::compose(std::vector<RegisteredDataSource::Ptr>& sources
                         existing->partitionKind_ != layer->partitionKind_)
                         throw std::invalid_argument(
                             "Add-on layer kind/partition conflicts with the base map: " + name);
+                    // Base bounds cannot exclude contributions until full composition is available.
+                    existing->coverageComplete_ = false;
+                    if (existing->coverageByLevel_)
+                        for (auto& [level, domain] : *existing->coverageByLevel_) domain.complete_ = false;
                 }
                 else if (layer->partitionKind_ == PartitionKind::Object)
                     throw std::invalid_argument(
@@ -79,6 +87,16 @@ void DataSourceRegistry::compose(std::vector<RegisteredDataSource::Ptr>& sources
             if (native.mapFormat_.name_.empty())
                 format.subsystems_.emplace("mapget.legacy-addon", "v1:" + native.schemaId_);
         }
+        for (auto const& [name, labels] : addedLayerLabels) {
+            auto& label = metadata.layers_.at(name)->layerLabel_;
+            if (labels.size() == 1) label = *labels.begin();
+            else {
+                label.reset();
+                log().warn("Conflicting add-on labels for '{}/{}'; using the layer ID.",
+                           metadata.mapId_, name);
+            }
+        }
+        source->dataSource->displayLabels().apply(metadata);
         if (!contributions.empty()) {
             // An unnamed legacy base has no family to retain; give only that compatibility
             // case a reserved family, never derive format identity from a display map name.
@@ -90,13 +108,16 @@ void DataSourceRegistry::compose(std::vector<RegisteredDataSource::Ptr>& sources
                 owners.push_back(owner);
             metadata.mapFormat_ = {};
             metadata.schemaId_.clear();
-            metadata.setMapSchema(MapSchema::compose(std::move(format), owners));
+            metadata.setMapSchema(MapSchema::compose(
+                std::move(format), owners, MapSchema::IdentityPolicy::BaseWithAddOns));
             replacement->info = std::make_shared<DataSourceInfo const>(std::move(metadata));
         }
-        else if (metadata.layers_.size() != replacement->nativeInfo->layers_.size()) {
+        else {
+            // Coverage can change even when the composed schema and layer list are identical.
             metadata.setMapSchema(base);
             replacement->info = std::make_shared<DataSourceInfo const>(std::move(metadata));
         }
+        replacement->prepareCoverage();
         replacement->metadataMemory = replacement->info->memoryUsage().total();
         if (replacement->info != replacement->nativeInfo)
             replacement->metadataMemory += replacement->nativeInfo->memoryUsage().total();
@@ -228,12 +249,15 @@ nlohmann::json DataSourceRegistry::schemaInventory(
                             checkpoint();
                         auto root = rootMetadata(layer->featureSchema(type));
                         root["name"] = type;
+                        root["pointSeriesCount"] = layer->pointSeries(type).size();
                         types.push_back(std::move(root));
                     }
                     auto entry = rootMetadata(layer->rootSchema());
                     entry["layerId"] = name;
                     entry["type"] = layer->layerType();
                     entry["category"] = category;
+                    entry["pointSeriesCount"] = layer->pointSeries().size();
+                    entry["pointCodecCount"] = layer->pointCodecs().size();
                     entry["featureTypes"] = std::move(types);
                     layers.push_back(std::move(entry));
                 }

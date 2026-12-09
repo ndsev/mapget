@@ -23,6 +23,7 @@ add_library(mapget-http-service STATIC
   src/object-discovery-handler.cpp
   src/sources-handler.cpp
   src/schema-handler.cpp
+  src/schema-inspection.cpp
   src/status-handler.cpp
   src/status-page.h
   src/status-page.cpp

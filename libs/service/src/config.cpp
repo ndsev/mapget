@@ -244,6 +244,50 @@ AuthClaimRequirements parseAuthClaims(YAML::Node const& descriptor)
     return result;
 }
 
+/** Common source-scoped label schema; semantic matching is validated by the model. */
+nlohmann::json displayLabelsSchema()
+{
+    auto text = nlohmann::json{{"type", "string"}, {"minLength", 1},
+                               {"maxLength", DisplayLabelRules::MaxTextBytes}};
+    return {{"type", "array"}, {"maxItems", DisplayLabelRules::MaxRules},
+            {"items", {{"type", "object"}, {"additionalProperties", false},
+                       {"properties", {{"mapId", text}, {"layerId", text},
+                                       {"mapLabel", text}, {"layerLabel", text}}},
+                       {"oneOf", nlohmann::json::array({
+                           {{"required", {"mapLabel"}}, {"not", {{"anyOf", {
+                               {{"required", {"layerId"}}}, {{"required", {"layerLabel"}}}}}}}},
+                           {{"required", {"layerId", "layerLabel"}},
+                            {"not", {{"required", {"mapLabel"}}}}}})}}}};
+}
+
+/** Label rule scalars are text, including numeric IDs and labels such as "false". */
+nlohmann::json displayLabelsJson(YAML::Node const& labels)
+{
+    if (!labels.IsSequence()) throw std::invalid_argument("Labels must be an array.");
+    auto result = nlohmann::json::array();
+    for (auto const& entry : labels) {
+        if (!entry.IsMap()) throw std::invalid_argument("Label rules must be objects.");
+        auto rule = nlohmann::json::object();
+        for (auto const& field : entry) {
+            if (!field.first.IsScalar() || !field.second.IsScalar())
+                throw std::invalid_argument("Label rule fields must be text.");
+            auto key = field.first.as<std::string>();
+            if (rule.contains(key)) throw std::invalid_argument("Duplicate label rule field: " + key);
+            rule[key] = field.second.as<std::string>();
+        }
+        result.push_back(std::move(rule));
+    }
+    return result;
+}
+
+/** Parse common rules once with the same validation used by preference clients. */
+DisplayLabelRules parseDisplayLabels(nlohmann::json const& rules)
+{
+    auto result = DisplayLabelRules::fromJson(rules);
+    if (!result) throw std::invalid_argument(result.error());
+    return std::move(*result);
+}
+
 void applyGenericDataSourceOptions(DataSource& dataSource, YAML::Node const& descriptor)
 {
     auto readTtl = [&](char const* name)
@@ -264,6 +308,8 @@ void applyGenericDataSourceOptions(DataSource& dataSource, YAML::Node const& des
         dataSource.setErrorTileTtl(readTtl("error-tile-ttl"));
     if (descriptor["empty-tile-ttl"])
         dataSource.setEmptyTileTtl(readTtl("empty-tile-ttl"));
+    if (descriptor["labels"])
+        dataSource.setDisplayLabels(parseDisplayLabels(displayLabelsJson(descriptor["labels"])));
 
     for (auto const& [key, value] : parseAuthHeaderAlternatives(descriptor)) {
         dataSource.requireAuthHeaderRegexMatchOption(key, value);
@@ -788,6 +834,7 @@ nlohmann::json DataSourceConfigService::getDataSourceConfigSchema() const
         if (!properties.contains("auth-header"))
             properties["auth-header"] = authHeaderSchema();
         properties["auth-claims"] = authClaimsSchema();
+        properties["labels"] = displayLabelsSchema();
 
         auto& required = schema["required"];
         if (!required.is_array())
@@ -816,6 +863,7 @@ nlohmann::json DataSourceConfigService::getDataSourceConfigSchema() const
           {"error-tile-ttl", retryTtlSchema("error")},
           {"empty-tile-ttl", retryTtlSchema("empty")},
           {"auth-header", authHeaderSchema()},
+          {"labels", displayLabelsSchema()},
           {"auth-claims", authClaimsSchema()}}},
         {"required", nlohmann::json::array({"type"})},
         {"additionalProperties", true}};
@@ -1014,6 +1062,7 @@ void DataSourceConfigService::validateDataSourceConfig(nlohmann::json json) cons
     }
     auto _ = validator_->validate(json);
     for (auto const& source : json.at("sources")) {
+        if (source.contains("labels")) (void)parseDisplayLabels(source.at("labels"));
         auto const descriptor = jsonToYaml(source);
         (void)parseAuthHeaderAlternatives(descriptor);
         (void)parseAuthClaims(descriptor);
@@ -1041,6 +1090,9 @@ void DataSourceConfigService::validateDataSourceConfig(YAML::Node yaml) const
         if (auto n = yaml[key])
             filtered[key] = yamlToJson(n, false);
     }
+    for (size_t i = 0; i < yaml["sources"].size(); ++i)
+        if (yaml["sources"][i]["labels"])
+            filtered["sources"][i]["labels"] = displayLabelsJson(yaml["sources"][i]["labels"]);
     validateDataSourceConfig(filtered);
 }
 

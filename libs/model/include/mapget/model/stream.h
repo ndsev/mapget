@@ -151,8 +151,17 @@ public:
      *   + Canonical schema field multiplicity extends simfil's static dictionary;
      *     mapget field IDs shift and require matched native/WASM readers.
      *   + MapSchema codec 7 / SchemaPool codec 4 use canonical columns and arenas.
+     * - Version 6.4:
+     *   + Shape-point subset rows preserve original geometry/vertex identity and typed projections.
+     *   + Dependencies and partition headers identify the supplying catalog entry.
+     *   + Unified tagged validities and attribute-local validity references.
+     * - Version 6.5:
+     *   - Removed the tile content fingerprint from partition headers and subset dependencies.
+     * - Version 6.6:
+     *   + Shape-point measurement rows can carry an occurrence, field and candidate locator.
+     *   + Opt-in spatial extent policies and explicit terminal exclusion statuses.
      */
-    static constexpr Version CurrentProtocolVersion{6, 3, 0};
+    static constexpr Version CurrentProtocolVersion{6, 6, 0};
 
     /** Highest sent dictionary ID per source string-pool namespace. */
     using StringPoolOffsetMap = std::unordered_map<std::string, simfil::StringId>;

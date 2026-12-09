@@ -122,7 +122,41 @@ struct StringPool : public simfil::StringPool
         HostValueErrorsStr,
         ExpressionIndexStr,
         StageStr,
-        MessageStr
+        MessageStr,
+        ShapePointEntriesStr,
+        GeometryOrdinalStr,
+        SourceGeometryTypeStr,
+        PointIndexStr,
+        PositionStr,
+        OverlayPointIndexStr,
+        OverlayGeometryStr,
+        OverlayAttributesStr,
+        OverlayLayerIdStr,
+        OverlayValiditiesStr,
+        OverlaySamplesStr,
+        ContributorsStr,
+        RecordIndexStr,
+        WeightStr,
+        RawStr,
+        StatusStr,
+        LowerStr,
+        UpperStr,
+        PathStr,
+        AlternativeStr,
+        OverlayGeometryOrdinalStr,
+        TagStr,
+        MapgetValidityStr,
+        OverlayHeadingStr,
+        OverlayPointCountStr,
+        OverlaySampleStr,
+        OverlayAttributeStr,
+        OverlayFieldNameStr,
+        OverlayCandidateIndexStr,
+        SampleLocatorStr,
+        FieldNameStr,
+        CandidateIndexStr,
+        ContinuationStr,
+        PointSeriesContinuationsStr,
     };
 
     // Shared vocabulary must have one ID: name lookup and procedural fields use the same key.
@@ -130,7 +164,7 @@ struct StringPool : public simfil::StringPool
     static constexpr simfil::StringId SchemaBitmaskStr = simfil::StringPool::SchemaBitmask;
 
     static_assert(
-        int(MessageStr) < int(FirstDynamicId),
+        int(PointSeriesContinuationsStr) < int(FirstDynamicId),
         "Mapget static keys must not overlap dynamic strings.");
 
     explicit StringPool(const std::string_view& stringPoolId);

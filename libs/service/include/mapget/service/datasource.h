@@ -1,4 +1,5 @@
 #pragma once
+#include "mapget/model/coverage.h"
 
 #include "cache.h"
 #include "locate.h"
@@ -6,6 +7,7 @@
 #include "authorization.h"
 
 #include "mapget/model/featurelayer.h"
+#include "mapget/model/display-labels.h"
 #include "mapget/model/sourcedatalayer.h"
 
 #include <chrono>
@@ -50,6 +52,7 @@ struct AttachmentRequest
     MapPartitionKey tileKey_;
     std::string name_;
     std::optional<std::string> sourceId_;
+    SpatialExtentPolicy spatialExtentPolicy_;
 };
 
 /** Immutable payload and HTTP metadata returned by a datasource attachment. */
@@ -202,7 +205,14 @@ public:
         // Nothing to do.
     }
 
+    /** Configure presentation rules before registering this datasource. */
+    void setDisplayLabels(DisplayLabelRules rules);
+
+    /** Rules apply to this source, including its composed add-on layers. */
+    [[nodiscard]] DisplayLabelRules const& displayLabels() const;
+
 protected:
+    DisplayLabelRules displayLabels_;
     /** Last dictionary ID persisted by the cache, used for differential remote updates. */
     static StringId
     cachedStringPoolOffset(std::string const& stringPoolId, Cache::Ptr const& cache);

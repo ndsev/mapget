@@ -63,6 +63,64 @@ TEST_CASE("Static field names resolve to their procedural field IDs", "[model][s
     CHECK(LayerSchema::BitmaskKind == simfil::SchemaType::Kind::Bitmask);
 }
 
+TEST_CASE("Rebinding feature IDs preserves the streamed dictionary", "[model][stream][addon]")
+{
+    auto composed = std::make_shared<StringPool>("Composed");
+    auto roadInfo = LayerInfo::fromJson(R"({
+        "layerId": "Road", "type": "Features", "featureTypes": [{
+            "name": "Road", "uniqueIdCompositions": [[
+                {"partId": "tileId", "datatype": "U32"}, {"partId": "roadId", "datatype": "U32"}
+            ]]
+        }]
+    })"_json);
+    auto laneInfo = LayerInfo::fromJson(R"({
+        "layerId": "Lane", "type": "Features", "featureTypes": [{
+            "name": "Lane", "uniqueIdCompositions": [[
+                {"partId": "tileId", "datatype": "U32"}, {"partId": "laneIndex", "datatype": "U32"}
+            ]]
+        }]
+    })"_json);
+    auto client = std::make_shared<TileLayerStream::StringPoolCache>();
+    PartitionLayer::Ptr received;
+    TileLayerStream::Reader reader(
+        [&roadInfo, &laneInfo](auto, auto layer) { return layer == "Road" ? roadInfo : laneInfo; },
+        [&received](auto layer) { received = std::move(layer); },
+        client);
+
+    auto checkExport = [&received, &client](std::string_view type, std::string_view idPart)
+    {
+        REQUIRE(received);
+        auto const beforeExport = client->stringPoolOffsets();
+        auto feature =
+            std::static_pointer_cast<PartitionFeatureLayer>(received)
+                ->toJson()
+                .at("features")
+                .at(0);
+        CHECK(feature.at("typeId").get<std::string>() == type);
+        CHECK(feature.at("tileId") == 7);
+        CHECK(feature.at(std::string(idPart)) == 2);
+        CHECK(client->stringPoolOffsets() == beforeExport);
+    };
+    auto stream = [&](auto info, std::string_view type, std::string_view idPart)
+    {
+        auto tile = std::make_shared<PartitionFeatureLayer>(
+            TileId{}, "Native", "Map", info, std::make_shared<StringPool>("Native"));
+        tile->newFeature(type, {{"tileId", 7}, {idPart, 2}});
+        REQUIRE(tile->setStrings(composed));
+        tile->setStringPoolId("Composed");
+
+        auto offsets = client->stringPoolOffsets();
+        std::string bytes;
+        TileLayerStream::Writer writer([&bytes](auto frame, auto) { bytes += frame; }, offsets);
+        writer.write(tile);
+        reader.read(bytes);
+        checkExport(type, idPart);
+        received.reset();
+    };
+    stream(roadInfo, "Road", "roadId");
+    stream(laneInfo, "Lane", "laneIndex");
+}
+
 TEST_CASE("Streams reject the old static field dictionary before dispatch", "[model][stream][schema2]")
 {
     std::string encoded;

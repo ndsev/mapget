@@ -32,6 +32,7 @@
 
 namespace fs = std::filesystem;
 using namespace mapget;
+using mapget::test::waitForCondition;
 
 TEST_CASE("Temporary config directories are private and exclusively owned", "[DataSourceConfig][temporary-directory]")
 {
@@ -194,18 +195,6 @@ void waitForUpdate(std::future<void>& future)
         throw std::runtime_error("Timeout waiting for configuration update.");
     }
     log().trace("Update future ready");
-}
-
-template<typename Predicate>
-void waitForCondition(Predicate pred, std::chrono::milliseconds timeout = std::chrono::seconds(30))
-{
-    auto start = std::chrono::steady_clock::now();
-    while (!pred()) {
-        if (std::chrono::steady_clock::now() - start > timeout) {
-            throw std::runtime_error("Timeout waiting for condition.");
-        }
-        std::this_thread::sleep_for(std::chrono::milliseconds(10));
-    }
 }
 
 /** Stable per-instance metadata and cooperative fills for reload/cache regressions. */
@@ -427,6 +416,31 @@ TEST_CASE("Rejected config is reported once and restoring accepted bytes clears 
     waitForCondition([&] { return test.service->sourceCatalog().configStatus == "ok"; });
     CHECK(test.service->sourceCatalog().configStatusMessage.empty());
     CHECK(test.service->sourceCatalog().sources[0].dataSource == first.sources[0].dataSource);
+}
+
+TEST_CASE(
+    "Composite datasource constructors receive the serving cache policy",
+    "[DataSourceConfig][ttl]")
+{
+    using namespace std::chrono_literals;
+    std::optional<DataSourceCacheDefaults> policy;
+    ConfigReloadTest test;
+    test.service.reset();
+    test.service =
+        std::make_unique<Service>(std::make_shared<MemCache>(16), true, 11s, 2, 0ms, 13s);
+    DataSourceConfigService::get().registerDataSourceType(
+        "Composite",
+        [&](YAML::Node const&, DataSourceInitContext& context) -> DataSource::Ptr
+        {
+            policy = context.cacheDefaults;
+            return std::make_shared<NamedTestDataSource>("Composite");
+        });
+    test.load("sources: [{type: Composite}]");
+    REQUIRE(test.settled().sources.at(0).status == DataSourceCatalogStatus::Ready);
+    REQUIRE(policy);
+    CHECK(policy->ttl == 11s);
+    CHECK(policy->errorTileTtl == 0ms);
+    CHECK(policy->emptyTileTtl == 13s);
 }
 
 TEST_CASE("Watched edits preserve pending retry deadlines and constructor identity", "[DataSourceConfig][retry]")
@@ -751,11 +765,12 @@ TEST_CASE(
          previousInfo = before.sources[0].info](RequestStatus status)
     {
         // Cancellation callbacks run after atomic publication, outside the catalog
-        // lock. This same-schema add-on preserves metadata but replaces the active
-        // registration; re-entry must already see its coherent Ready catalog row.
+        // lock. Even a same-schema add-on replaces coverage metadata with an
+        // incomplete composed footprint; re-entry must see its Ready catalog row.
         auto catalog = service->sourceCatalog();
         abortedWithPublishedCatalog = status == RequestStatus::Aborted &&
-            !catalog.sources.empty() && catalog.sources[0].info == previousInfo &&
+            !catalog.sources.empty() && catalog.sources[0].info != previousInfo &&
+            catalog.sources[0].info->getLayer("Features")->coverageComplete_ == false &&
             std::ranges::any_of(catalog.sources,
                                 [](auto const& entry) {
                                     return entry.descriptor.addOn &&
@@ -1459,4 +1474,38 @@ TEST_CASE("Transient datasource construction retries preserve catalog identity a
     }
     configs.end();
     fs::remove_all(tempDir);
+}
+
+TEST_CASE("Common labels validate and reach the ready catalog without renaming IDs", "[DataSourceConfig][labels]")
+{
+    ConfigReloadTest test;
+    auto& configs = DataSourceConfigService::get();
+    CHECK_THROWS(configs.validateDataSourceConfig(YAML::Load(R"(
+sources:
+  - type: Reload
+    mapId: Test
+    labels: [{layerId: '*', layerLabel: 'A'}, {layerId: '**', layerLabel: 'B'}]
+)")));
+    test.load(R"(
+sources:
+  - type: Reload
+    mapId: Test
+    labels:
+      - mapLabel: 'false'
+      - layerId: '*'
+        layerLabel: '123'
+)");
+    waitForCondition([&] {
+        auto snapshot = test.service->sourceCatalog();
+        return snapshot.sources.size() == 1 && snapshot.sources[0].status == DataSourceCatalogStatus::Ready;
+    });
+    auto info = test.service->sourceCatalog().sources.at(0).info;
+    REQUIRE(info);
+    CHECK(info->mapId_ == "Test");
+    CHECK(info->mapLabel_ == "false");
+    REQUIRE_FALSE(info->layers_.empty());
+    for (auto const& [id, layer] : info->layers_) {
+        CHECK(layer->layerId_ == id);
+        CHECK(layer->layerLabel_ == "123");
+    }
 }

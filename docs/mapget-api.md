@@ -1,10 +1,8 @@
 # HTTP / WebSocket API Guide
 
-Mapget protocol 6 exposes complete source partitions to trusted clients and
-server-evaluated `TileSubsetLayer` values to interactive renderers. There is no
-staged loading, backend feature LOD, `/search`, or
-`TileSearchResultLayer`. Search, styling, selection, and relation
-visualization all use `/filter`.
+Use `/tiles` to retrieve complete source partitions and `/filter` to select
+features, attributes, relations or shape points on the server. Interactive
+renderers use the returned subsets for search, styling and selection.
 
 The opt-in [MCP API](mapget-mcp.md) exposes `POST /mcp`, `GET /mcp/info`,
 OAuth resource metadata, native data/schema/query/diagnostics tools, and browser
@@ -33,12 +31,13 @@ support:
 - a top-level `responseType` of `binary`, `jsonl`, or `json`; `json` is an
   alias for JSON Lines.
 
-Binary producers and consumers must use the same major/minor stream version.
-The current format, 6.3.0, changes static dictionary IDs to include schema enum
-`rawValue` and field-multiplicity metadata; readers reject older streams before interpreting their
-payload fields. Rebuild and deploy native servers, binary datasource clients
-and browser WASM together. Its schema artifacts use MapSchema codec 7 and
-SchemaPool codec 4, which likewise reject older encodings.
+For a Python datasource, use the mapget wheel built for your native host's
+mapget revision. The server, datasource and browser WASM reader must agree
+on the stream's **major and minor** versions. This train uses 6.6: a sparse
+column identifies individual readings in feature subsets. A 6.5 reader
+rejects these frames. The MapSchema codec is versioned separately: declaring
+per-occurrence continuations selects codec 11 for that artifact. Spatial extent
+policies also add explicit terminal exclusion statuses.
 
 `/filter` JSON Lines interleaves status records with payload records. Select
 payloads by `type: "PartitionSubsetLayer"`; do not assume the first line is a
@@ -335,6 +334,9 @@ Layer and feature roots use numeric `typeId` and report `open` and
 `reachabilityComplete`. A layer's presentation `category` is `Features`,
 `SourceData`, or `Metadata`; the last category is explicitly a heuristic for
 SourceData layer names beginning with `Metadata-`, not another transport type.
+Layers report `pointSeriesCount` and `pointCodecCount`; a produced feature
+reports its own `pointSeriesCount`. These counts describe the schema. Open a
+declaration or codec with `/schema/inspect` to read its contents.
 
 `/schema/inspect?mapSchemaId=<exact-artifact>&typeId=<numeric-type>` returns
 one native descriptor's metadata and `fields`, `elements`, `alternatives` links.
@@ -353,6 +355,12 @@ Opening a produced feature root also returns its
 `featureTypes` contracts: ID compositions, production status and source-owned
 forward relation declarations with explicit completeness/locality. An absent
 relation inventory is not an assertion of no possible relations.
+Where present, descriptors also report `baseTypeId`, composition mode, field
+aliases, multimap field edges, and `annotationBytes`. A physical attribute's
+`descriptor.attributeOwners` identifies each named use and its measurement
+count. Its optional `attributeQueryTypeId` points to a generated query context,
+not a second stored attribute.
+
 Add `layerId=<layer>&find=<name>` to search descendants of the selected `typeId`
 instead of opening its descriptor. This uses the same `LayerSchema::find`
 implementation as MCP `mapget_query_schema(find=...)`: case, spaces, underscores
@@ -367,20 +375,54 @@ are explicitly marked; an empty partial response does not establish absence.
 Use a narrower root or search term rather than treating partial results as a
 complete inventory. The `find` term is limited to 128 bytes.
 
+Read `items` for ranked physical types and `pointMeasurements` for matching
+attribute uses in the same response. For
+feature-root searches, pass `featureType` as well, particularly when roots
+share a type. Search by use-site attribute/layer, feature, output field, codec,
+unit, geometry, marker tag, or the term `pointMeasurements` for all matching
+series. For additional pages use the declaration view with the **same**
+`layerId`, `typeId`, `featureType` (if given) and `find`.
+
+**Declaration views.** All calls below are `GET /schema/inspect` with the exact
+`mapSchemaId`. Unless listed, a `typeId` is neither needed nor meaningful.
+
+| `view` | Selectors | Result |
+|---|---|---|
+| `pointMeasurements` | `layerId`; optionally `featureType`, then both `attributeLayer` and `attribute`; optional `find`, `typeId`, `offset` | A page of bindings with geometry and output names. Each `index` is local to this exact artifact **and layer**, not a type ID. |
+| `pointMeasurements` | `layerId`, `series=<index>` | One full declaration in the layer JSON interchange vocabulary, plus `attributeTypeId` when there is a physical payload. Paths are arrays of literal field names. Codecs are referenced by name. |
+| `codecs` | `layerId`; optionally `after=<name>` | Layer codec names and code counts, including registered but unused codecs. Continue with `nextAfter`. |
+| `codecs` | `layerId`, `codec=<name>`; optionally `offset` **or** `raw=<signed decimal>` | Table-only versus affine fallback, scale, offset, and exact entries with declared values, status or bounds. Raw codes are returned as decimal strings, including full 64-bit values. An empty exact lookup means no explicit entry, not that the reader should ignore the fallback. |
+| `identities` | `offset`, or `identity=<feature type>` for detail | Map-wide identity names and their actual producing layers, or one identity's primary and alternate reference ID compositions. An identity can legitimately have no producer in this map. |
+| `incomingRelations` | `featureType`; optional `layerId` checks production membership | Forward families in this artifact that explicitly declare this target type, even a reference-only identity; includes declaring layer, source type, locality and completeness. `undeclaredFeatureLayers` counts layers with no relation inventory. This is not a search for relation instances in tiles. |
+| `typeKeys` | optionally `layerId`, case-sensitive `prefix`, `offset` | Registered keys and type IDs in the map-wide or selected layer namespace. Same-spelled keys can bind different IDs. |
+| `annotations` | `typeId` | Retained type annotations; the encoded block is limited to 32 KiB before decoding. Reading the physical descriptor never requires reading the block. |
+
+Series, identities, registered keys and codec code tables return at most 32
+rows per page. Continue with the returned `nextOffset` rather than counting
+hits: a filtered series page can scan 256 declarations and return **zero**
+matches plus a continuation. A null cursor means the list is exhausted.
+
 The status page's **Schemas** tab uses these endpoints. The overview includes
 subsystem name/version pairs and can be filtered by format, module, version or
 consumer. **Explore** opens a focused view with a Back button and a bookmarkable
-`#schemas/<artifact>[/<layer>/<root>]` fragment, hiding the overview and monitoring
+`#schemas/<artifact>[/<layer>/<root>]` fragment (with a final feature name if
+two bindings share the same root ID), hiding the overview and monitoring
 graph while exploring. A searchable layer/type navigator
 selects one root at a time. It starts with **Features**; **Raw Source Data** and
 **Metadata** are separate category choices. Open/partial contracts are explicit.
 The inventory and artifact details separate physical types, query contexts and
 remaining type-ID capacity. Equal format labels may have different layer
 inventories, so navigation always retains the exact artifact identity.
-**Find in root** runs the shared descendant search;
-**Filter immediate members** only filters that expanded node's visible children
-and does not fetch descendants. Descriptors, identifier compositions, relations,
-units and named values appear as structured facts/tables, not JSON blocks.
+Open **Point measurements → Browse … point series** on a feature, or expand
+**Named attribute uses** on a physical attribute, to see bindings distinguished
+by feature, attribute layer and geometry. Open a row for raw paths, position,
+sampling, applicability, outputs and marker semantics. Named codecs load only
+when opened. An empty panel means the selected use has no declared series. Inspect its
+physical type to see which fields the datasource stores. **Artifact,
+versions, consumers and memory** also provides the map-wide identity index,
+registered schema keys and direct type-ID lookup.
+Use **Find in root** to search types and declarations below the root. Use
+**Filter immediate members** to narrow the children of one expanded node.
 Named values retain optional physical `rawValue` ordinals separately from their
 logical values. Nullable types get a compact label; real alternatives remain
 individually navigable even when their labels happen to match.
@@ -392,8 +434,9 @@ Both endpoints check datasource authorization. Removed, inaccessible or stale
 artifacts return 404; malformed selectors return 400. An inventory changing during
 collection returns 409; retry the snapshot rather than combining generations.
 Inventory traversal has a 16,384-step/two-second budget; non-search type inspection is bounded to
-16,384 metadata nodes and a one-MiB response, returning 413 with guidance for a
-focused MCP query rather than silently omitting information. Responses are
+16,384 work units, two seconds and a one-MiB response. Over-budget requests
+return 413: narrow the selection or retrieve the authorized binary artifact.
+Responses are
 `Cache-Control: no-store`. Binary `/schema` remains the source-bound installation
 API; a format description is not an authorization token.
 
@@ -447,6 +490,13 @@ At most 4096 distinct canonical feature IDs are accepted per envelope. The
 service may load/cache the complete source tile internally, but only the named
 features cross this response boundary.
 
+The common binary header and service JSON identify the catalog provider by
+`sourceId`. A response restricted to feature IDs retains that provider, even
+if no requested feature exists. For a shape-point pick, request the recorded
+provider and partition, find the canonical feature ID, then look up the original
+geometry and vertex ordinals. A missing host or out-of-range ordinal yields no
+pick. Matching the provider does not prove that its data has not changed.
+
 `tileIdsByNextStage` and filter fields are rejected. Close the HTTP connection
 to cancel an in-flight stream.
 
@@ -495,57 +545,155 @@ Interactive filters require both fields.
 
 ### Channel evaluation
 
-Every channel has a unique `channelId` and a request scope:
+Give each channel a unique `channelId`. Choose its `scope` for the rows you want
+(the default is `feature`):
 
-- `feature`: evaluate terminal feature rows;
-- `attribute`: expand each admitted feature into attribute/validity contexts;
-- `relation`: traverse stored relations;
-- `auto`: normalize `entryFilter` using `LayerSchema` and select feature or
-  attribute scope before constructing the result.
+| Request scope | Rows |
+|---|---|
+| `feature` | Selected features. Put projections in `featureFields`. A point-grid group returns `group` rows. |
+| `attribute` | An attribute occurrence and its selected validity on an admitted feature. |
+| `relation` | Stored relations, using the channel's `relation` options. |
+| `shapepoint` | Original vertices of the selected geometries. |
+| `shapepoint-attribute` | Individual readings at those vertices. These also use the `shapepoint` result channel and carry a sample locator. |
+| `auto` | Feature or attribute rows, according to the schema's interpretation of `entryFilter`. |
 
-The returned channel stores one concrete terminal scope: `feature`,
-`attribute`, `relation`, or `group`.
+Use `featureTypes` and `featureFilter` to select the host features and the
+geometry selectors to constrain the geometry used by the scope. Then
+`entryFilter` selects individual rows in that scope. `featureFields` run on
+the owning feature; `entryFields` run on the row, where available.
 
-Candidate evaluation is deliberately split:
+Filters and projections compile against the schema for their context.
+Set `rewrite: true` to normalize `entryFilter` with
+`LayerSchema::normalizeSearchQuery()`. For relation and both shape-point
+scopes, leave `rewrite` at its default, `false`.
 
-1. `featureTypes`, geometry selectors, and `featureFilter` gate feature roots.
-2. Scope expansion creates the terminal candidate.
-3. `entryFilter` gates that feature, attribute-validity, or relation context.
-4. `featureFields` are evaluated on the owning feature; `entryFields` are
-   evaluated on the terminal context.
+If a client has already prepared a search against a schema, send its exact
+`schemaId`, explicit scope and predicates with `rewrite: false`. Before
+requesting tiles, the server compares that ID with the selected datasource.
+A mismatch asks the client to prepare the search again.
 
-All filters and fields are schema-compiled in their actual context.
-`rewrite: true` only enables `LayerSchema::normalizeSearchQuery()` for
-`entryFilter`; `rewrite: false` does not disable ordinary schema compilation.
-Relation channels require `rewrite: false`.
-
-Prepared-search channels may include `schemaId` with the exact artifact identity used during client-side interpretation. The service checks it against the selected datasource before requesting any tiles. A mismatch rejects the request with a preparation-required diagnostic. These channels carry explicit predicates and scope with `rewrite: false`; the server compiles that meaning without selecting an alternative interpretation.
-
-
-SIMFIL truthiness is used: zero results, `false`, `null`, and undefined are
-false; every other successfully evaluated value is true. Candidate-local
-filter failures reject that candidate and are aggregated into structured
-channel issues instead of aborting the viewport.
+A predicate matches if it produces any truthy SIMFIL value. An empty
+sequence, `false`, `null` and undefined do not match on their own. Numeric
+zero is a value: a heading of zero degrees matches `$heading`. If evaluation
+fails for one candidate, the channel reports an issue and continues.
 
 Since binary protocol 5.3, `values` and `hostValues` contain **one array per
 requested expression**, preserving every result in evaluation order. Examples:
-`[]` is no result; `[null]` is one null; `[{"name":"Road"}]` is one object;
+`[]` is an empty sequence; `[null]` is one null; `[{"name":"Road"}]` is one object;
 `[[1,2]]` is one array-valued result; `[1,2]` is two scalar results. These are
 individual expression slots, so a complete two-expression `values` might be
 `[[42], [{"name":"Road"}]]`. Compound values are copied into the subset's
 model, not stringified or retained as pointers into a source tile. Native
 undefined is distinct from null; its JSON representation is `{"_undefined":true}`.
 
-A failed projection slot is empty and has a corresponding `valueErrors` or
-`hostValueErrors` record with `expressionIndex` (zero-based), `stage`
-(`compilation`, `evaluation`, or `materialization`) and `message`. Aggregate
-channel issues remain available. No partial sequence is published as success
-when a budget or materialization error occurs. Source-owned string pools are
-never extended by projection; an object field name absent from the destination
-dictionary is an explicit materialization failure.
+To distinguish a failed projection from a successful empty sequence, check
+`valueErrors` or `hostValueErrors`. The failed slot is empty; its error gives
+the zero-based `expressionIndex`, the `stage` (`compilation`, `evaluation` or
+`materialization`) and a `message`. The channel also aggregates issues. Copying
+a compound result requires its field names to exist in the destination
+dictionary. A missing name or exhausted budget fails the entire slot.
 
-`bindings` accepts null, boolean, signed integer, finite floating-point, and
-string values. Bindings are available as SIMFIL constants and overlay fields.
+Use `bindings` for SIMFIL constants and overlay fields. Values may be null,
+booleans, signed 64-bit integers, finite floating-point numbers or strings.
+For example, the server accepts `9223372036854775807` and rejects
+`9223372036854775808` as out of range.
+
+<!-- mcp:
+title: "Filter shape-point contexts"
+keywords: ["shapepoint", "original vertex", "curvature", "slope", "$pointIndex", "$pointCount", "$heading", "$attributes"]
+-->
+### Shape-point contexts
+
+Use `scope: shapepoint` to get one row per selected original vertex. This
+channel selects vertex 1 of each Lane line named `ADAS` and requests its
+curvature. `geometryTypes` is a bit mask on the source geometry (`2` selects
+lines). A concrete `geometryName` matches exactly; omit it or use `"*"` to
+visit all names. Grouping, relation options and `pointCloudMaxPoints` belong
+to other scopes.
+
+```json
+{
+  "channelId": "lane-curvature",
+  "scope": "shapepoint",
+  "featureTypes": ["Lane"],
+  "geometryTypes": 2,
+  "geometryName": "ADAS",
+  "entryFilter": "$pointIndex == 1",
+  "entryFields": ["$attributes.LaneAdasLayerWithGeo.CURVATURE.*.curvature"]
+}
+```
+
+Use `$feature` for the host, `$geometry` for the selected geometry and
+`$attributes.<layer>.<name>.*` for the occurrences that cover this vertex.
+Omit `entryFilter` to receive vertices even where a measurement is missing.
+The [DrivePath example](shape-point-measurements.md#where-a-drivepath-stores-its-speeds)
+shows how coverage and interpolation determine the reading.
+
+Two named fields are useful for drawing direction arrows. Request them by name
+in a predicate or projection:
+
+- `$pointCount` counts all original vertices in this geometry or visible slice,
+  including coincident vertices. Select the last one with
+  `$pointIndex == $pointCount - 1`.
+- `$heading` gives the horizontal direction along a line in degrees clockwise
+  from true north, in `[0, 360)`. At a bend it bisects the incoming and outgoing
+  great-circle bearings; at an endpoint it uses the one available direction.
+  It uses distinct horizontal neighbours in the original line, including ones
+  the filter dropped. A non-line geometry, isolated vertex or undefined
+  tangent (such as a U-turn) gives `null`; a northbound tangent gives zero.
+
+Each `shapePointEntries` row carries `featureId`, `geometryOrdinal`,
+`sourceGeometryType`, optional `geometryName`, `pointIndex` and a three-component
+`position`. The corresponding context names are `$geometryOrdinal` and
+`$pointIndex`. A pick uses the host and these original indices in the source
+partition identified by the local dependency. Filtering changes row numbers;
+coincident vertices still have distinct original indices.
+
+### One row per measurement
+
+Use `scope: shapepoint-attribute` to select or style each reading separately.
+For example, this channel requests the value, status, raw record indices and
+line heading for each curvature reading on a Lane's ADAS line:
+
+```json
+{
+  "channelId": "lane-curvature-readings",
+  "scope": "shapepoint-attribute",
+  "featureTypes": ["Lane"],
+  "geometryName": "ADAS",
+  "pointSeries": {"attributeLayerType": "LaneAdasLayerWithGeo", "attributeType": "CURVATURE", "field": "curvature"},
+  "entryFields": ["$sample.value", "$sample.status", "$sample.contributors.*.recordIndex", "$heading"]
+}
+```
+
+The optional `pointSeries` object accepts these selectors:
+
+| Key | Match |
+|---|---|
+| `attributeLayerType` | Regular expression matching the **whole attribute layer name**. |
+| `attributeType` | Regular expression matching the **whole attribute name** on that layer. |
+| `field` | Exact name of a decoded output, such as `curvature`. |
+
+All three selectors are optional; a supplied selector must be a nonempty string.
+Omitted name selectors match any name. Omit `field` to use the sole distinct
+output for each matching layer/attribute on the selected feature and geometry.
+If a binding has several outputs, the channel lists their names in a
+`pointSeries.field` issue and skips that binding; select one by name to retry.
+An unmatched or absent reading contributes no row. A status-only reading
+does contribute a row.
+
+Use `$sample` for the reading and `$attribute` for the occurrence that supplied
+it. The entry context also exposes `$name`, `$layer`, `$attributeIndex`,
+`$fieldName` and `$candidateIndex` by name, alongside the vertex fields.
+For example, `"sampleLocator":{"attributeIndex":0,"fieldName":"curvature","candidateIndex":1}`
+identifies the second curvature reading of occurrence 0 at this vertex.
+Candidates are numbered **before** `entryFilter`. For example, two curvature
+records decoding to `-0.15296` appear together in the vertex projection
+`[[-0.15296, -0.15296]]`. The per-reading channel returns two rows, with
+candidate indices 0 and 1 and contributor record indices 0 and 1. Use the
+locator together with the host, original geometry/vertex indices and local
+source dependency to pick either reading. HTTP and interactive requests use
+the same row format; only per-reading rows carry a locator.
 
 <!-- mcp:
 title: "Filter attribute contexts"
@@ -688,9 +836,9 @@ positive TTL, the subset does not expire. It also inherits source `info()` and
 contains:
 
 - ordered channels and their concrete scope/field schemas;
-- typed `FeatureEntry`, `AttributeValidityEntry`, `RelationEntry`, or
-  `GroupEntry` arrays;
-- source dependencies with `MapTileKey` and `sourceFeatureCount`;
+- typed `FeatureEntry`, `AttributeValidityEntry`, `RelationEntry`,
+  `ShapePointEntry` or `GroupEntry` arrays;
+- source dependencies with `sourceTileKey`, `sourceFeatureCount` and `sourceId`;
 - scalar `Filter/Entries/*#count` statistics and
   `Filter/Geometry/Vertices#count` for cheap pre-deserialization accounting;
 - aggregated issues and SIMFIL traces;
@@ -1170,3 +1318,49 @@ Native clients receive snapshots with `onFeatureSnapshot` and manifests with
 `onIncomingRelations`; `FeatureInspectionView` validates and retains the bundle.
 Python clients can call `Client.incoming_relations(map_id, layer_id, partition, feature_id)`.
 The result exposes `target()`, `incoming()` and `collection()`.
+
+## Request-scoped spatial extent limits
+
+Spatial requests accept `spatialExtentPolicy`:
+
+```json
+{"defaultLimit": true, "maps": {"AnUnrestrictedMap": false}}
+```
+
+The map override wins over the default. Omitting the policy preserves legacy
+unrestricted requests. The server obtains geometry from its current authorized
+catalog; clients do not supply trusted exclusion geometry. `/tiles` request
+items, filtered requests, `/locate`, and `/objects/discover` propagate this policy
+to spatial child work. `/attachment` accepts its JSON serialization as the
+`spatialExtentPolicy` query parameter. Service-wide metadata remains available.
+Opaque object IDs remain unrestricted without sufficient spatial evidence;
+association-tile discovery is restricted before datasource work.
+
+Raw tile streams report excluded partitions with a Status record whose `type`
+is `mapget.spatialExtent.status`, `state` is `OutsideSpatialExtent`, and
+`excludedPartitions` contains tagged partition identities, alongside `mapId` and
+`layerId`. Requests still terminate successfully; exclusions produce no synthetic
+empty tile, cache entry, or TTL renewal. Filter status records carry
+`excludedPartitions` and `spatialExtentRestricted`; clipped point-group halos also
+produce a warning on the resulting subset. Discovery uses terminal
+`outsideSpatialExtent`. An excluded attachment returns HTTP 422.
+
+Policies are part of filtered-definition identity. Change the filter generation
+when changing a policy. Interactive raw snapshots discard predecessor ownership
+and queued data when their policy changes. Protocol version 6.4 adds these spatial
+metadata, request and terminal-status contracts.
+
+`mapget_get_coverage` exposes `coverageKnown`, `coverageComplete`, `coverageValid`,
+`serviceMetadata`, and `geometryComplete`. Complete metadata and a complete
+response are separate: response budgets may truncate returned geometry. A
+geographic extent with all holes is atomic; legacy summary ranges do not contain
+complete masks. Do not treat a truncated response as exclusion geometry.
+For `coverageByLevel` sources, pass `level` to inspect the domain applicable to
+that data level. The response includes `dataLevel` and the advertised `dataLevels`;
+each returned range's `level` still describes its encoded grid resolution, which
+can be coarser. Without `level`, ranges provide the aggregate overview. For sources
+without level-specific domains, `level` continues to filter ranges by grid level.
+
+`/locate` also returns `spatialExtentExclusions`, parallel to `responses`, containing
+excluded candidate partition keys for each request. An empty match list with a
+nonempty exclusion list reports an outside-extent result without fetching payloads.

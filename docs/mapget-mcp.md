@@ -228,7 +228,8 @@ An existing OAuth configuration cannot silently become local authentication:
 The example claim path is illustrative. Each permission rule uses a JSON
 Pointer and exact string membership: the claim may be one string or an array.
 Read and control are independent permissions. Required scopes must also be
-present in the space-separated `scope` claim.
+present in the space-separated `scope` claim, or in `scp` (used by Microsoft Entra ID)
+when `scope` is absent. If both claims are present, only `scope` is used.
 
 The initial verifier supports **RS256 JWT access tokens**, using jwt-cpp and
 OpenSSL for cryptography. It checks the configured issuer, exact resource

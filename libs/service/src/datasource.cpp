@@ -11,6 +11,16 @@
 namespace mapget
 {
 
+void DataSource::setDisplayLabels(DisplayLabelRules rules)
+{
+    displayLabels_ = std::move(rules);
+}
+
+DisplayLabelRules const& DataSource::displayLabels() const
+{
+    return displayLabels_;
+}
+
 bool addAuthHeaderRegexMatchOption(
     AuthHeaderRegexMap& alternatives,
     std::string header,

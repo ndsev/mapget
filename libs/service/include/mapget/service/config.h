@@ -28,6 +28,13 @@ struct DataSourceConfigStats {
     size_t constructionFailed = 0;
 };
 
+/** Service cache policy for producers that combine several independently expiring inputs. */
+struct DataSourceCacheDefaults
+{
+    std::optional<std::chrono::milliseconds> ttl;
+    std::chrono::milliseconds emptyTileTtl, errorTileTtl;
+};
+
 /** Progress/cancellation hooks passed to config-created datasource constructors. */
 struct DataSourceInitContext {
     /** Report human-readable constructor progress without requiring a ready DataSource instance. */
@@ -44,6 +51,10 @@ struct DataSourceInitContext {
 
     /** Consecutive retry index, supplied by the service; zero for the first attempt. */
     size_t retryAttempt = 0;
+
+    /** Actual CLI/config defaults, before per-source overrides. Absent outside a serving catalog.
+     */
+    std::optional<DataSourceCacheDefaults> cacheDefaults;
 };
 
 /** Cheap, config-derived datasource facts available before construction starts. */

@@ -628,3 +628,28 @@ TEST_CASE(
     CHECK(base->featureLoads == 2);
     CHECK(addon->featureLoads == 1);
 }
+
+TEST_CASE("Add-on label conflicts are independent of registration order", "[schema2][composition][labels]")
+{
+    auto reverse = GENERATE(false, true);
+    Service service(std::make_shared<MemCache>(8), false);
+    auto base = std::make_shared<CompositionSource>();
+    base->metadata.mapLabel_ = "Primary map";
+    base->metadata.layers_.at("Things")->layerLabel_ = "Primary layer";
+    auto a = std::make_shared<CompositionSource>(true);
+    auto b = std::make_shared<CompositionSource>(true);
+    b->metadata.stringPoolId_ = "AnotherAddon";
+    a->metadata.mapLabel_ = "Ignored map";
+    a->metadata.layers_.at("Things")->layerLabel_ = "Ignored layer";
+    a->metadata.layers_.at("Extra")->layerLabel_ = "Alpha";
+    b->metadata.layers_.at("Extra")->layerLabel_ = "Beta";
+    service.add(base);
+    service.add(reverse ? b : a);
+    service.add(reverse ? a : b);
+    auto infos = service.info();
+    auto primary = std::ranges::find_if(infos, [](auto const& info) { return !info.isAddOn_; });
+    REQUIRE(primary != infos.end());
+    CHECK(primary->mapLabel_ == "Primary map");
+    CHECK(primary->layers_.at("Things")->layerLabel_ == "Primary layer");
+    CHECK_FALSE(primary->layers_.at("Extra")->layerLabel_);
+}

@@ -8,6 +8,7 @@
 #include "mapget/model/featurelayer.h"
 #include "mapget/model/incoming-relations.h"
 #include "mapget/model/info.h"
+#include "mapget/model/display-labels.h"
 #include "mapget/model/mapschema.h"
 #include "mapget/model/simfilutil.h"
 #include "mapget/model/sourcedatalayer.h"
@@ -1158,4 +1159,47 @@ TEST_CASE(
         "Map",
         layer,
         strings));
+}
+
+TEST_CASE("Display labels preserve metadata identity and resolve deterministic selectors", "[DataSourceInfo][labels]")
+{
+    auto original = DataSourceInfo::fromJson(nlohmann::json{
+        {"mapId", "Results/run"}, {"stringPoolId", "labels"},
+        {"layers", {{"05.12", {{"layerId", "05.12"}, {"type", "Features"}}}}}});
+    auto labeledJson = original.toJson();
+    labeledJson["mapLabel"] = "  Validation  ";
+    labeledJson["layers"]["05.12"]["layerLabel"] = "Road connectivity";
+    auto labeled = DataSourceInfo::fromJson(labeledJson, [&](auto const&) { return original.mapSchema_; });
+    CHECK(labeled.schemaId_ == original.schemaId_);
+    CHECK(labeled.mapId_ == original.mapId_);
+    CHECK(labeled.mapLabel_ == "Validation");
+    CHECK(LayerInfo::fromJson(labeled.layers_.at("05.12")->toJson())->layerLabel_ == "Road connectivity");
+    auto rules = DisplayLabelRules::fromJson(nlohmann::json::parse(R"([
+        {"layerId":"05.*", "layerLabel":"group"},
+        {"layerId":"05.12", "layerLabel":"exact"},
+        {"layerId":"*", "layerLabel":"late wildcard"},
+        {"mapId":"Results/*", "mapLabel":"Runs"}
+    ])"));
+    REQUIRE(rules);
+    rules->apply(labeled);
+    CHECK(labeled.mapLabel_ == "Runs");
+    CHECK(labeled.layers_.at("05.12")->layerLabel_ == "exact");
+    CHECK_FALSE(rules->resolve("Other"));
+    CHECK_FALSE(DisplayLabelRules::fromJson(nlohmann::json::parse(R"([
+        {"mapId":"a**", "mapLabel":"A"}, {"mapId":"a*", "mapLabel":"B"}
+    ])")));
+    CHECK_FALSE(DisplayLabelRules::fromJson(nlohmann::json::parse(R"([{"layerId":"*", "layerLabel":" "}])")));
+    CHECK_FALSE(DisplayLabelRules::fromJson(nlohmann::json::parse(R"([{"layerId":"*", "layerLabel":"X"}])"), true));
+    auto escaped = DisplayLabelRules::fromJson(nlohmann::json::array({
+        {{"mapId", R"(A\*\\B)"}, {"mapLabel", "Literal"}},
+        {{"mapId", "A*"}, {"mapLabel", "Wildcard"}}}));
+    REQUIRE(escaped);
+    CHECK(escaped->resolve(R"(A*\B)") == "Literal");
+    CHECK(escaped->resolve("A/x/y") == "Wildcard");
+    CHECK_FALSE(escaped->resolve("a/x/y"));
+    auto result = nlohmann::json::parse(resolveDisplayLabels(
+        R"([{"mapId":"*","mapLabel":"<b>literal</b>"}])", R"([{"mapId":"any"}])"));
+    CHECK(result["labels"][0] == "<b>literal</b>");
+    CHECK(result["matches"][0] == 1);
+    CHECK(nlohmann::json::parse(resolveDisplayLabels("invalid", "[]")).contains("error"));
 }

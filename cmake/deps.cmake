@@ -30,7 +30,7 @@ else()
     CPMAddPackage(
         NAME ndsmath
         GITHUB_REPOSITORY ndsev/ndslive-math
-        GIT_TAG v1.1.1
+        GIT_TAG v1.2.0
         GIT_SHALLOW FALSE
         SOURCE_SUBDIR cpp
         OPTIONS
@@ -88,7 +88,7 @@ else()
     CPMAddPackage(
         NAME simfil
         GITHUB_REPOSITORY Klebert-Engineering/simfil
-        GIT_TAG v1.2.0
+        GIT_TAG abcb4b81b9414e0fa387478b0a9fe5137ba671d2
         GIT_SHALLOW FALSE
         OPTIONS
             "SIMFIL_WITH_MODEL_JSON ON"
