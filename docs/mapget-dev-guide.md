@@ -820,8 +820,10 @@ credits and busy rejections. `request-index-allocated-bytes` and
 session's output-key indices and per-request key vectors, including scratch
 indices. They exclude nested strings, JSON, service-side request objects,
 cache entries and response buffers. Compare them with
-`pending-controller-allocated-bytes` (queued frames), not just process RSS,
-when checking that withdrawing work has released its indices.
+`pending-controller-allocated-bytes` (queued frames), not just process RSS.
+After a withdrawal compare with the same sockets connected and idle: some
+standard libraries allocate a sentinel even for an empty index. After disconnect
+the session's fixed index allocations must be released as well.
 
 Complete snapshots enter a per-session latest-wins mailbox. A small shared
 control executor performs potentially expensive request expansion and

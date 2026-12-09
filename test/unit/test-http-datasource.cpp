@@ -987,9 +987,13 @@ TEST_CASE(
     auto metrics = detail::tilesWebSocketMetricsSnapshot;
     auto const baseline = metrics();
     REQUIRE(first.connect(true));
-    REQUIRE(slow.connect(true, "/tiles"));  // legacy route has the same hard admission boundary
     REQUIRE(smallViewer.connect(true));
     REQUIRE(first.waitForClientId(5s));
+    REQUIRE(smallViewer.waitForClientId(5s));
+    // MSVC's empty ordered containers allocate sentinels. An idle open
+    // socket may own index bytes even though it holds no demand or credits.
+    auto const twoIdleSessions = metrics();
+    REQUIRE(slow.connect(true, "/tiles"));  // legacy route has the same hard admission boundary
     auto const limits = first.requestWindow();
     auto const count = limits.at("maxPartitions").get<size_t>();
     REQUIRE(count == 128);
@@ -1102,22 +1106,31 @@ TEST_CASE(
     smallViewer.send(withdraw);
     REQUIRE(first.waitForRequestStatus(6));
     REQUIRE(smallViewer.waitForRequestStatus(6));
-    auto const deadline = std::chrono::steady_clock::now() + 5s;
-    nlohmann::json idle;
-    do {
-        idle = metrics();
-        if (idle["request-window"]["reserved-credits"] ==
-                baseline["request-window"]["reserved-credits"] &&
-            idle["request-index-allocated-bytes"] == baseline["request-index-allocated-bytes"])
-            break;
-        std::this_thread::sleep_for(5ms);
-    } while (std::chrono::steady_clock::now() < deadline);
-    CHECK(
-        idle["request-window"]["reserved-credits"] ==
-        baseline["request-window"]["reserved-credits"]);
-    CHECK(idle["request-index-allocated-bytes"] == baseline["request-index-allocated-bytes"]);
+    auto footprint = [](nlohmann::json const& counters)
+    {
+        return nlohmann::json{
+            {"sessions", counters.at("active-sessions")},
+            {"indexBytes", counters.at("request-index-allocated-bytes")},
+            {"credits", counters.at("request-window").at("reserved-credits")},
+            {"activeKeys", counters.at("active-output-keys")},
+            {"queuedKeys", counters.at("queued-output-keys")},
+            {"handoffs", counters.at("handoff-output-keys")}};
+    };
+    auto expectRestored = [&](nlohmann::json const& before)
+    {
+        auto const expected = footprint(before);
+        auto observed = footprint(metrics());
+        auto const deadline = std::chrono::steady_clock::now() + 5s;
+        while (observed != expected && std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(5ms);
+            observed = footprint(metrics());
+        }
+        CHECK(observed == expected);
+    };
+    expectRestored(twoIdleSessions);
     first.stop();
     smallViewer.stop();
+    expectRestored(baseline);
 }
 
 TEST_CASE("Interactive aggregate status is sampled when sent", "[HttpDataSource][interactive-status]")
