@@ -1474,3 +1474,37 @@ TEST_CASE("Transient datasource construction retries preserve catalog identity a
     configs.end();
     fs::remove_all(tempDir);
 }
+
+TEST_CASE("Common labels validate and reach the ready catalog without renaming IDs", "[DataSourceConfig][labels]")
+{
+    ConfigReloadTest test;
+    auto& configs = DataSourceConfigService::get();
+    CHECK_THROWS(configs.validateDataSourceConfig(YAML::Load(R"(
+sources:
+  - type: Reload
+    mapId: Test
+    labels: [{layerId: '*', layerLabel: 'A'}, {layerId: '**', layerLabel: 'B'}]
+)")));
+    test.load(R"(
+sources:
+  - type: Reload
+    mapId: Test
+    labels:
+      - mapLabel: 'false'
+      - layerId: '*'
+        layerLabel: '123'
+)");
+    waitForCondition([&] {
+        auto snapshot = test.service->sourceCatalog();
+        return snapshot.sources.size() == 1 && snapshot.sources[0].status == DataSourceCatalogStatus::Ready;
+    });
+    auto info = test.service->sourceCatalog().sources.at(0).info;
+    REQUIRE(info);
+    CHECK(info->mapId_ == "Test");
+    CHECK(info->mapLabel_ == "false");
+    REQUIRE_FALSE(info->layers_.empty());
+    for (auto const& [id, layer] : info->layers_) {
+        CHECK(layer->layerId_ == id);
+        CHECK(layer->layerLabel_ == "123");
+    }
+}

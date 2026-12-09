@@ -220,6 +220,9 @@ struct LayerInfo
     /** Unique identifier of the layer. */
     std::string layerId_;
 
+    /** Optional presentation caption; never participates in layer identity. */
+    std::optional<std::string> layerLabel_;
+
     /** Type of the layer */
     LayerType type_ = LayerType::Features;
 
@@ -353,6 +356,9 @@ struct DataSourceInfo
 
     /** Required before native use; omitted from catalog JSON and shared by metadata snapshots. */
     std::shared_ptr<MapSchema const> mapSchema_;
+
+    /** Optional leaf caption; map grouping and addressing still use mapId_. */
+    std::optional<std::string> mapLabel_;
 
     /**
      * Bind a finalized artifact after validating copies of all layer metadata.

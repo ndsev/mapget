@@ -752,3 +752,47 @@ Datasource editor visibility is controlled by `allow-post-config` and `no-get-co
 | `true` | `true` | Model is empty, schema is returned. | Empty editor; applying overwrites datasource config. |
 
 <!-- --8<-- [end:yamlconf] -->
+
+
+## Map and layer display labels
+
+Each datasource accepts an optional `labels` array. Labels change presentation metadata;
+`mapId`, `layerId`, slash-based map groups, schema IDs and tile keys remain unchanged.
+
+```yaml
+sources:
+  - type: GeoJsonFolder
+    folder: ./validation-results
+    mapId: Results/SMap/2026-09-24
+    labels:
+      - mapId: 'Results/SMap/*'
+        mapLabel: September validation
+      - layerId: '05.12.06.*'
+        layerLabel: Connectivity checks
+      - layerId: '05.12.06.37'
+        layerLabel: Road connectivity
+```
+
+A map rule contains `mapLabel` and an optional `mapId` selector. A layer rule
+contains `layerId`, `layerLabel` and an optional `mapId` selector. Rules apply only
+to the containing datasource, including layers supplied by its addons. Matching
+uses the full ID, is case-sensitive, and supports `*` for zero or more characters,
+including `/`. Escape a literal asterisk as `\*` and a backslash as `\\` in a
+single-quoted YAML selector. Other glob syntax and regular expressions are not
+supported. Labels are literal plain text, without capture substitutions.
+
+An entirely exact target takes precedence over a target containing any wildcard;
+otherwise the last matching rule wins. Duplicate target patterns are rejected,
+including equivalent repeated stars. Rules require nonblank labels; at most 512
+rules and 4096 UTF-8 bytes per selector or label are accepted. Numeric-looking
+YAML labels and selectors remain text. Configured labels override producer
+metadata; erdblick's personal label preferences can override them for one browser.
+Removing a mapping restores the next available label or the original ID.
+Changing these YAML rules follows normal datasource configuration reload and can
+reconstruct the source. Editing browser preferences only updates presentation.
+
+The ready source catalog exposes optional `mapLabel` and per-layer `layerLabel`.
+The primary source owns its map and predeclared layer captions. A new addon-only
+layer inherits a unique contributed label; conflicting labels are omitted with a
+warning, independently of registration order. Primary datasource rules can supply
+an explicit label for that composed layer.

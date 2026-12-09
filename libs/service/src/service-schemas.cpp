@@ -39,11 +39,14 @@ void DataSourceRegistry::compose(std::vector<RegisteredDataSource::Ptr>& sources
         // Native add-on iteration remains in registration order. Only graph composition is
         // canonicalized by immutable content so startup timing cannot change its identity.
         std::map<std::string, MapSchema::ConstPtr> contributions;
+        std::map<std::string, std::set<std::string>> addedLayerLabels;
         for (auto const& addon : replacement->addOns) {
             auto const& native = *addon->nativeInfo;
             if (!native.mapSchema_ || !base)
                 throw std::invalid_argument("Add-on composition requires finalized schema owners.");
             for (auto const& [name, layer] : native.layers_) {
+                if (!source->nativeInfo->layers_.contains(name) && layer->layerLabel_)
+                    addedLayerLabels[name].insert(*layer->layerLabel_);
                 if (layer->type_ != LayerType::Features)
                     throw std::invalid_argument("Add-on contributions must be feature layers.");
                 if (auto existing = metadata.getLayer(name, false)) {
@@ -79,6 +82,16 @@ void DataSourceRegistry::compose(std::vector<RegisteredDataSource::Ptr>& sources
             if (native.mapFormat_.name_.empty())
                 format.subsystems_.emplace("mapget.legacy-addon", "v1:" + native.schemaId_);
         }
+        for (auto const& [name, labels] : addedLayerLabels) {
+            auto& label = metadata.layers_.at(name)->layerLabel_;
+            if (labels.size() == 1) label = *labels.begin();
+            else {
+                label.reset();
+                log().warn("Conflicting add-on labels for '{}/{}'; using the layer ID.",
+                           metadata.mapId_, name);
+            }
+        }
+        source->dataSource->displayLabels().apply(metadata);
         if (!contributions.empty()) {
             // An unnamed legacy base has no family to retain; give only that compatibility
             // case a reserved family, never derive format identity from a display map name.

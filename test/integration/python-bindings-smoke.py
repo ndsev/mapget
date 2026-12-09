@@ -265,8 +265,10 @@ def main() -> int:
         {
             "stringPoolId": "python-bindings-smoke",
             "mapId": "Map",
+            "mapLabel": "Readable map",
             "layers": {
                 "WayLayer": {
+                    "layerLabel": "Readable roads",
                     "featureTypes": [
                         {
                             "name": "Way",
@@ -281,6 +283,9 @@ def main() -> int:
             },
         }
     )
+    assert datasource.info()["mapId"] == "Map"
+    assert datasource.info()["mapLabel"] == "Readable map"
+    assert datasource.info()["layers"]["WayLayer"]["layerLabel"] == "Readable roads"
     datasource.on_tile_feature_request(fill_feature_tile)
     datasource.on_tile_sourcedata_request(fill_source_data_tile)
     def discover(request):

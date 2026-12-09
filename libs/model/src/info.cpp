@@ -1,4 +1,5 @@
 #include "info.h"
+#include "display-labels.h"
 #include <picosha2.h>
 #include <bit>
 #include "layerschema.h"
@@ -455,6 +456,7 @@ LayerInfo::fromJsonMetadata(nlohmann::json const& j, std::string const& layerId)
 
         auto result = std::make_shared<LayerInfo>();
         result->layerId_ = j.value("layerId", layerId);
+        result->layerLabel_ = normalizedDisplayLabel(j.value("layerLabel", nlohmann::json{}));
         result->type_ = type;
         auto kind = j.value("partitionKind", std::string("tile"));
         if (kind != "tile" && kind != "object")
@@ -502,6 +504,7 @@ nlohmann::json LayerInfo::toJson() const
         result["tileAssociationLevel"] = *tileAssociationLevel_;
     if (defaultVisible_)
         result["defaultVisible"] = *defaultVisible_;
+    if (layerLabel_) result["layerLabel"] = *layerLabel_;
     return result;
 }
 
@@ -510,6 +513,7 @@ MemoryUsageBreakdown LayerInfo::memoryUsage() const
     MemoryUsageBreakdown result;
     result.add("object", {sizeof(LayerInfo), sizeof(LayerInfo)});
     result.add("layer-id", stringMemoryUsage(layerId_));
+    if (layerLabel_) result.add("layer-label", stringMemoryUsage(*layerLabel_));
     result.add("zoom-levels", vectorMemoryUsage(zoomLevels_));
     result.add("coverage", vectorMemoryUsage(coverage_));
     for (auto const& coverage : coverage_) {
@@ -634,6 +638,7 @@ DataSourceInfo DataSourceInfo::fromJson(const nlohmann::json& j, SchemaResolveFu
         DataSourceInfo result;
         result.stringPoolId_ = std::move(stringPoolId);
         result.mapId_ = j.at("mapId").get<std::string>();
+        result.mapLabel_ = normalizedDisplayLabel(j.value("mapLabel", nlohmann::json{}));
         result.layers_ = std::move(layers);
         result.maxParallelJobs_ = j.value("maxParallelJobs", 8);
         result.isAddOn_ = j.value("addOn", false);
@@ -680,7 +685,7 @@ nlohmann::json DataSourceInfo::toJson() const
         layersJson[layerName] = layerPtr->toJson();
     }
 
-    return nlohmann::json{
+    auto result = nlohmann::json{
         {"stringPoolId", stringPoolId_},
         {"mapId", mapId_},
         {"layers", layersJson},
@@ -690,6 +695,8 @@ nlohmann::json DataSourceInfo::toJson() const
         {"schemaId", schemaId_},
         {"extraJsonAttachment", extraJsonAttachment_},
         {"protocolVersion", effectiveDataSourceProtocolVersion(protocolVersion_).toJson()}};
+    if (mapLabel_) result["mapLabel"] = *mapLabel_;
+    return result;
 }
 
 void DataSourceInfo::setMapSchema(std::shared_ptr<MapSchema const> schema)
@@ -743,6 +750,7 @@ MemoryUsageBreakdown DataSourceInfo::memoryUsage() const
     result.add("object", {sizeof(DataSourceInfo), sizeof(DataSourceInfo)});
     result.add("string-pool-id", stringMemoryUsage(stringPoolId_));
     result.add("map-id", stringMemoryUsage(mapId_));
+    if (mapLabel_) result.add("map-label", stringMemoryUsage(*mapLabel_));
     result.add("schema-id", stringMemoryUsage(schemaId_));
     result.add("format", stringMemoryUsage(mapFormat_.name_));
     result.add("format", stringMemoryUsage(mapFormat_.version_));

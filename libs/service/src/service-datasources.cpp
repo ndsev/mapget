@@ -116,7 +116,9 @@ DataSourceRegistry::add(DataSource::Ptr dataSource, std::optional<std::string> s
         raise("Tried to add a null data source.");
     }
 
-    auto info = std::make_shared<DataSourceInfo const>(cloneDataSourceInfo(dataSource->info()));
+    auto metadata = cloneDataSourceInfo(dataSource->info());
+    dataSource->displayLabels().apply(metadata);
+    auto info = std::make_shared<DataSourceInfo const>(std::move(metadata));
     if (info->stringPoolId_.empty()) {
         raise("Tried to register a datasource with an empty string-pool ID.");
     }

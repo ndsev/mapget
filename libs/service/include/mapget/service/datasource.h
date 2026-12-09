@@ -6,6 +6,7 @@
 #include "authorization.h"
 
 #include "mapget/model/featurelayer.h"
+#include "mapget/model/display-labels.h"
 #include "mapget/model/sourcedatalayer.h"
 
 #include <chrono>
@@ -202,7 +203,14 @@ public:
         // Nothing to do.
     }
 
+    /** Configure presentation rules before registering this datasource. */
+    void setDisplayLabels(DisplayLabelRules rules);
+
+    /** Rules apply to this source, including its composed add-on layers. */
+    [[nodiscard]] DisplayLabelRules const& displayLabels() const;
+
 protected:
+    DisplayLabelRules displayLabels_;
     /** Last dictionary ID persisted by the cache, used for differential remote updates. */
     static StringId
     cachedStringPoolOffset(std::string const& stringPoolId, Cache::Ptr const& cache);

@@ -136,6 +136,14 @@ resolves to a separately shared immutable graph before any partition is construc
 
 When a tile is parsed from the binary stream, the reader calls a `LayerInfoResolveFun` to obtain the matching `LayerInfo` for interpreting feature IDs and field layouts. Full feature-ID validation is explicit, as described above. A client first reads `/sources`, resolves its schema references and only then publishes bound metadata to its binary readers.
 
+`DataSourceInfo.mapLabel_` and `LayerInfo.layerLabel_` are optional presentation
+captions, serialized as `mapLabel` and `layerLabel`. Missing or blank imported
+labels fall back to technical IDs. They survive metadata copies and service
+snapshots without changing schemas, dictionary identities or binary tile layout.
+`DisplayLabelRules` owns source-scoped rule validation and matching; the same
+model helper is exposed by erdblick's WASM binding for personal preferences.
+See [display-label configuration](mapget-config.md#map-and-layer-display-labels).
+
 ### Worked Example: A Road Datasource
 
 Pass this metadata to the Python `DataSourceServer` constructor to serve
