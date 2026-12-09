@@ -427,8 +427,8 @@ public:
             auto size = stagedRequest_ ? stagedRequest_->size : InteractiveWindowSize{};
             auto lease = stagedRequest_ ? stagedRequest_->lease : nullptr;
             auto const* defaults = stagedRequest_ ? &stagedRequest_->envelope : nullptr;
-            // An empty replacement must work even under pressure. Do not retain arbitrary
-            // envelope metadata for it, nor mistake an empty *partial chunk* for a withdrawal.
+            // An empty, complete replacement releases the client's pending work even at
+            // capacity. An empty chunk in a staged request still belongs to that window.
             bool const withdraw = !stagedRequest_ && chunk.isLast && j.contains("requests") &&
                 j["requests"].is_array() && j["requests"].empty();
             if (!withdraw) {
@@ -446,8 +446,8 @@ public:
                 }
             }
 
-            // Offsets are connection-level acknowledgements, including on an empty
-            // withdrawal. Apply them once on admission, not replayed from the mailbox.
+            // Commit the connection's dictionary acknowledgements once on admission,
+            // including on withdrawal. Remove them before handing work to the mailbox.
             if (auto offsets = j.find("stringPoolOffsets"); offsets != j.end()) {
                 for (auto const& [pool, offset] : parseStringPoolOffsetsJson(*offsets)) {
                     committedStringPoolOffsets_[pool] = offset;

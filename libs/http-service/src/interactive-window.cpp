@@ -39,8 +39,8 @@ bool InteractiveWindowSize::include(
             return false;
         partitions += slots;
 
-        // A group-level name becomes part of each output key. A short wire request with
-        // repeated long identities must not expand beyond the same metadata budget.
+        // The frame already pays for the first copy of a name. Charge the remaining
+        // copies here because every expanded output key carries the same identity.
         auto const effectiveField = [&](std::string_view key) -> nlohmann::json const*
         {
             for (auto const* object : {&group, &envelope, firstChunk}) {

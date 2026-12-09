@@ -22,16 +22,19 @@ struct InteractiveWindowSize
     size_t partitions = 0;
     size_t bytes = 0;
 
-    /** Return false before copying inherited definitions or expanding output keys. */
+    /** Accumulate this frame into a candidate size, using firstChunk for inherited
+     * defaults. Discard the candidate on false: a limit can be hit partway through
+     * a group. The caller commits the size only after admission succeeds. */
     bool
     include(nlohmann::json const& envelope, size_t wireBytes, nlohmann::json const* firstChunk);
 
-    /** One credit covers one output or 4 KiB of request metadata, whichever costs more. */
+    /** Charge the larger of partition slots and metadata rounded up to 4 KiB units,
+     * with a one-credit minimum. */
     [[nodiscard]] size_t credits() const;
 };
 
 /**
- * Process-wide budget for interactive request bookkeeping, not for tiles or payload frames.
+ * Reserve process-wide credits for interactive request bookkeeping.
  * Each socket owns an Account. Copies of the same Lease share one charge as the window
  * moves from ingress to the mailbox, reconciliation, and its backend consumers.
  */
@@ -56,14 +59,14 @@ public:
         explicit Account(std::shared_ptr<InteractiveWindowBudget> budget);
 
         /**
-         * Admit a window or extend a staged chunk. On failure neither the existing lease
-         * nor any other window changes; there is no server-side queue for rejected work.
+         * Admit a new window or grow its lease to the cumulative cost after a chunk.
+         * On refusal the previous charge stands. The client can retry its latest window.
          */
         [[nodiscard]] bool tryCharge(LeasePtr& lease, size_t credits);
 
     private:
         friend class Lease;
-        /** Return the window's credits when its last owner, not its first producer, lets go. */
+        /** Return the window's credits when its last lease owner releases it. */
         void release(size_t credits);
 
         /** Prepay the common active/running/mailbox overlap; count all older retained owners too.

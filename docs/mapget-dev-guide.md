@@ -788,30 +788,29 @@ source references, independent privileges and single-worker/cancellation behavio
 tracks upstream protocol schemas and real-client conformance; native unit tests
 alone do not prove that clients expose every tool to their models.
 
-An interactive replacement is the complete set of outputs the client still
-needs, not its retained viewport coverage. Reconciliation preserves matching
-active requests, reprioritizes matching queued frames, suppresses duplicate
-work while lightweight handoff records are current, and prunes omitted output
-ownership without holding the session mutex during service cancellation.
-Indexed chunks are staged until the final chunk so a partial envelope cannot
-temporarily cancel work named later in the same logical snapshot.
+When a client pans, it submits one replacement listing the outputs it still
+needs to install. Keep keys whose payloads are pending and refill slots as
+the client installs payloads. A server-side completion can precede installation.
+See the [interactive request example and limits](mapget-api.md#get-interactive).
 
-Admission happens **before output-key expansion**, not when the first tile
-finishes. `InteractiveWindowSize` accounts for the complete proposal before
-it is retained in the chunk accumulator or handed to the control executor.
-Each connection has an account in a shared process budget. A window costs the
-larger of its raw partition slots and its metadata size in 4 KiB credits
-(minimum one). References to the same window share one lease. While any
-backend callback still owns part of an older window, that window remains
-charged, even after a pan or disconnect. Dropping the last owner releases it.
+The WebSocket session sizes the proposal **before expanding output keys**.
+For indexed chunks it accumulates the same size until the final chunk, so
+a partial list cannot cancel work belonging to a later chunk. Reconciliation
+keeps overlapping work, reprioritizes queued frames and prunes omitted keys.
+The session releases its lock before cancelling service work.
 
-Each account reserves the larger of three times its largest window (installed,
-reconciling, and waiting) and the sum of all live windows. This lets a client
-replace a full window at capacity without having to discard shared work first.
-The process cap is 24,576 credits, of which 384 are reserved for small accounts
-(largest window at most eight credits, total at most 24); one account cannot
-retain more than 2,048 credits of windows. These are bookkeeping weights, not a
-bound on RSS or tile size. Overflow is rejected; there is no admission queue.
+Each admitted window holds a lease on the process-wide bookkeeping budget.
+The cost in credits is the largest of 1, the partition-slot count, and the
+metadata bytes rounded up to 4 KiB units. The mailbox, reconciler and backend
+callbacks share that lease. A retiring callback can therefore keep an older
+window charged after a pan or disconnect. Its last owner releases the charge.
+
+Each connection reserves the larger of three times its largest window and
+the sum of its live windows. This leaves room for an installed window, one
+being reconciled and one waiting. One connection may hold up to 2,048 credits
+of live windows. Of 24,576 process credits, 384 are reserved for small accounts
+(largest window at most eight credits, sum at most 24). A proposal exceeding
+available capacity gets a refusal so the client can retry its latest window.
 
 In `/status-data`, `tilesWebsocket.request-window` reports reserved/peak
 credits and busy rejections. `request-index-allocated-bytes` and
@@ -839,11 +838,11 @@ request coordination mutex, so an evaluation whose outputs were all removed
 can stop at its next cooperative boundary. Any partial result is discarded
 before contribution commit.
 
-The interactive outbox limits are soft admission watermarks, not result-drop
-limits. Crossing either watermark closes that session's backend work gate;
-workers never wait for `/interactive/payload`. Results from work already in
-flight or shared with another session are still queued, so the outbox may
-temporarily exceed a watermark. Draining below both limits reopens the gate.
+The outbox watermarks regulate new work originating only from this session.
+Crossing either watermark closes its backend work gate. In-flight and shared
+jobs finish normally and enqueue their frames, so the queue can temporarily
+exceed a watermark. Payload pulls drain the queue; falling below both limits
+reopens the gate.
 
 When a tile frame leaves the outbox, the session retains only its key
 and optional absolute semantic expiry from `timestamp + ttl`; it never retains
