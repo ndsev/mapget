@@ -850,8 +850,23 @@ TEST_CASE(
         "012b20825d4a00d50000000000000000");
     auto restricted = requestTile(true);
     REQUIRE(restricted->size() == 1);
+    REQUIRE(full->sourceId() == service.sourceCatalog().sources.at(0).descriptor.sourceId);
+    CHECK(restricted->sourceId() == full->sourceId());
     CHECK(restricted->at(0)->toJson() == expected);
     CHECK(requestTile(false)->toJson() == full->toJson());
+
+    auto filtered = std::make_shared<FeatureLayerFilterTilesRequest>(
+        "FilterMap", "Road", std::vector<PartitionId>{firstTile()}, filterDefinition());
+    PartitionSubsetLayer::Ptr output;
+    filtered->onFilterResult([&output](auto layer) { output = std::move(layer); });
+    REQUIRE(service.request(filtered));
+    filtered->wait();
+    REQUIRE(output);
+    auto const* dependency = output->localSourceDependency();
+    REQUIRE(dependency);
+    CHECK(dependency->sourceId_ == restricted->sourceId());
+    CHECK(dependency->sourceTileKey_ == full->id());
+    CHECK(dependency->sourceFeatureCount_ == full->size());
     CHECK(dataSource->requestedTiles().size() == 1);
 }
 
@@ -2656,6 +2671,7 @@ TEST_CASE(
     failed->setError("output source unavailable");
     failed->setErrorCode(503);
     failed->setTtl(std::chrono::seconds{5});
+    failed->setSourceId(service.sourceCatalog().sources.at(0).descriptor.sourceId);
     cache->putTileLayer(failed);
 
     FeatureLayerFilterRequest definition{
@@ -2767,6 +2783,7 @@ TEST_CASE(
         cache->getStringPool(info.stringPoolId_));
     failed->setError("halo unavailable");
     failed->setTtl(std::chrono::seconds(5));
+    failed->setSourceId(service.sourceCatalog().sources.at(0).descriptor.sourceId);
     cache->putTileLayer(failed);
 
     auto definition = filterDefinition();
@@ -2954,18 +2971,23 @@ TEST_CASE(
     "REST filter JSON keeps definition on its envelope",
     "[feature-layer-filter][tiles-request]")
 {
-    auto definition = detail::parseRestFilterEnvelopeJson({
-        {"channels", {{
-            {"channelId", "roads"},
-            {"scope", "auto"},
-            {"entryFilter", "Road"},
-            {"rewrite", true},
-        }}},
+    nlohmann::json envelope = {
+        {"channels",
+         {{
+             {"channelId", "roads"},
+             {"scope", "auto"},
+             {"entryFilter", "Road"},
+             {"rewrite", true},
+         }}},
         {"bindings", {{"selected", false}}},
-    });
+    };
+    auto definition = detail::parseRestFilterEnvelopeJson(envelope);
     REQUIRE(definition.filterId_.empty());
     REQUIRE(definition.generation_ == 0);
     REQUIRE(definition.channels_.size() == 1);
+    CHECK(definition.channels_[0].rewrite_);
+    envelope["channels"][0]["rewrite"] = "true";
+    CHECK_THROWS_AS(detail::parseRestFilterEnvelopeJson(envelope), std::invalid_argument);
     REQUIRE(definition.channels_[0].scope_ ==
             FeatureLayerFilterScope::Auto);
 
@@ -3155,7 +3177,7 @@ TEST_CASE("Filter outputs preserve warnings even when no features match", "[feat
     auto request = std::make_shared<FeatureLayerFilterTilesRequest>("FilterMap", "Road",
         std::vector<TileId>{firstTile()}, filter);
     TileSubsetLayer::Ptr output;
-    request->onFilterResult([&](auto layer) { output = std::move(layer); });
+    request->onFilterResult([&output](auto layer) { output = std::move(layer); });
     REQUIRE(service.request(request));
     request->wait();
     REQUIRE(request->getStatus() == RequestStatus::Success);

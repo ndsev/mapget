@@ -229,12 +229,15 @@ nlohmann::json DataSourceRegistry::schemaInventory(
                             checkpoint();
                         auto root = rootMetadata(layer->featureSchema(type));
                         root["name"] = type;
+                        root["pointSeriesCount"] = layer->pointSeries(type).size();
                         types.push_back(std::move(root));
                     }
                     auto entry = rootMetadata(layer->rootSchema());
                     entry["layerId"] = name;
                     entry["type"] = layer->layerType();
                     entry["category"] = category;
+                    entry["pointSeriesCount"] = layer->pointSeries().size();
+                    entry["pointCodecCount"] = layer->pointCodecs().size();
                     entry["featureTypes"] = std::move(types);
                     layers.push_back(std::move(entry));
                 }

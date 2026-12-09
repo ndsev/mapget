@@ -113,6 +113,7 @@ bool FilterRequestExecution::SourceTileContribution::Lifetime::expiresBefore(Lif
 void FilterRequestExecution::SourceTileContribution::addMemoryUsage(MemoryUsageBreakdown& usage)
     const
 {
+    usage.add("dependency-strings", stringMemoryUsage(dependency_.sourceId_));
     usage.add("warnings", stringVectorMemoryUsage(warnings_));
     if (error_)
         usage.add("error", stringMemoryUsage(*error_));
@@ -269,6 +270,30 @@ void FilterRequestExecution::RelationTargetTileState::addMemoryUsage(MemoryUsage
     }
 }
 
+static void accountChannel(MemoryUsageBreakdown& usage, FeatureLayerFilterChannel const& channel)
+{
+    auto optionalString = [&usage](std::optional<std::string> const& value)
+    {
+        if (value)
+            usage.add("filter-channel-strings", stringMemoryUsage(*value));
+    };
+    usage.add("filter-channel-strings", stringMemoryUsage(channel.channelId_));
+    optionalString(channel.featureFilter_);
+    optionalString(channel.schemaId_);
+    optionalString(channel.entryFilter_);
+    optionalString(channel.geometryName_);
+    if (channel.pointSeries_) {
+        optionalString(channel.pointSeries_->attributeLayerType_);
+        optionalString(channel.pointSeries_->attributeType_);
+        optionalString(channel.pointSeries_->field_);
+    }
+    if (channel.relation_)
+        optionalString(channel.relation_->relationNamePattern_);
+    usage.add("filter-feature-types", stringVectorMemoryUsage(channel.featureTypes_));
+    usage.add("filter-feature-fields", stringVectorMemoryUsage(channel.featureFields_));
+    usage.add("filter-entry-fields", stringVectorMemoryUsage(channel.entryFields_));
+}
+
 /** Estimate request orchestration storage while holding the coordination mutex. */
 [[nodiscard]] uint64_t FilterRequestExecution::orchestrationBytesLocked() const
 {
@@ -314,28 +339,8 @@ void FilterRequestExecution::RelationTargetTileState::addMemoryUsage(MemoryUsage
     }
     usage.add("filter-id", stringMemoryUsage(request->filter_.filterId_));
     usage.add("filter-channels", vectorMemoryUsage(request->filter_.channels_));
-    for (auto const& channel : request->filter_.channels_) {
-        usage.add("filter-channel-strings", stringMemoryUsage(channel.channelId_));
-        if (channel.featureFilter_) {
-            usage.add("filter-channel-strings", stringMemoryUsage(*channel.featureFilter_));
-        }
-        if (channel.schemaId_)
-            usage.add("filter-channel-strings", stringMemoryUsage(*channel.schemaId_));
-        if (channel.entryFilter_) {
-            usage.add("filter-channel-strings", stringMemoryUsage(*channel.entryFilter_));
-        }
-        if (channel.geometryName_) {
-            usage.add("filter-channel-strings", stringMemoryUsage(*channel.geometryName_));
-        }
-        if (channel.relation_ && channel.relation_->relationNamePattern_) {
-            usage.add(
-                "filter-channel-strings",
-                stringMemoryUsage(*channel.relation_->relationNamePattern_));
-        }
-        usage.add("filter-feature-types", stringVectorMemoryUsage(channel.featureTypes_));
-        usage.add("filter-feature-fields", stringVectorMemoryUsage(channel.featureFields_));
-        usage.add("filter-entry-fields", stringVectorMemoryUsage(channel.entryFields_));
-    }
+    for (auto const& channel : request->filter_.channels_)
+        accountChannel(usage, channel);
     usage.add(
         "filter-bindings",
         {
@@ -1143,10 +1148,7 @@ FilterRequestExecution::commitSource(
             });
         }
 
-        auto const dependency = TileSubsetDependency{
-            MapPartitionKey(source),
-            result.sourceFeatureCount_,
-        };
+        auto const dependency = TileSubsetDependency::fromSource(source);
         for (auto const& dependent : dependentOutputsBySource[sourceIndex]) {
             auto& output = outputs[dependent.outputIndex_];
             if (output.state_ != OutputTileState::State::Pending) {
@@ -1243,10 +1245,7 @@ tl::expected<void, simfil::Error> FilterRequestExecution::addRelationTargetContr
         });
     }
     SourceTileContribution targetContribution{
-        TileSubsetDependency{
-            targetKey,
-            static_cast<uint32_t>(targetLayer.size()),
-        },
+        TileSubsetDependency::fromSource(targetLayer),
         {},
         {},
         {},
@@ -2674,6 +2673,20 @@ detail::FilterRequestExecution::processingPartitionIds(
     return result;
 }
 
+static std::optional<std::string>
+invalidChannel(FeatureLayerFilterRequest const& filter, std::string const& schemaId)
+{
+    for (auto const& channel : filter.channels_) {
+        if (channel.isShapePoint() || channel.pointSeries_) {
+            if (auto valid = channel.validateScopeOptions(); !valid)
+                return valid.error().message;
+        }
+        if (channel.schemaId_ && *channel.schemaId_ != schemaId)
+            return "Search schema changed; prepare the confirmed query again.";
+    }
+    return {};
+}
+
 bool detail::FilterRequestExecution::start(
     Service::Impl& service,
     FeatureLayerFilterTilesRequest::Ptr const& request,
@@ -2703,12 +2716,8 @@ bool detail::FilterRequestExecution::start(
         return false;
     }
 
-    for (auto const& channel : request->filter_.channels_) {
-        if (channel.schemaId_ && *channel.schemaId_ != registration->info->schemaId_)
-            return rejectStart(
-                request,
-                "Search schema changed; prepare the confirmed query again.");
-    }
+    if (auto error = invalidChannel(request->filter_, registration->info->schemaId_))
+        return rejectStart(request, *error);
 
     if (std::ranges::any_of(
             request->tileIds_,

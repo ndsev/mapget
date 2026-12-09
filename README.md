@@ -22,3 +22,4 @@ for supported platforms and how to try a release candidate.
 
 - **[User guide](https://github.com/ndsev/mapget/blob/main/docs/mapget-user-guide.md)** – covers installation, configuration, REST usage, caching, data model basics and troubleshooting.
 - **[Developer guide](https://github.com/ndsev/mapget/blob/main/docs/mapget-dev-guide.md)** – explains the architecture, libraries, datasource interfaces, diagrams and build instructions.
+- [Measurements on original geometry vertices](docs/shape-point-measurements.md) explains datasource declarations, applicability, interpolation and inspection provenance.

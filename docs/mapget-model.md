@@ -618,6 +618,31 @@ At the JSON level, a single validity is exposed as an object. Multiple validity 
 
 Here `offsetType` describes how `start` and `end` should be interpreted (for example as metric distance along the line string or as relative length fractions).
 
+A house number can apply along a road and mark a building several metres away.
+Put both entries in `validity`: the untagged range defines coverage on the road,
+and the point tagged `house-position` locates the building. A property can link
+to that point:
+
+```json
+{
+  "validity": [
+    {"offsetType": "RelativeLengthOffset", "start": 0.2, "end": 0.8},
+    {"tag": "house-position", "geometry": {"type": "MultiPoint", "coordinates": [[11.5, 48.1, 0]]}}
+  ],
+  "properties": [{"validityRef": {"$mapgetValidity": 1}}]
+}
+```
+
+The property refers to **stored entry 1 of this attribute**. A singleton has ordinal zero
+even when its JSON representation is an object. GeoJSON import reconstructs the link.
+
+An attribute's public `validity` list can also include entries derived from its payload.
+For example, the DrivePath schema tells `AttributeValidityView` how to present each raw
+speed record's position as a tagged `Validity` when the attribute is inspected. Its
+stored assignment range determines where a vertex can receive an interpolated speed.
+The [DrivePath example](shape-point-measurements.md#where-a-drivepath-stores-its-speeds)
+shows which entries are stored in the tile and which are constructed on demand.
+
 Transition-number validities are exposed semantically rather than as baked helper geometry:
 
 ```json
@@ -959,10 +984,32 @@ aggregate arrays which reference typed column entries:
   and geometries, relation identity/provenance/direction, and projected values;
 - `GroupEntry`: stable group key, representative feature/geometry, projected
   values, and all participating feature IDs.
+- A `ShapePointEntry` identifies a vertex by host feature ID, original geometry
+  ordinal and original vertex index. Its position is the source coordinate at
+  that index. Coincident coordinates can identify different rows.
 
 A channel's `scope()` determines which typed aggregate is terminal.
 Relation-channel feature entries are supporting endpoints rather than
 additional terminal rows.
+
+For a picked vertex, call `shapePointEntryAt(index)` on its subset channel.
+The row supplies the position and projections for drawing. To inspect the
+source, load the host feature by canonical ID from the local dependency's
+partition and provider. Call `feature->shapePoints(geometryOrdinal).at(pointIndex)`
+using the row's original indices. For a sliced geometry, `pointIndex` counts
+from the start of the visible slice.
+
+For a picked **reading**, also read the row's `sampleLocator()`: it selects the
+attribute occurrence, decoded field and candidate on that vertex. This
+distinguishes two equal curvature readings from different continuations.
+`forEachShapePointEntry` visits accepted rows in source order; several reading
+rows can belong to the same vertex. They share geometry metadata and host
+projections.
+
+The point query context can read `$pointCount` directly from the source geometry.
+Use `$heading` for the local line tangent. It uses distinct neighbours in the
+source geometry, including vertices skipped by the filter. A range shares the
+computed tangent across consecutive coincident vertices.
 
 Protocol 5.3 projections are result sequences: the outer `values`/`hostValues`
 array corresponds positionally to the requested expressions, and every element
@@ -979,7 +1026,8 @@ Each subset also carries:
 - `filterId + generation` semantic identity;
 - the timestamp and positive TTL pair of the finite-lifetime source
   dependency with the earliest absolute expiry, when one exists;
-- source dependencies and `sourceFeatureCount`;
+- source dependencies with the full partition key, the complete source's
+  `sourceFeatureCount` and its catalog `sourceId`;
 - inherited source `info()` statistics plus subset-owned terminal-entry and
   stored-geometry vertex counts;
 - aggregated structured issues and typed SIMFIL traces;
@@ -989,6 +1037,12 @@ During service execution one output state may own an unpublished,
 single-writer work-in-progress subset. Cross-tile contributions contain source
 feature pointers/descriptors, not partially constructed model nodes. The
 completed value is serialized once and is immutable to consumers.
+
+The service sets the catalog provider on the partition with `PartitionLayer::setSourceId`.
+The cached partition, the local filter dependency and a feature-restricted clone
+retain that ID. A standalone builder without a catalog leaves the ID empty;
+the string-pool ID is not a substitute. Equal provider IDs (including two
+empty IDs in a standalone model) do not establish that two loads have identical content.
 
 ## Binary tile streaming
 
@@ -1111,7 +1165,7 @@ Feature and subset JSON include `warnings` when nonempty and `error` when set. S
 
 `PartitionFeatureLayer::newFeature()` still rejects duplicate identities before allocating. It throws `DuplicateFeatureIdError`, including the retained canonical identity, rejected ID parts and partition key. Producers that support best-effort conversion may catch only this exception at the individual source-record boundary.
 
-Binary readers and writers must both use protocol 6.3, including exact schema
+Binary readers and writers must both use protocol 6.6, including exact schema
 bindings, typed scalars and version-2 incoming manifests. Error and empty-tile
 expiry reuse the existing timestamp and TTL fields. Incompatible SQLite tile and
 string-pool caches are cleared by the normal startup compatibility check.

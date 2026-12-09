@@ -2,6 +2,7 @@
 
 #include <compare>
 #include <functional>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -16,6 +17,7 @@
 #include "mapget/model/featureschema.h"
 #include "mapget/model/info.h"
 #include "mapget/model/memory.h"
+#include "mapget/model/pointseries.h"
 #include "mapget/model/stringpool.h"
 #include "simfil/error.h"
 #include "simfil/evaluation.h"
@@ -214,6 +216,44 @@ public:
         std::string_view featureType,
         std::string_view layer,
         std::string_view name);
+
+    /** After bindAttribute(), describe how that named use supplies fields at vertices
+     * of its selected geometry. Supply the record paths from the existing payload and
+     * the public field names to read at a vertex. MapSchema::finalize() checks the
+     * record and operand types, including referenced profiles and registered codecs. */
+    void addPointSeries(PointSeries series);
+    /** Register a layer-local portable transform. Repeating an identical declaration is harmless.
+     */
+    void addPointCodec(std::string name, PointSeries::Codec codec);
+
+    /** Borrow the immutable declaration inventory after publication; retain this layer or its map.
+     */
+    [[nodiscard]] std::span<PointSeries const> pointSeries() const;
+
+    /** Contiguous slice for a produced feature in the finalized, layer-local inventory. */
+    [[nodiscard]] std::span<PointSeries const> pointSeries(std::string_view feature) const;
+
+    using PointCodecs = std::map<std::string, PointSeries::Codec, std::less<>>;
+    /** Includes codecs not selected by any output. Borrow while retaining the layer. */
+    [[nodiscard]] PointCodecs const& pointCodecs() const;
+
+    /** Borrow only this concrete use site's series. Requires a finalized schema. */
+    [[nodiscard]] std::span<PointSeries const>
+    pointSeries(std::string_view feature, std::string_view attributeLayer, std::string_view name)
+        const;
+    [[nodiscard]] PointSeries::Codec const* pointCodec(std::string_view name) const;
+
+    /** Retained point-scope type for this produced feature. Its pool owns the query
+     * namespace; do not resolve its numeric ID against the datasource MapSchema.
+     * Unknown features, unfinished graphs and pre-point artifacts return an empty view. */
+    [[nodiscard]] simfil::SchemaType shapePointQueryType(std::string_view featureType) const;
+    /** Retained candidate-context type; omit the three selectors for the editor's aggregate root.
+     * An unknown host or binding has no candidate type. */
+    [[nodiscard]] simfil::SchemaType shapePointAttributeQueryType(
+        std::string_view featureType,
+        std::string_view layer = {},
+        std::string_view attribute = {},
+        std::string_view field = {}) const;
 
     /** Test this layer's production membership, independently of map-wide identity lookup. */
     [[nodiscard]] bool producesFeatureType(std::string_view name) const;

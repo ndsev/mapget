@@ -32,7 +32,8 @@ public:
         AttrPoint,
         AttrPointSequence,
         AttrPointIndex,
-        AttrPointIndexRange
+        AttrPointIndexRange,
+        ValidityReference  ///< Explicit property reference: {"$mapgetValidity": ordinal}.
     };
 
     /** Begin a mutable artifact with its own dictionary and normalized format identity. */
@@ -96,8 +97,8 @@ public:
     /** Retained-capacity estimate for this owner, including its lookup indexes. */
     [[nodiscard]] MemoryUsageBreakdown memoryUsage() const;
 
-    /** Return the frozen counts, 16-bit capacities and retained-memory lower bound.
-     * The summary is assembled once; status polling never traverses the graph. */
+    /** Frozen artifact counts and limits, plus live point-query view counts and
+     * retained memory. Status polling never traverses the type graph. */
     [[nodiscard]] nlohmann::json statistics() const;
 
     /** Ordered direct artifact lineage, independent of live datasource registrations. */
@@ -117,6 +118,11 @@ public:
     /** Translate one contributor type; this artifact's own valid IDs are unchanged. */
     [[nodiscard]] simfil::TypeId
     remapSchema(std::string_view sourceIdentity, simfil::TypeId id) const;
+
+    /** Translate a point view's expression result back into the published artifact.
+     * Raw fields keep their producer domain; query-only containers use a generic
+     * result domain. An unrelated (non-point) schema reference passes through. */
+    [[nodiscard]] simfil::SchemaType pointResultType(simfil::SchemaType const& type) const;
 
     /** Borrow a construction-only source-ID table. Decoded artifacts do not retain these tables. */
     [[nodiscard]] std::span<simfil::TypeId const>
@@ -155,6 +161,15 @@ public:
 
     /** Retain a schema descriptor in this pool, or return null for an unknown numeric type ID. */
     [[nodiscard]] simfil::ModelNode::Ptr typeNode(simfil::TypeId id) const;
+    /** Size of this type's retained JSON validation/producer annotations (encoded CBOR).
+     * Zero means absent. Inspection can reject a large value before decoding or copying it. */
+    [[nodiscard]] size_t typeAnnotationBytes(simfil::TypeId id) const;
+    [[nodiscard]] nlohmann::json typeAnnotations(simfil::TypeId id, size_t maxBytes) const;
+
+    /** Reverse index of declared forward families, never an assertion of actual incoming edges. */
+    [[nodiscard]] nlohmann::json
+    incomingRelationContracts(std::string_view target, std::function<void(size_t)> const& reserve)
+        const;
     using ModelPool::resolve;
     tl::expected<void, simfil::Error>
     resolve(simfil::ModelNode const&, ResolveFn const&) const override;
@@ -200,6 +215,14 @@ public:
 
     /** Find a global declaration key; zero means absent, not the artifact's string schemaId. */
     [[nodiscard]] simfil::TypeId findSchema(std::string_view key) const;
+    /** Page registered keys in lexical order directly from the frozen alias column.
+     * An empty layer selects the global namespace, never both. Returns true if more match. */
+    [[nodiscard]] bool visitSchemaKeys(
+        std::string_view layer,
+        std::string_view prefix,
+        size_t offset,
+        size_t limit,
+        std::function<void(std::string_view, simfil::TypeId)> const& visit) const;
     [[nodiscard]] size_t typeCount() const;
 
 protected:
