@@ -1393,13 +1393,17 @@ std::vector<uint32_t> importRelations(
     if (!fields.relations_->is_array())
         raiseImport("Feature relations must be encoded as an array.");
 
+    if (options.strict_) {
+        for (auto const& relation : *fields.relations_)
+            importRelation(tile, fields.feature_, relation, options, attrPointSequences);
+        return {};  // Strict import preserves all relation ordinals.
+    }
+
     std::vector<uint32_t> ordinals;
     uint32_t originalOrdinal = 0;
     uint32_t nextOrdinal = 0;
     for (auto const& json : *fields.relations_) {
         auto skip = [&](std::exception const& error) {
-            if (options.strict_)
-                throw;
             if (ordinals.empty()) {
                 for (uint32_t i = 0; i < originalOrdinal; ++i)
                     ordinals.push_back(i);

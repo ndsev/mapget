@@ -536,6 +536,11 @@ TEST_CASE("Best-effort GeoJSON import preserves valid relations and property ref
         REQUIRE_THROWS_WITH(tile->fromJson(input),
             Catch::Matchers::ContainsSubstring("matching declared ID composition"));
     }
+    SECTION("Strict mode propagates the original JSON type error") {
+        input["features"][0]["relations"] = {{{"name", 4}, {"target", "Road.77.X.2"}}};
+        REQUIRE_THROWS_AS(tile->fromJson(input), nlohmann::json::type_error);
+        CHECK(tile->warnings().empty());
+    }
     SECTION("Best-effort mode skips bad relations and retains both features") {
         REQUIRE_NOTHROW(tile->fromJson(input, {.strict_ = false}));
         REQUIRE(tile->warnings().size() == 2);
