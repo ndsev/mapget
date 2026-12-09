@@ -1080,8 +1080,9 @@ private:
         bool exact_ = false;
     };
 
-    /** One source pass uses one frozen schema. Reuse the same binding decision for
-     * every host with the same type and geometry instead of walking declarations per host. */
+    /** Resolve the output field once per feature type and geometry in this channel.
+     * Several declarations can contribute the same field at an attachment. Only
+     * distinct output names require a choice from the caller. */
     struct SampleBindings
     {
         using Site = std::pair<std::string_view, std::string_view>;

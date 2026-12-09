@@ -1,149 +1,149 @@
 # Measurements on original geometry vertices
 
-Use a point series when an attribute records values at positions along a feature's
-geometry. Its [PointSeries declaration](../libs/model/include/mapget/model/pointseries.h) tells
-mapget how to read those records and obtain a value at an original vertex. It can also make each source position
-individually inspectable through the attribute's public `validity` field.
-Original vertices are available for filtering, picking and inspection on features
-with or without point-series declarations.
+To read curvature on a lane, open the lane's geometry in the inspector and select
+a vertex. Expand **curvature** to see the readings that apply there. At a fork,
+two connecting lanes can have the same curvature: each reading has its own
+source record and can identify the connecting feature in `continuation`.
 
-If you're **using a map**, start with [finding a declaration in the schema explorer](#finding-a-point-series-declaration)
-and [reading it in a filter or inspector](#filtering-and-inspection). You do not need to
-decode the source records yourself. If you're **writing a datasource**, follow the
-DrivePath example below and [declare the series](#declaring-a-series) on the attribute's
-use in the layer schema, not on each tile.
+A datasource describes how to read an attribute along a particular feature
+geometry with a **point series**. Use the [schema explorer](#finding-a-point-series-declaration)
+to find the series your map provides. Use a [shape-point filter](#filtering-and-inspection)
+to retrieve either the vertices or the individual readings.
 
 ## Where a DrivePath stores its speeds
 
-In the NDS.Live `ShapePoints` fixture, `DrivePath.545555028.4` has three vertices
-at the start, halfway along the path and at the end. Its `DRIVING_SPEED` attribute
-applies to the middle third of the path.
+Consider `DrivePath.545555028.4` in the NDS.Live `ShapePoints` sample. Its line
+has three vertices: start, midpoint and end. Its `DRIVING_SPEED` attribute
+applies to the middle third. To find the speed at a vertex, mapget uses three
+pieces of data:
 
-| Where | What is stored |
+| Look here | What you find |
 | --- | --- |
-| Feature in the tile | The line geometry and a reference to the attribute through its `DrivePathAttributeLayer`. |
-| `DRIVING_SPEED` attribute in the tile | One validity range from ⅓ to ⅔ of the line. The array `attributeValue.drivingSpeed.speedPoints` holds two records, 80 km/h at 0% and 60 km/h at 100%. |
-| DrivePath layer schema | A point-series declaration for this use of `DRIVING_SPEED`. It locates the records, gives the percentage encoding and speed fields, requests linear interpolation, and sets `markerTag` to `drivepath-speed-point`. |
+| Feature in the tile | The line and its attachment to `DRIVING_SPEED` in `DrivePathAttributeLayer`. |
+| Attribute in the tile | One assignment from ⅓ to ⅔ of the line. In `attributeValue.drivingSpeed.speedPoints`, record 0 gives 80 km/h at 0% and record 1 gives 60 km/h at 100%. |
+| Declaration in the DrivePath layer schema | The record path, percentage encoding, speed fields, linear sampling rule and marker tag `drivepath-speed-point`. |
 
-**Inspect the middle vertex.** The stored range covers it. Mapget reads the two
-speed records and interpolates **70 km/h**. The first and last vertices fall
-outside the range and therefore have no applicable speed.
+**Select the middle vertex.** The assignment covers this vertex. Interpolation
+gives **70 km/h**: both records appear under `contributors`, each with weight
+0.5. Neither end vertex has an applicable speed because both are outside the
+assignment.
 
-**Inspect the attribute.** `attribute->validityOrNull()` returns a list with
-**one entry**, the stored range. `attribute->validityView(feature, "DrivePathAttributeLayer")`
-presents **three entries**. It returns the range first, then exposes each record's
-position as a temporary point-shaped `Validity` tagged `drivepath-speed-point`. Selecting
-either of those entries reveals its original speed and source record. The tag
-belongs to the `Validity`. The datasource writes the speed records once, and
-`AttributeValidityView` constructs their public validities when requested.
-
-The feature supplies the geometry on which to locate a relative position.
-`Validity::computeGeometry()` resolves the location of an existing validity.
-The point-series declaration identifies which record supplies that position and
-where to read its `normalSpeed`.
-Two features can share speed records and use their own lines to locate the readings.
-The [attribute API](../libs/model/include/mapget/model/attr.h) shows the calls for
-selecting one marker. The [native marker test](../test/unit/test-attribute-validity-view.cpp)
-checks the returned coordinates, reading, source-record path and unchanged tile bytes.
+**Open the attribute's validities.** The first entry is the stored assignment.
+The next two mark the individual speed records on the line. Selecting either
+marker shows its original reading. In C++, `attribute->validityOrNull()` gives
+the one stored entry; `attribute->validityView(feature, "DrivePathAttributeLayer")`
+gives all three. The view constructs the point-shaped validities on demand
+and tags each one `drivepath-speed-point`. It uses the supplied feature's line:
+two paths can share the records and still place the markers on their own geometry.
+Use `Validity::computeGeometry()` to resolve the selected validity on that line.
+See the [attribute validity API][attr-api].
 
 ## Finding a point-series declaration
 
-A declaration belongs to a use of an attribute on a feature. For driving speed,
-the identifying names are `DrivePath` (feature type), `DrivePathAttributeLayer`
-(attribute layer) and `DRIVING_SPEED` (attribute). The raw type of `speedPoints`
-describes the fields of a speed record. The **layer schema** holds the additional
-declaration that says how to locate each record on this feature and sample its values.
+1. Open **Status → Schemas**, choose **Explore** on your map's schema and select
+   the layer and feature in the navigator.
+2. Open **Point measurements → Browse … point series**. Find the attribute
+   and geometry you want. For example, the Sample Munich Road schema declares
+   `CURVATURE` on both `AdasRoadGeometryLayer` (`centerline`) and
+   `AdasRoadLayer` (`ADAS`). Its Lane layer declares no series.
+3. Expand a row to read the record paths, position, sampling rule and output
+   fields. Open a named codec to look up a raw code. In **Find in root**,
+   search for an output such as `curvature`, or for `pointMeasurements` to
+   list declarations. The explorer reads the schema; raw fields with similar
+   names appear separately in the type results.
 
-In the status UI, open **Schemas → Explore**, select the layer and feature in
-the left navigator, then **Point measurements → Browse … point series**. Expand
-the row for the attribute **and geometry** you want. Its source paths, sampling
-rule, outputs, units and any named codec are available without loading a tile.
-For example, the Sample Munich Road schema declares `CURVATURE` once for
-`AdasRoadGeometryLayer` on `centerline` and once for `AdasRoadLayer` on `ADAS`.
-The Lane layer in that same artifact declares no point series. In **Find in
-root**, `pointMeasurements` finds the use-site declarations, not similarly named
-raw fields. See the [schema explorer API](mapget-api.md#get-schemas-and-get-schemainspect)
-for the equivalent HTTP queries.
+For the same information over HTTP, use the [schema explorer API](mapget-api.md#get-schemas-and-get-schemainspect).
+To inspect a full layer declaration in Python, [retrieve the map's exact schema][python-schema]
+and call `schema.layer("DrivePath").to_json_schema()`; in C++ use
+`schema->layer("DrivePath")->toJsonSchema()`. The layer's `x-mapget.pointMeasurements`
+contains the `series` array and the named `codecs` table when provided.
 
-For a running datasource, retrieve its [exact schema](mapget-python-schema.md#retrieval-and-binary)
-with a matching mapget reader. In Python, `schema.layer("DrivePath").to_json_schema()`
-returns the layer document. In C++, use `schema->layer("DrivePath")->toJsonSchema()`.
-The layer's top-level `x-mapget.pointMeasurements.series` array contains the declarations.
-Its sibling `codecs` object contains their named decoders. Layers without point
-declarations or codecs omit `pointMeasurements`.
-
-The schema generator in an NDS.Live build also lets you inspect the latest
-DrivePath declaration supported by that build.
+With the NDS.Live schema generator installed, this command prints the
+`DRIVING_SPEED` declarations for its latest supported DrivePath layout:
 
 ```sh
 generate-live-featuremodel-schema --layer DrivePath |
   jq '."x-mapget".pointMeasurements.series[] | select(.attribute == "DRIVING_SPEED")'
 ```
 
-In the percentage-based layout, `records` points to
-`attributeValue.drivingSpeed.speedPoints`, `position.kind` is `fraction`,
-`sampling` is `linear` and `markerTag` is `drivepath-speed-point`. A running
-datasource publishes the layout for its own data version.
+In the percentage-based layout, look for `records` pointing to
+`attributeValue.drivingSpeed.speedPoints`, `position.kind: fraction`,
+`sampling: linear` and `markerTag: drivepath-speed-point`. Use the artifact
+advertised by your datasource to check the layout of its version.
 
 ## Declaring a series
 
-Start with the existing attribute payload. Bind it to the feature and attribute layer with
-`LayerSchema::bindAttribute()`, register any named codec with `addPointCodec()`, then call
-`addPointSeries()` before `MapSchema::finalize()`. The series names that particular
-feature, attribute layer, attribute and geometry. Two uses of the same payload can
-therefore sample different lines. [Layer schema API](../libs/model/include/mapget/model/layerschema.h)
+Bind the stored attribute payload with `LayerSchema::bindAttribute()`. Then
+describe how to read it on this feature, attribute layer and geometry. Register
+each named decoder with `addPointCodec()` and the series with `addPointSeries()`
+before calling `MapSchema::finalize()`. Another use of the same payload can
+name a different geometry or expose different readings.
 
-The `Profile` constructor is a runnable C++ example. It binds a `SPEED` attribute,
-locates the records at `attributeValue.records`, decodes their fractions from `position`
-and `bits`, and exposes the stored `speed` as `normalSpeed` in km/h. The tests below
-the constructor create real tiles and read the results through the public API.
-[Producer and reader example](../test/unit/test-attribute-validity-view.cpp)
+The [C++ example (`Profile`)][profile] binds a `SPEED` attribute whose records
+are at `attributeValue.records`. It reads each fraction from `position` and
+`bits` and exposes the stored `speed` as `normalSpeed` in km/h.
 
-Choose the position encoding used by the source records. Dense arrays use geometry
-order, sparse arrays can carry a vertex index, and fractions and distances use the
-geometry measure declared by the producer. For parallel columns, the column lengths
-must agree. For a profile shared by several paths, use `branches_` and its target and
-record paths to select the records belonging to the attached feature. The declaration
-documents the position encodings and path origins together. [PointSeries](../libs/model/include/mapget/model/pointseries.h)
+Choose a position that matches the source: dense records follow original vertex
+order; sparse records can supply vertex indices; fractions use the producer's
+line measure. On a bent line, measuring segment lengths in longitude/latitude
+degrees and measuring them in geographic metres can place the same fraction
+at different locations. For parallel columns, supply equally long arrays.
+For a shared profile with per-feature branches, give the target and record
+paths in the [PointSeries declaration][series-api]. The [layer schema API][layer-api]
+defines how to register it.
 
-## Coverage is not sampling
+<a id="coverage-is-not-sampling"></a>
 
-If a marker appears under an attribute but the vertex shows no value, check the
-assignment first. The untagged stored validities determine which original vertices
-the attribute covers. A range can fall entirely between two vertices. With no assignment,
-`omittedValidityCovers_` lets a producer declare whole-geometry coverage. An explicit
-empty list covers zero vertices. Multiple matching ranges on one attachment keep their
-backlinks and yield one occurrence. [Coverage at a vertex](../libs/model/src/shapepoint.cpp)
+### Coverage and sampling
 
-For a covered vertex, exact sampling reads matching records. Linear sampling combines
-two decoded readings on the same continuation and carries their raw paths and weights.
-Index-keyed interpolation uses distance along the path. On a bent DrivePath, its planar
-longitude/latitude percentage and a percentage of geographic length in metres can
-locate different points. [Sampling and provenance](../libs/model/src/shapepoint-sampling.cpp)
+If an attribute marker is visible but a vertex has no reading, check its
+assignment. The untagged stored validities select the covered vertices. A
+short range can fall between vertices. For a series with
+`omittedValidityCovers_`, omitting the assignment covers the whole geometry;
+an explicit empty list covers zero vertices. Overlapping ranges on the same
+attachment yield one occurrence with backlinks to the matching validities.
 
-When a record contains its position, `markerTag_` lets an attribute inspector show
-that position as a public validity. If the datasource already stores tagged point
-validities, use `Position::Kind::TaggedValidity` and supply one record per stored
-validity with the matching tag, in order. A persistent property link can use the
-ordinal returned by `Attribute::appendTaggedValidities()`. A derived marker's record
-is reached through `markerSample()` instead. [Validity and property links](../libs/model/include/mapget/model/validity.h)
+At a covered vertex, exact sampling exposes each matching record. Linear
+sampling combines the bracketing numeric readings from one alternative and
+reports their paths and weights. For index-based anchors, the weights follow
+distance along the path. Measurements can also have a status, such as a named
+special value; check the status when the reading has no numeric value.
+
+To display a record position as a validity, give the series a `markerTag_`. For
+positions already stored as tagged validities, choose
+`Position::Kind::TaggedValidity`: record N pairs with the Nth stored validity
+bearing that tag. Use the ordinal returned by `Attribute::appendTaggedValidities()`
+for a stored property link. Use `markerSample()` to follow a derived marker to
+its record. See [validity and property links][validity-api].
 
 ## Filtering and inspection
 
-Open a geometry once with `auto range = feature->shapePoints(geometryOrdinal);`.
-The range shares lazy indexes across its vertices; `range.at(pointIndex)` returns
-an optional `ShapePointView` for one **original** vertex, not the Nth filter match.
-Keeping the view is enough to inspect that vertex after the range goes out of scope.
-Its query context exposes `$attributes.*` in attachment order, or a specific named
-use such as `$attributes.LaneAdasLayerWithGeo.CURVATURE.*`. Read the public field for
-its values, or `$samples.curvature.*` for each candidate and its contributors.
-A repeated exact value remains individually selectable. An interpolated value is
-one candidate with two contributors. [Shape-point API](../libs/model/include/mapget/model/shapepoint.h)
+Choose the result that your application needs:
 
-An attribute filter selects a **public validity row**. A `shapepoint` filter selects an
-**original vertex**. Use `shapepoint-attribute` for a style that draws a separate glyph
-for each reading. Its pick carries the vertex and a locator for the attribute occurrence,
-field and candidate. The inspector can reopen that candidate with `forEachSample()`
-and follow `contributors[*].path` from the stored attribute to the exact raw record.
-Where the producer supplies a connection to another feature, the candidate also exposes
-`continuation`. [Filter implementation](../libs/model/src/featurelayer-filter.cpp) · [Subset picks](mapget-model.md) · [Native-to-WASM fixture](mapget-dev-guide.md#original-shape-points)
+| Filter scope | One result represents |
+| --- | --- |
+| `attribute` | An attribute and its selected public validity; in the example, use it to inspect the two speed markers. |
+| `shapepoint` | An original geometry vertex, including vertices with no measurements. Use it to draw the line's vertices or compare attributes at one point. |
+| `shapepoint-attribute` | One reading of a declared field at a vertex. Use it to pick each curvature reading at a fork, including equal-valued readings. |
+
+See the [filter request examples](mapget-api.md#shape-point-contexts) for the
+selectors and returned fields. At a vertex, for example,
+`$attributes.LaneAdasLayerWithGeo.CURVATURE.*.curvature` reads the values.
+On each such occurrence, `$samples.curvature.*` supplies the candidates and
+their contributors. An interpolated value is one candidate with two contributors.
+
+In C++, open a geometry once with `auto range = feature->shapePoints(geometryOrdinal);`
+and call `range.at(pointIndex)` for each original vertex you need. The returned
+optional view keeps the feature snapshot and the range's shared indexes alive;
+you can keep the view after the range leaves scope. For a picked reading,
+`forEachSample()` gives the occurrence, field and candidate index. Follow
+`contributors[*].path` from the occurrence's stored attribute to its raw record.
+See the [shape-point API][point-api] and [subset pick identity](mapget-model.md#subset-layers).
+
+[attr-api]: https://github.com/ndsev/mapget/blob/85ed06de1e97b1f406c1b89fbb023f6e52a83676/libs/model/include/mapget/model/attr.h
+[python-schema]: https://github.com/ndsev/mapget/blob/85ed06de1e97b1f406c1b89fbb023f6e52a83676/docs/mapget-python-schema.md#retrieval-and-binary
+[profile]: https://github.com/ndsev/mapget/blob/85ed06de1e97b1f406c1b89fbb023f6e52a83676/test/unit/test-attribute-validity-view.cpp
+[series-api]: https://github.com/ndsev/mapget/blob/85ed06de1e97b1f406c1b89fbb023f6e52a83676/libs/model/include/mapget/model/pointseries.h
+[layer-api]: https://github.com/ndsev/mapget/blob/85ed06de1e97b1f406c1b89fbb023f6e52a83676/libs/model/include/mapget/model/layerschema.h
+[validity-api]: https://github.com/ndsev/mapget/blob/85ed06de1e97b1f406c1b89fbb023f6e52a83676/libs/model/include/mapget/model/validity.h
+[point-api]: https://github.com/ndsev/mapget/blob/85ed06de1e97b1f406c1b89fbb023f6e52a83676/libs/model/include/mapget/model/shapepoint.h

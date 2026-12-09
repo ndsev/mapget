@@ -618,11 +618,10 @@ At the JSON level, a single validity is exposed as an object. Multiple validity 
 
 Here `offsetType` describes how `start` and `end` should be interpreted (for example as metric distance along the line string or as relative length fractions).
 
-A validity can also locate an attribute **value**, rather than describe where the attribute
-applies. Its optional `tag` names that purpose. For example, a house number may apply along
-a road range, while its building is several metres away. Both entries live under `validity`;
-only the untagged range supplies shape-point coverage. A property can reference the building
-without embedding its geometry a second time:
+A house number can apply along a road and mark a building several metres away.
+Put both entries in `validity`: the untagged range defines coverage on the road,
+and the point tagged `house-position` locates the building. A property can link
+to that point:
 
 ```json
 {
@@ -993,20 +992,24 @@ A channel's `scope()` determines which typed aggregate is terminal.
 Relation-channel feature entries are supporting endpoints rather than
 additional terminal rows.
 
-For a shape-point channel, `shapePointEntryAt(index)` looks up the row carried
-by a pick and `forEachShapePointEntry` walks the accepted vertices in source
-order. Rows from one source geometry share its ordinal, name and original type.
-Geometries from one host share its ID and feature projections. A consumer can
-draw a point using its position and ordered entry projections alone. To inspect
-its source attributes, fetch the host by canonical feature ID from the local
-dependency's partition and provider. Use
-`feature->shapePoints(geometryOrdinal).at(pointIndex)`; an absent geometry or
-vertex yields no point. For a geometry view, the index is relative to the visible slice.
+For a picked vertex, call `shapePointEntryAt(index)` on its subset channel.
+The row supplies the position and projections for drawing. To inspect the
+source, load the host feature by canonical ID from the local dependency's
+partition and provider. Call `feature->shapePoints(geometryOrdinal).at(pointIndex)`
+using the row's original indices. For a sliced geometry, `pointIndex` counts
+from the start of the visible slice.
+
+For a picked **reading**, also read the row's `sampleLocator()`: it selects the
+attribute occurrence, decoded field and candidate on that vertex. This
+distinguishes two equal curvature readings from different continuations.
+`forEachShapePointEntry` visits accepted rows in source order; several reading
+rows can belong to the same vertex. They share geometry metadata and host
+projections.
+
 The point query context can read `$pointCount` directly from the source geometry.
-Reading `$heading` computes the local line tangent from distinct neighbours in that
-same geometry, not from the subset's retained rows. Ordinary geometry needs no
-heading table; coincident runs share their tangent within the range. Neither
-lookup changes the source tile or subset layout.
+Use `$heading` for the local line tangent. It uses distinct neighbours in the
+source geometry, including vertices skipped by the filter. A range shares the
+computed tangent across consecutive coincident vertices.
 
 Protocol 5.3 projections are result sequences: the outer `values`/`hostValues`
 array corresponds positionally to the requested expressions, and every element

@@ -210,9 +210,10 @@ private:
 };
 
 /**
- * One original vertex selected by a shape-point channel. Vertex ordinals are
- * relative to the visible source geometry, so coincident positions and slices
- * can still be picked unambiguously. Host data is shared by all retained rows.
+ * Use geometryOrdinal() and pointIndex() to pick the original vertex, even when
+ * coordinates coincide. A ShapePointAttribute channel can emit several rows at
+ * that vertex; sampleLocator() identifies the reading represented by each row.
+ * The rows share the geometry and host projections.
  */
 class ShapePointEntry : public simfil::MandatoryDerivedModelNodeBase<PartitionSubsetLayer>
 {
@@ -255,8 +256,8 @@ public:
         uint16_t reserved_ = 0;
     };
     [[nodiscard]] std::optional<ShapePointSampleLocator> sampleLocator() const;
-    /** Compare original vertex identity within this subset, without decoding coordinates or
-     * locators. */
+    /** Group readings at one original vertex within a channel by their shared geometry
+     * record and vertex index. Equal coordinates alone can belong to distinct vertices. */
     [[nodiscard]] bool sameVertex(ShapePointEntry const& other) const;
     [[nodiscard]] Point position() const;
     [[nodiscard]] model_ptr<Array> hostValues() const;

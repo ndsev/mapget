@@ -98,7 +98,10 @@ struct FeatureLayerStoredRelationOptions
     bool operator==(FeatureLayerStoredRelationOptions const&) const = default;
 };
 
-/** Select declared source measurements, not producer payload paths. */
+/** Select readings in a ShapePointAttribute channel. The two type patterns match
+ * the complete attribute and attribute-layer names. field_ names a decoded output
+ * exactly. Omit it to infer the single output at each matching attachment; an
+ * attachment with several outputs reports its choices as a channel issue. */
 struct FeatureLayerPointSeriesOptions
 {
     std::optional<std::string> attributeType_;
@@ -145,6 +148,7 @@ struct FeatureLayerFilterChannel
     /** Required exactly when scope is Relation. */
     std::optional<FeatureLayerStoredRelationOptions> relation_;
 
+    /** Optional selectors for ShapePointAttribute. Both point scopes emit ShapePointEntry rows. */
     std::optional<FeatureLayerPointSeriesOptions> pointSeries_;
     [[nodiscard]] bool isShapePoint() const
     {
@@ -330,10 +334,9 @@ struct FeatureLayerFilterRequest
         SimfilExpressionCache* expressionCache = nullptr) const;
 
     /**
-     * Evaluate source-local feature and attribute channels in one source pass.
-     *
-     * Point grouping and stored relations require service coordination and are
-     * rejected by this convenience operation.
+     * Evaluate feature, attribute and shape-point channels on a single source partition.
+     * Use the service executor for point groups or stored relations: it combines
+     * members or resolves targets across the requested partitions.
      */
     [[nodiscard]] tl::expected<PartitionSubsetLayer::Ptr, simfil::Error>
     filter(PartitionFeatureLayer const& sourceLayer) const;

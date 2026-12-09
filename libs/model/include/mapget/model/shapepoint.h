@@ -16,8 +16,9 @@ class Feature;
 class Geometry;
 class ShapePointView;
 /** Identifies one displayed reading within the picked feature, geometry and original
- * vertex of a source snapshot. candidateIndex_ counts readings of fieldName_ on that
- * attribute occurrence. Follow the candidate's contributors to find raw record indices. */
+ * vertex of a source snapshot. attributeIndex_ selects the feature's original
+ * occurrence. candidateIndex_ counts readings of fieldName_ on that occurrence
+ * before entry filtering. Follow contributors to the underlying raw records. */
 struct ShapePointSampleLocator
 {
     uint32_t attributeIndex_ = 0;
@@ -59,7 +60,8 @@ public:
 class ShapePointRange
 {
 public:
-    /** Actual lazy work performed in this retained geometry, not estimates or global counters. */
+    /** Counts accumulated by all views of this range. Read before and after a query
+     * to see which record indexes or distance tables it needed to build. */
     struct Work
     {
         uint64_t inventories;

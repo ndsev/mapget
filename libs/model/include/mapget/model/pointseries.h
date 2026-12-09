@@ -91,7 +91,7 @@ struct PointSeries
         double scale_ = 1.;  ///< For an unlisted numeric code: physical = raw * scale + offset.
         double offset_ = 0.;
         bool tableOnly_ =
-            false;  ///< Unlisted codes have no physical value, rather than affine fallback.
+            false;  ///< If true, only listed codes can supply a physical value.
         std::vector<Code> codes_;  ///< Exact values or exceptional/reserved codes.
     };
 
@@ -133,10 +133,11 @@ struct PointSeries
     Path hostTarget_;     ///< Feature-relative path to the identity to match.
     bool occurrenceContinuations_ =
         false;          ///< Allow an occurrence to identify the connected feature for a raw record.
-    Path alternative_;  ///< Optional record key (integer or string); never interpolate across keys.
+    Path alternative_;  ///< Group records by this integer or string key for interpolation.
 
-    /** Project one declaration in the layer interchange vocabulary, without its codec tables.
-     * An optional budget callback charges work and prospective bytes before copying members. */
+    /** Export one entry of the layer's pointMeasurements.series array. Resolve its codec
+     * names in pointMeasurements.codecs. The optional callback reserves work and bytes
+     * before each copy. */
     [[nodiscard]] nlohmann::json toJson(std::function<void(size_t)> const& reserve = {}) const;
 };
 
