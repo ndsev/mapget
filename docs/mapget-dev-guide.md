@@ -833,11 +833,13 @@ zero TTL relies on omission or connection teardown.
 - request context/status/catalog controls;
 - end of stream.
 
-Protocol 5 encodes a partition-kind tag followed by a 32-bit tile ID or a
-64-bit object ID in the common layer header. This breaks binary compatibility
-for tile payloads too: aliases and legacy JSON request fields do not preserve
-the old binary layout. Readers/writers must use matching protocol versions.
-The subset prelude has no delivery epoch (removed in protocol 4).
+Match the **major and minor** tile-stream protocol versions at both ends of a
+binary connection. The reader accepts patch differences. This release writes
+`6.3.0`; an HTTP datasource advertises its stream version in its metadata.
+The common header distinguishes a 32-bit tile ID from a 64-bit object ID by
+a partition-kind tag (introduced in protocol 5). A legacy JSON request can
+select the same tile, but its binary reply still uses the current layout.
+Protocol 4 removed the delivery epoch from the subset prelude.
 
 HTTP clients send the highest known string ID per `stringPoolId`. Writers emit
 only the missing suffix; readers merge it into `StringPoolCache`. Persistent
@@ -865,41 +867,34 @@ Both preserve unrelated public YAML; field PATCH does not reload datasources.
 
 ## Releases
 
-**Stable release.** Set `MAPGET_VERSION` in `CMakeLists.txt` to `X.Y.Z` on
-`release/X.Y.Z`. After the canonical release PR merges into `main`, the
-publisher (an authorized maintainer, or Tron when enabled) publishes the
-**reviewed GitHub Release draft** as a final release. Set its tag to
-`vX.Y.Z` and its `target_commitish` to the **exact merge commit SHA**, not
-`main` or the release branch tip. Publishing the draft creates the tag in
-the same operation. If the tag already exists, GitHub ignores the requested
-target: verify its peeled commit first and stop on any mismatch. Never move
-a stable tag. See the [GitHub Releases API](https://docs.github.com/en/rest/releases/releases#update-a-release).
+**Publish the stable release.** Set `MAPGET_VERSION` in `CMakeLists.txt` to
+`X.Y.Z` on `release/X.Y.Z`. After the canonical PR merges into `main`, an
+authorized maintainer (or Tron when enabled) publishes the reviewed GitHub
+Release draft as **final**. Use `vX.Y.Z` and set `target_commitish` to the
+**exact merge SHA**. GitHub creates a missing tag at publication. If the tag
+already exists, GitHub uses its existing target: verify the peeled commit and
+stop on a mismatch. Stable tags are immutable. See the [GitHub Releases API](https://docs.github.com/en/rest/releases/releases#update-a-release).
 
-Publication is the release; PyPI follows it, not the reverse. The
-`release.published` event starts `CI and Deploy` on the tagged commit.
-CI checks the event SHA against the tag and checkout, requires an exact
-tag/CMake/SCM version match, tests the wheels and checks their package name
-and version before uploading. It does not create tags, publish drafts, or
-decide which PR is canonical. Tron's own version/readiness checks, when
-used, run **before** publishing; mapget's checks independently protect PyPI.
-A tag push, draft, prerelease, PR build or push to `main` cannot upload a
-stable wheel. Publish the final directly from its draft; editing an
-already-published GitHub prerelease is not the stable trigger.
+The final publication starts **CI and Deploy** on `release.published`. CI
+checks the event SHA, tagged commit and checkout against each other, verifies
+the tag/CMake/SCM versions, tests the wheels and verifies each package's name
+and version before uploading to PyPI. Tron's release-readiness checks, when
+enabled, happen before publication. PR builds test packages; publishing a
+final draft is the event that authorizes the stable upload. In particular,
+editing an already published prerelease does not start it.
 
-**Preview before merging.** Manually run `CI and Deploy` on
-`release/X.Y.Z` to publish the next PyPI `X.Y.ZrcN` (starting at `rc1`).
-Requests on that branch are serialized; a version already final on PyPI
-is refused. PRs build and test but upload nothing. Candidates do not create
-a tag or GitHub Release and are never retagged as final. See the
-[setup guide](mapget-setup.md#installing-mapget) for install commands.
+**Publish a preview.** Dispatch **CI and Deploy** on `release/X.Y.Z`. It
+serializes requests for that branch and publishes the next `X.Y.ZrcN` on
+PyPI, starting at `rc1`. A candidate is a separate package version; its
+publication leaves Git tags and GitHub Releases untouched. The workflow
+refuses previews after `X.Y.Z` is final on PyPI. See the
+[installation instructions](https://github.com/ndsev/mapget/blob/938a23dcc4868c614f243414e8fe3c996e1c1ecf/docs/mapget-setup.md#installing-mapget).
 
-**Recovery.** If a stable wheel build or upload fails, rerun failed jobs
-on the original `release.published` Actions run. This keeps the same
-commit and version, reuses successful jobs' artifacts, and skips files
-already on PyPI. Do not dispatch on a tag, delete/recreate the release,
-or replace published files; changed code or wheels require a new version.
-If there was no run at all, check the publisher credential and workflow ref
-before planning recovery: a bare tag is not publication evidence.
+**Recover a failed stable upload.** Rerun the failed jobs on the *original*
+`release.published` run. This reuses successful jobs' artifacts at the same
+commit and version and skips files already on PyPI. Changed code or wheels
+require a new version. If there is no publication run, check the publisher
+credential and workflow ref first; dispatching on a tag cannot recover it.
 
 ### One-time publisher cutover
 

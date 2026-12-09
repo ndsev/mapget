@@ -138,8 +138,8 @@ When a tile is parsed from the binary stream, the reader calls a `LayerInfoResol
 
 ### Worked Example: A Road Datasource
 
-This complete **producer input** can be passed to the Python `DataSourceServer` constructor.
-It declares the road layer and its IDs inline. It is not the catalog that a client receives.
+Pass this metadata to the Python `DataSourceServer` constructor to serve
+`Road` features in the `Roads` layer of map `City`:
 
 ```json
 {
@@ -166,22 +166,22 @@ It declares the road layer and its IDs inline. It is not the catalog that a clie
 
 | Field | What it means for this source |
 | --- | --- |
-| `mapId`, `layers` | Required. Requests select map `City` and layer `Roads`. The layer key is not the feature type (`Road`), nor the service-assigned source identifier. |
-| `type`, `partitionKind` | Defaults are `Features` and `tile`. Object layers use opaque unsigned IDs and must specify `tileAssociationLevel` for discovery. Do not decode an object ID as a packed tile. |
-| `zoomLevels`, `coverage` | Optional discovery hints. A packed integer denotes one tile; a rectangle uses `min` and `max` at the same level and optional row-major `filled` bits for sparse coverage. An omitted list advertises no explicit coverage, not proof that no features exist. |
-| `uniqueIdCompositions` | The first composition constructs a local canonical ID such as `Road.42`. Later compositions can identify a reference, not create a new feature. A source that accepts `roadCode` should implement locate to return candidates; declaring an ID part does not build an index. |
-| `maxParallelJobs`, `addOn` | Optional, defaulting to 8 and false. An add-on must match a base map/layer and contributes to the base partition; it is not a second independently requested road layer. |
+| `mapId`, `layers` | Required. Request `City` / `Roads` to select this layer. Inside it, `Road` is a feature type. The service assigns the source identifier. |
+| `type`, `partitionKind` | Default to `Features` and `tile`. For an object layer, use opaque unsigned object IDs and specify `tileAssociationLevel` for discovery. |
+| `zoomLevels`, `coverage` | Optional discovery hints. A packed integer denotes a tile. A rectangle has same-level `min` and `max` and can use row-major `filled` bits to mark occupied tiles. Omitting coverage leaves the extent unspecified. |
+| `uniqueIdCompositions` | Create `Road.42` with the first composition, `id`. Later compositions, such as `roadCode`, identify references. Implement `locate()` if the datasource can map a road code to a stored road. |
+| `maxParallelJobs`, `addOn` | Default to 8 and false. An add-on contributes data to matching base partitions; clients request the combined layer. |
 
-In discovery the producer publishes `mapFormat` and the content-derived `schemaId`, not
-the inline `featureTypes`. Clients retrieve that exact schema before decoding tiles.
-Let the producer generate its `stringPoolId`; it identifies its serialized strings, not
-its map, source or schema. A source reusing a native schema supplies its finalized owner
-instead of mixing inline definitions with a `schemaId`.
+In `/sources`, clients receive `mapFormat` and the content-derived `schemaId`.
+Retrieve that exact schema before decoding tiles. The producer's generated
+`stringPoolId` identifies the dictionary used to decode its strings. To reuse
+a native schema on the producer, supply its finalized owner in place of inline
+definitions.
 
-For a reference into `City`, send named parts to the target, for example
-`{"mapId":"City","typeId":"Road","id":{"roadCode":"A7"}}` inside the
-[`/locate` request array](mapget-api.md#post-locate). Use the returned partition and
-canonical ID; the referring source need not declare the target's ID structure.
+For example, send `{"mapId":"City","typeId":"Road","id":{"roadCode":"A7"}}` in
+the [`/locate` request array](mapget-api.md#post-locate). The target datasource
+resolves the named parts; use the returned partition and canonical ID. The
+referring datasource can construct this reference from the named parts alone.
 
 <!-- mcp:
 title: "Feature model schema contract"

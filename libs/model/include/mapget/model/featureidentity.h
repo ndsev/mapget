@@ -243,7 +243,8 @@ public:
         /** Compare canonical identity within the exact owner. */
         bool operator==(Composition const& other) const noexcept;
 
-        /** Compare ordered ID parts across owners, ignoring descriptions. */
+        /** Compare compositions from different schemas by their ordered part names, types
+         * and optional/synthetic flags. A description change preserves the ID layout. */
         bool sameDefinition(Composition const& other) const;
 
     private:

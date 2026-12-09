@@ -4,28 +4,35 @@ Mapget is a small server–client stack for retrieving cached map features over 
 
 ## Installing mapget
 
-Use 64-bit CPython 3.10 through 3.14 on Linux (x86_64 or aarch64), macOS
-(Intel or Apple Silicon), or Windows (x64). Python 3.9 is no longer supported.
-In a virtual environment, install the latest stable release with:
+Install mapget in a virtual environment using 64-bit CPython 3.10 through
+3.14 on Linux (x86_64 or aarch64), macOS (Intel or Apple Silicon), or
+Windows (x64):
 
 ```bash
 python -m pip install mapget
+python -m mapget --help
 ```
 
-This installs both the Python module and the `mapget` command, which behaves
-the same as `python -m mapget`. The same mapget wheel (`cp310-abi3`) serves
-all supported Python versions on a given platform and architecture. Let pip
-install its dependencies: it selects the matching `nanobind-backend` for your
-interpreter. For an offline installation, include that interpreter's backend
-wheel as well as the mapget wheel and its other dependencies.
+This installs the Python module and the equivalent `mapget` command. On each
+platform and architecture one mapget wheel (`cp310-abi3`) serves all supported
+interpreters. Its `nanobind-backend` dependency is specific to the interpreter.
 
-To try a newer release candidate **when one is available**, use a separate
-virtual environment and run `python -m pip install --pre mapget`. A normal
-install in a fresh environment selects the stable release instead.
+For a Python datasource connecting to MapViewer, use the wheel built for the
+host's native mapget revision. Its tile-stream major and minor must match the
+server's, even if a different wheel imports successfully in Python.
 
-A new stable GitHub Release can appear before its wheels reach PyPI.
-If a just-announced version is not installable yet, check the release's
-`CI and Deploy` run; a release candidate is not required for a stable install.
+For an offline host, download the complete set of wheels in an environment
+matching the target's operating system, architecture and Python version:
+
+```bash
+python -m pip download --only-binary=:all: --dest wheels mapget
+```
+
+Transfer the directory and run `python -m pip install --no-index --find-links wheels mapget`
+on the target. For a preview, use a separate environment and
+`python -m pip install --pre mapget` when a newer candidate is available.
+If a newly announced stable version is missing from PyPI, check the GitHub
+Release's **CI and Deploy** run: it builds and uploads the wheels after publication.
 
 If you are working from the source tree, you can also build a native executable. In a clean checkout:
 

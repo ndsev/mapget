@@ -34,15 +34,14 @@ struct GeoJsonImportOptions
 };
 
 /**
- * Import a FeatureCollection into an empty PartitionFeatureLayer.
+ * Import into an empty layer with no ID prefix. Features and their geometry
+ * establish the targets for shared sequences, relations, properties and finally
+ * attribute validities. GeometryCollection expansion supports one level.
  *
- * Depending on `options`, this either expects mapget's JSON profile or
- * performs best-effort adaptation from generic GeoJSON. The layer must also have
- * no ID prefix. Features/geometry precede shared sequences, each feature's relations
- * and properties, then attribute validities. Best-effort import warns and skips
- * invalid relations, remapping property references to their surviving targets.
- * Errors throw after any preceding mutations; discard the target on failure.
- * GeometryCollection expansion is one level; nested collections are unsupported.
+ * In best-effort mode a bad relation produces a warning. A property referring
+ * to it becomes null; properties referring to surviving relations keep their
+ * targets even when earlier relations were skipped. Strict mode throws on a bad
+ * relation. On an exception, discard the partially populated target layer.
  */
 void importGeoJson(
     PartitionFeatureLayer& tile,
