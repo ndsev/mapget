@@ -13,22 +13,26 @@ namespace
 {
 constexpr size_t ReplacementOverlap = 3;  // installed, reconciling, and waiting
 constexpr size_t SmallWindow = 8;
-constexpr size_t MaxAccountCredits = 8 *
-    (InteractiveWindowSize::MaxBytes / InteractiveWindowSize::BytesPerCredit);
+constexpr size_t BytesPerCredit = 4096;
+constexpr size_t MaxWindowCredits = std::max(
+    InteractiveWindowBudget::MaxPartitions,
+    (InteractiveWindowBudget::MaxBytes + BytesPerCredit - 1) / BytesPerCredit);
+constexpr size_t MaxAccountCredits = 8 * MaxWindowCredits;
 }  // namespace
 
-bool InteractiveWindowSize::include(
-    nlohmann::json const& envelope,
-    size_t wireBytes,
-    nlohmann::json const* firstChunk)
+std::optional<size_t>
+InteractiveWindowBudget::requiredCredits(nlohmann::json const& envelope, size_t wireBytes)
 {
     auto const requests = envelope.find("requests");
     if (requests == envelope.end() || !requests->is_array())
         throw std::invalid_argument("Missing or invalid 'requests' array");
 
-    if (wireBytes > MaxBytes - bytes || requests->size() > MaxPartitions - partitions)
-        return false;
-    bytes += wireBytes;
+    if (requests->empty())
+        return 0;
+    if (wireBytes > MaxBytes || requests->size() > MaxPartitions)
+        return std::nullopt;
+    size_t bytes = wireBytes;
+    size_t partitions = 0;
 
     for (auto const& group : *requests) {
         auto const ids = group.find(group.contains("partitions") ? "partitions" : "tileIds");
@@ -36,49 +40,34 @@ bool InteractiveWindowSize::include(
             std::max<size_t>(1, ids->size()) :
             1;
         if (slots > MaxPartitions - partitions)
-            return false;
+            return std::nullopt;
         partitions += slots;
 
         // The frame already pays for the first copy of a name. Charge the remaining
         // copies here because every expanded output key carries the same identity.
-        auto const effectiveField = [&](std::string_view key) -> nlohmann::json const*
-        {
-            for (auto const* object : {&group, &envelope, firstChunk}) {
-                if (object) {
-                    if (auto i = object->find(key); i != object->end())
-                        return &*i;
-                }
-            }
-            return nullptr;
-        };
         for (auto name : {"mapId", "layerId", "filterId"}) {
-            auto const* value = effectiveField(name);
-            if (value && value->is_string()) {
+            auto const& owner = group.contains(name) ? group : envelope;
+            auto const value = owner.find(name);
+            if (value != owner.end() && value->is_string()) {
                 auto const length = value->get_ref<std::string const&>().size();
                 if (length && slots - 1 > (MaxBytes - bytes) / length)
-                    return false;
+                    return std::nullopt;
                 bytes += (slots - 1) * length;
             }
         }
-        // Account for copies made by inheritFilterFields, including defaults retained
-        // from the first legacy chunk. Ordinary erdblick groups carry their own fields.
+        // inheritFilterFields copies envelope defaults only into groups without an override.
         for (auto key : FilterFieldNames) {
             if (!group.contains(key)) {
-                if (auto const* value = effectiveField(key)) {
+                if (auto value = envelope.find(key); value != envelope.end()) {
                     auto const length = value->dump().size();
                     if (length > MaxBytes - bytes)
-                        return false;
+                        return std::nullopt;
                     bytes += length;
                 }
             }
         }
     }
-    return true;
-}
-
-size_t InteractiveWindowSize::credits() const
-{
-    return std::max<size_t>({1, partitions, (bytes + BytesPerCredit - 1) / BytesPerCredit});
+    return std::max(partitions, (bytes + BytesPerCredit - 1) / BytesPerCredit);
 }
 
 InteractiveWindowBudget::InteractiveWindowBudget(size_t limit, size_t smallReserve)
@@ -96,16 +85,13 @@ size_t InteractiveWindowBudget::Account::charge(size_t largest, size_t sum)
     return std::max(ReplacementOverlap * largest, sum);
 }
 
-bool InteractiveWindowBudget::Account::tryCharge(LeasePtr& lease, size_t credits)
+InteractiveWindowBudget::LeasePtr InteractiveWindowBudget::Account::tryAcquire(size_t credits)
 {
-    if (lease && lease->account_.get() != this)
-        throw std::logic_error("Interactive window belongs to a different connection");
+    if (credits == 0 || credits > MaxWindowCredits)
+        throw std::invalid_argument("Expected the cost of one nonempty interactive window");
 
     std::lock_guard lock(budget_->mutex_);
-    auto const previous = lease ? lease->credits_ : 0;
-    if (credits <= previous)
-        return true;
-    auto const nextSum = sum_ + (credits - previous);
+    auto const nextSum = sum_ + credits;
     auto const largest = weights_.empty() ? credits : std::max(credits, *weights_.rbegin());
     auto const nextCharge = charge(largest, nextSum);
     auto const limit = largest <= SmallWindow && nextSum <= ReplacementOverlap * SmallWindow ?
@@ -117,19 +103,16 @@ bool InteractiveWindowBudget::Account::tryCharge(LeasePtr& lease, size_t credits
     if (nextSum > MaxAccountCredits ||
         (growth && growth > limit - std::min(limit, budget_->reserved_))) {
         ++budget_->busy_;
-        return false;
+        return {};
     }
-    if (!lease)
-        lease.reset(new Lease(shared_from_this()));
+    auto lease = LeasePtr(new Lease(shared_from_this()));
     weights_.insert(credits);
-    if (previous)
-        weights_.erase(weights_.find(previous));
     budget_->reserved_ += growth;
     budget_->peak_ = std::max(budget_->peak_, budget_->reserved_);
     charged_ = nextCharge;
     sum_ = nextSum;
     lease->credits_ = credits;
-    return true;
+    return lease;
 }
 
 void InteractiveWindowBudget::Account::release(size_t credits)

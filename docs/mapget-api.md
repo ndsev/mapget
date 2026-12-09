@@ -750,9 +750,9 @@ inherited by each request:
 
 **Size one window.** Read `requestWindow` from the initial or a subsequent
 `RequestContext`. The current limits are `{"maxPartitions":128,"maxBytes":1048576}`
-for the complete replacement, across all groups and indexed chunks. Each entry
+for one complete replacement in one WebSocket text message, across all groups. Each entry
 in `partitions` (or `tileIds`) costs one slot, including repeated entries; an
-empty group costs one. The byte limit includes the UTF-8 frames, map/layer/filter
+empty group costs one. The byte limit includes the UTF-8 message, map/layer/filter
 names repeated in output keys, and filter definitions inherited by groups.
 Roots, bindings and priorities contribute to the metadata size too. An older
 server may omit `requestWindow`; clients can still send bounded replacements.
@@ -767,14 +767,24 @@ at capacity. `Status.allDone` reports backend completion. Payloads may still
 be queued or in transit at that point.
 
 **Handle a refusal.** A rejected proposal leaves the last admitted window in
-place. The server discards the proposal, including its staged chunks, and sends
+place. For a window admission refusal the server discards the proposal and sends
 `Status` with that `requestId`, `allDone:true`, `requests:[]` and an
 `admission` object:
 
 | `admission` | What the client should do |
 | --- | --- |
-| `{"code":"window_exceeded"}` | Reduce the number of outputs or the metadata, then send the smaller window. Splitting the same proposal into chunks still costs the same partition slots. |
+| `{"code":"window_exceeded"}` | Reduce the number of outputs or the metadata, then send the smaller complete window. |
 | `{"code":"busy","retryAfterMs":250}` | The proposal fits. After the indicated delay send the window you want **now**. Retrying is the client's responsibility. |
+| `{"code":"unsupported_chunk"}` | Do not retry the fragment. Construct the current complete window without the top-level `chunk` field. |
+
+**Breaking change in 2026.6.0.** Mapget no longer assembles indexed request
+messages (`chunk.index` / `chunk.isLast`). Any proposal containing `chunk`,
+even `{"chunk":null,"requests":[]}`, is rejected, not treated as a withdrawal.
+If upgrading a custom client, do not just strip `chunk` from old fragments:
+each would replace the preceding one and cancel its omitted keys. Deploy the
+window-aware client before or alongside the backend. Both WebSocket routes
+(`/interactive` and the legacy `/tiles`) follow this rule. WebSocket frame
+fragmentation, HTTP streaming/payload pulls and the binary tile format are unchanged.
 
 **Track applied state.** A completed replacement preserves overlapping work,
 prunes omitted keys and starts additions. Repeating a key while its work is
@@ -783,9 +793,8 @@ handed-off key releases its record. Repeating an expired key follows the normal
 cache/refresh path: expiry is the value's timestamp plus positive TTL. With
 missing or zero TTL the handoff lasts until omission or disconnect.
 
-For clients sending indexed `chunk` messages, the server stages the parts until
-the final chunk and applies them together. Completed replacements enter a
-latest-wins mailbox outside the WebSocket I/O thread. A newer replacement can
+Admitted replacements enter a latest-wins mailbox and are reconciled outside
+the WebSocket I/O thread. A newer replacement can
 supersede an earlier one before it is applied; that earlier one may receive no
 `RequestContext` or status. Use `requestId` to identify the applied state.
 Protocol 4 removed `renewals`, `deliveryEpoch` and `deliveryEpochs`; the

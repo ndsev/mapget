@@ -793,9 +793,11 @@ needs to install. Keep keys whose payloads are pending and refill slots as
 the client installs payloads. A server-side completion can precede installation.
 See the [interactive request example and limits](mapget-api.md#get-interactive).
 
-The WebSocket session sizes the proposal **before expanding output keys**.
-For indexed chunks it accumulates the same size until the final chunk, so
-a partial list cannot cancel work belonging to a later chunk. Reconciliation
+One WebSocket text message carries one complete replacement. The session
+rejects the retired top-level `chunk` field before changing dictionary
+offsets, reserving credits, or replacing anything in the mailbox. An empty
+fragment must never withdraw pending work. For a plain request the session
+sizes the whole proposal **before expanding output keys**. Reconciliation
 keeps overlapping work, reprioritizes queued frames and prunes omitted keys.
 The session releases its lock before cancelling service work.
 

@@ -3,59 +3,58 @@
 #include "../../libs/http-service/src/interactive-window.h"
 
 #include <catch2/catch_test_macros.hpp>
+#include <stdexcept>
 #include <vector>
 
 using mapget::detail::InteractiveWindowBudget;
-using mapget::detail::InteractiveWindowSize;
 using nlohmann::json;
 
 TEST_CASE(
     "Interactive admission counts logical demand before normalization",
     "[interactive-window]")
 {
-    json first = {{"requests", {{{"partitions", std::vector<int>(127, 5)}}}}};
-    json next = {{"requests", {{{"tileIds", {5}}}}}};
-    InteractiveWindowSize size;
-    REQUIRE(size.include(first, first.dump().size(), nullptr));
-    REQUIRE(size.include(next, next.dump().size(), &first));
-    CHECK(size.partitions == size.MaxPartitions);
-    // Duplicate IDs still cost a slot on ingress. Chunk boundaries do not reset capacity.
-    CHECK_FALSE(size.include(next, next.dump().size(), &first));
+    json groups = {{"requests", {{{"partitions", std::vector<int>(127, 5)}}, {{"tileIds", {5}}}}}};
+    auto const cost = [&]
+    {
+        return InteractiveWindowBudget::requiredCredits(groups, groups.dump().size());
+    };
+    // Two groups in one message share a limit; duplicate IDs are not free.
+    CHECK(cost() == InteractiveWindowBudget::MaxPartitions);
+    groups["requests"][1]["tileIds"].push_back(5);
+    CHECK_FALSE(cost().has_value());
 
-    json emptyGroups = {
-        {"requests", std::vector<json>(size.MaxPartitions, {{"tileIds", json::array()}})}};
-    size = {};
-    REQUIRE(size.include(emptyGroups, emptyGroups.dump().size(), nullptr));
-    CHECK(size.partitions == size.MaxPartitions);
-    CHECK_FALSE(size.include(next, next.dump().size(), nullptr));
+    groups["requests"] =
+        std::vector<json>(InteractiveWindowBudget::MaxPartitions, {{"tileIds", json::array()}});
+    CHECK(cost() == InteractiveWindowBudget::MaxPartitions);
+    groups["requests"].push_back({{"tileIds", json::array()}});
+    CHECK_FALSE(cost().has_value());
 }
 
 TEST_CASE(
     "Interactive admission bounds metadata even for few or duplicate output keys",
     "[interactive-window]")
 {
+    using Budget = InteractiveWindowBudget;
     json one = {{"requests", {{{"tileIds", {1}}}}}};
-    InteractiveWindowSize size;
-    REQUIRE(size.include(one, size.MaxBytes, nullptr));
-    CHECK_FALSE(size.include(one, 1, &one));
+    CHECK(Budget::requiredCredits(one, 4097) == 2);
+    CHECK(Budget::requiredCredits(one, Budget::MaxBytes) == 256);
+    CHECK_FALSE(Budget::requiredCredits(one, Budget::MaxBytes + 1).has_value());
+    CHECK_THROWS_AS(Budget::requiredCredits({{"requests", nullptr}}, 10), std::invalid_argument);
+    CHECK(Budget::requiredCredits({{"requests", json::array()}}, Budget::MaxBytes + 1) == 0);
 
-    // The logical metadata budget also covers materialized key names and inherited
-    // filter fields. Neither a second group nor a second legacy chunk evades it.
+    // Names are copied into every output key. Envelope defaults are copied only
+    // into groups that do not override the field.
     json names = {
         {"requests", {{{"mapId", std::string(9000, 'm')}, {"tileIds", std::vector<int>(128, 1)}}}}};
-    size = {};
-    CHECK_FALSE(size.include(names, names.dump().size(), nullptr));
+    CHECK_FALSE(Budget::requiredCredits(names, names.dump().size()).has_value());
 
-    json defaults = {
+    json groups = {
         {"channels", json::array({std::string(12000, 'v')})},
-        {"requests", json::array()}};
-    json groups = {{"requests", std::vector<json>(100, {{"tileIds", {1}}})}};
-    size = {};
-    REQUIRE(size.include(defaults, defaults.dump().size(), nullptr));
-    CHECK_FALSE(size.include(groups, groups.dump().size(), &defaults));
-    groups["channels"] = json::array({"override"});
-    size = {};
-    REQUIRE(size.include(groups, groups.dump().size(), &defaults));
+        {"requests", std::vector<json>(100, {{"tileIds", {1}}})}};
+    CHECK_FALSE(Budget::requiredCredits(groups, groups.dump().size()).has_value());
+    for (auto& group : groups["requests"])
+        group["channels"] = json::array({"override"});
+    CHECK(Budget::requiredCredits(groups, groups.dump().size()) == 100);
 }
 
 TEST_CASE(
@@ -66,26 +65,28 @@ TEST_CASE(
     auto slow = std::make_shared<InteractiveWindowBudget::Account>(budget);
     auto other = std::make_shared<InteractiveWindowBudget::Account>(budget);
     auto smallAccount = std::make_shared<InteractiveWindowBudget::Account>(budget);
-    InteractiveWindowBudget::LeasePtr active, running, mailbox, extra, otherWindow, smallWindow;
     auto reserved = [&]
     {
         return budget->statistics().at("reserved-credits").get<size_t>();
     };
-    REQUIRE(slow->tryCharge(active, 16));
-    REQUIRE(other->tryCharge(otherWindow, 16));
+    auto active = slow->tryAcquire(16);
+    auto otherWindow = other->tryAcquire(16);
+    REQUIRE(active);
+    REQUIRE(otherWindow);
     CHECK(reserved() == 96);
-    REQUIRE(slow->tryCharge(running, 16));
-    REQUIRE(slow->tryCharge(mailbox, 16));
+    auto running = slow->tryAcquire(16);
+    auto mailbox = slow->tryAcquire(16);
+    REQUIRE(running);
+    REQUIRE(mailbox);
     CHECK(reserved() == 96);
-    REQUIRE_FALSE(slow->tryCharge(extra, 16));  // no server waiting list
-    CHECK_FALSE(extra);
-    REQUIRE_FALSE(
-        other->tryCharge(otherWindow, 17));  // rejected growth leaves the old lease intact
-    REQUIRE(smallAccount->tryCharge(smallWindow, 8));
+    REQUIRE_FALSE(slow->tryAcquire(16));   // no server waiting list
+    REQUIRE_FALSE(other->tryAcquire(17));  // refusal does not revoke the existing window
+    auto smallWindow = smallAccount->tryAcquire(8);
+    REQUIRE(smallWindow);
     CHECK(reserved() == 120);
 
-    // Stage -> mailbox -> backend references are ownership transfers, not three
-    // charges. A retained in-flight consumer still owns its share after disconnect.
+    // The mailbox and backend can share a lease. A retiring backend consumer
+    // still owns its share after the socket goes away.
     auto backend = active;
     active.reset();
     running.reset();
@@ -94,7 +95,9 @@ TEST_CASE(
     CHECK(reserved() == 120);
     backend.reset();
     CHECK(reserved() == 72);
-    REQUIRE(other->tryCharge(otherWindow, 17));
+    auto replacement = other->tryAcquire(17);
+    REQUIRE(replacement);
+    replacement.reset();
     smallWindow.reset();
     otherWindow.reset();
     CHECK(reserved() == 0);
@@ -109,15 +112,15 @@ TEST_CASE(
     auto viewer = std::make_shared<InteractiveWindowBudget::Account>(budget);
     std::vector<InteractiveWindowBudget::LeasePtr> retained;
     for (size_t i = 0; i != 8; ++i) {
-        InteractiveWindowBudget::LeasePtr window;
-        REQUIRE(viewer->tryCharge(window, 256));
+        auto window = viewer->tryAcquire(256);
+        REQUIRE(window);
         retained.push_back(std::move(window));
     }
-    InteractiveWindowBudget::LeasePtr next;
-    CHECK_FALSE(viewer->tryCharge(next, 1));
+    CHECK_FALSE(viewer->tryAcquire(1));
     CHECK(budget->statistics().at("reserved-credits") == 8 * 256);
     retained.pop_back();
-    REQUIRE(viewer->tryCharge(next, 256));
+    auto next = viewer->tryAcquire(256);
+    REQUIRE(next);
     retained.clear();
     next.reset();
     CHECK(budget->statistics().at("reserved-credits") == 0);

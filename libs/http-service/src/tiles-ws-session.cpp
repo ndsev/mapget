@@ -180,8 +180,6 @@ std::vector<PartitionId> prioritiesWithin(
  */
 class TilesWsSession : public std::enable_shared_from_this<TilesWsSession>
 {
-    struct StagedRequest;
-
 public:
     /**
      * Bind one session to a weak socket and retained authorization value. The
@@ -403,101 +401,77 @@ public:
         return requestId;
     }
 
-    /** Stage indexed chunks and reconcile only one complete logical snapshot. */
-    void updateFromClientRequestMessage(nlohmann::json j, uint64_t requestId, size_t wireBytes)
+    /** Admit a complete replacement or reject it without touching the current window. */
+    void
+    updateFromClientRequestMessage(nlohmann::json envelope, uint64_t requestId, size_t wireBytes)
     {
-        std::optional<StagedRequest> completed;
+        if (cancelled_)
+            return;
+        // Never reinterpret a fragment as a full replacement, even if requests is empty.
+        if (envelope.contains("chunk")) {
+            rejectClientRequest(
+                requestId,
+                "Indexed requests are no longer supported. Send one complete window per message.",
+                "unsupported_chunk");
+            return;
+        }
+
         try {
-            if (j.contains("renewals"))
+            if (envelope.contains("renewals"))
                 throw std::invalid_argument("renewals is not supported by protocol 4.0");
-            auto const chunk = parseClientRequestChunk(j);
-            std::unique_lock lock(mutex_);
-            if (cancelled_)
+
+            auto const credits = InteractiveWindowBudget::requiredCredits(envelope, wireBytes);
+            if (!credits) {
+                rejectClientRequest(
+                    requestId,
+                    "Interactive request exceeds the advertised partition or metadata window.",
+                    "window_exceeded");
                 return;
-            if (chunk.index == 0) {
-                stagedRequest_.reset();
-            }
-            else if (
-                !stagedRequest_ || stagedRequest_->requestId != requestId ||
-                stagedRequest_->nextChunkIndex != chunk.index)
-            {
-                throw std::invalid_argument("Invalid request chunk sequence");
             }
 
-            auto size = stagedRequest_ ? stagedRequest_->size : InteractiveWindowSize{};
-            auto lease = stagedRequest_ ? stagedRequest_->lease : nullptr;
-            auto const* defaults = stagedRequest_ ? &stagedRequest_->envelope : nullptr;
-            // An empty, complete replacement releases the client's pending work even at
-            // capacity. An empty chunk in a staged request still belongs to that window.
-            bool const withdraw = !stagedRequest_ && chunk.isLast && j.contains("requests") &&
-                j["requests"].is_array() && j["requests"].empty();
-            if (!withdraw) {
-                bool const fits = size.include(j, wireBytes, defaults);
-                if (!fits || !windowAccount_->tryCharge(lease, size.credits())) {
-                    stagedRequest_.reset();
-                    lock.unlock();
+            // A plain empty withdrawal is always admitted, even at capacity.
+            InteractiveWindowBudget::LeasePtr lease;
+            if (*credits != 0) {
+                lease = windowAccount_->tryAcquire(*credits);
+                if (!lease) {
                     rejectClientRequest(
                         requestId,
-                        fits ? "Interactive admission is busy; retry the current window." :
-                               "Interactive request exceeds the advertised partition or metadata "
-                               "window.",
-                        fits ? "busy" : "window_exceeded");
+                        "Interactive admission is busy; retry the current window.",
+                        "busy");
                     return;
                 }
             }
 
-            // Commit the connection's dictionary acknowledgements once on admission,
-            // including on withdrawal. Remove them before handing work to the mailbox.
-            if (auto offsets = j.find("stringPoolOffsets"); offsets != j.end()) {
-                for (auto const& [pool, offset] : parseStringPoolOffsetsJson(*offsets)) {
-                    committedStringPoolOffsets_[pool] = offset;
-                    writerOffsets_[pool] = offset;
-                }
-                j.erase(offsets);
-            }
-            if (!stagedRequest_) {
-                j.erase("chunk");
-                stagedRequest_
-                    .emplace(StagedRequest{requestId, 1, std::move(j), size, std::move(lease)});
-            }
-            else {
-                for (auto& group : j.at("requests")) {
-                    detail::inheritFilterFields(group, j);
-                    stagedRequest_->envelope.at("requests").push_back(std::move(group));
-                }
-                stagedRequest_->size = size;
-                ++stagedRequest_->nextChunkIndex;
-            }
-            if (chunk.isLast) {
-                if (stagedRequest_->envelope["requests"].empty()) {
-                    stagedRequest_->envelope = {{"requests", nlohmann::json::array()}};
-                    stagedRequest_->lease.reset();
-                }
-                completed = std::move(stagedRequest_);
-                stagedRequest_.reset();
-            }
+            queueReplacement(requestId, std::move(envelope), std::move(lease));
         }
         catch (std::exception const& e) {
-            {
-                std::lock_guard lock(mutex_);
-                stagedRequest_.reset();
-            }
             rejectClientRequest(requestId, e.what());
-            return;
         }
-        if (completed)
-            queueCompletedClientRequest(std::move(*completed));
     }
 
-    /** Publish the newest complete snapshot to the per-session reconciliation mailbox. */
-    void queueCompletedClientRequest(StagedRequest request)
+    /** Commit dictionary acknowledgements and publish the admitted window in the same mailbox turn.
+     */
+    void queueReplacement(
+        uint64_t requestId,
+        nlohmann::json envelope,
+        InteractiveWindowBudget::LeasePtr lease)
     {
         bool scheduleTask = false;
         {
             std::lock_guard lock(mutex_);
-            if (cancelled_) {
+            if (cancelled_)
                 return;
+
+            if (auto offsets = envelope.find("stringPoolOffsets"); offsets != envelope.end()) {
+                for (auto const& [pool, offset] : parseStringPoolOffsetsJson(*offsets)) {
+                    committedStringPoolOffsets_[pool] = offset;
+                    writerOffsets_[pool] = offset;
+                }
+                envelope.erase(offsets);
             }
+            // An uncharged withdrawal must not retain arbitrary envelope metadata.
+            if (!lease)
+                envelope = {{"requests", nlohmann::json::array()}};
             if (pendingReconciliation_) {
                 // Complete snapshots are replacement state. Only the newest
                 // unapplied candidate can affect backend demand.
@@ -506,10 +480,10 @@ public:
             auto const sequence = ++reconciliationSequence_;
             latestReconciliationSequence_.store(sequence, std::memory_order_release);
             pendingReconciliation_ = PendingReconciliation{
-                .requestId = request.requestId,
+                .requestId = requestId,
                 .sequence = sequence,
-                .envelope = std::move(request.envelope),
-                .lease = std::move(request.lease),
+                .envelope = std::move(envelope),
+                .lease = std::move(lease),
             };
             if (!reconciliationTaskScheduled_) {
                 reconciliationTaskScheduled_ = true;
@@ -900,7 +874,6 @@ public:
             requestInfos_.clear();
             requestStatuses_.clear();
             activeWindow_.reset();
-            stagedRequest_.reset();
             pendingReconciliation_.reset();
             collectAllPullWaitersLocked(PullFrameResult::Status::Closed, pullDispatches);
         }
@@ -953,16 +926,6 @@ private:
     struct HandoffRecord
     {
         std::optional<std::chrono::system_clock::time_point> expiresAt;
-    };
-
-    /** Incomplete indexed request chunks staged without mutating active state. */
-    struct StagedRequest
-    {
-        uint64_t requestId = 0;
-        uint64_t nextChunkIndex = 0;
-        nlohmann::json envelope;
-        InteractiveWindowSize size;
-        InteractiveWindowBudget::LeasePtr lease;
     };
 
     /** Newest complete replacement snapshot awaiting control-thread reconciliation. */
@@ -1834,7 +1797,6 @@ private:
             requestInfos_.clear();
             requestStatuses_.clear();
             activeWindow_.reset();
-            stagedRequest_.reset();
             pendingReconciliation_.reset();
             collectAllPullWaitersLocked(PullFrameResult::Status::Closed, pullDispatches);
         }
@@ -2219,8 +2181,8 @@ private:
                        {"clientId", clientId_},
                        {"sourcesRevision", service_.sourceCatalogRevision()},
                        {"requestWindow",
-                        {{"maxPartitions", InteractiveWindowSize::MaxPartitions},
-                         {"maxBytes", InteractiveWindowSize::MaxBytes}}},
+                        {{"maxPartitions", InteractiveWindowBudget::MaxPartitions},
+                         {"maxBytes", InteractiveWindowBudget::MaxBytes}}},
                    })
             .dump();
     }
@@ -2310,7 +2272,6 @@ private:
     std::shared_ptr<InteractiveWindowBudget::Account> windowAccount_ =
         std::make_shared<InteractiveWindowBudget::Account>(gWindowBudget);
     InteractiveWindowBudget::LeasePtr activeWindow_;
-    std::optional<StagedRequest> stagedRequest_;
     std::optional<PendingReconciliation> pendingReconciliation_;
     bool reconciliationTaskScheduled_ = false;
     uint64_t reconciliationSequence_ = 0;
@@ -2324,7 +2285,6 @@ private:
 
     std::atomic_bool cancelled_{false};
 };
-
 
 namespace
 {

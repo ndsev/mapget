@@ -5,33 +5,13 @@
 #include <cstddef>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <set>
 
 #include <nlohmann/json.hpp>
 
 namespace mapget::detail
 {
-
-/** One atomic interactive replacement, including all of its transport chunks. */
-struct InteractiveWindowSize
-{
-    static constexpr size_t MaxPartitions = 128;
-    static constexpr size_t MaxBytes = 1024 * 1024;
-    static constexpr size_t BytesPerCredit = 4096;
-
-    size_t partitions = 0;
-    size_t bytes = 0;
-
-    /** Accumulate this frame into a candidate size, using firstChunk for inherited
-     * defaults. Discard the candidate on false: a limit can be hit partway through
-     * a group. The caller commits the size only after admission succeeds. */
-    bool
-    include(nlohmann::json const& envelope, size_t wireBytes, nlohmann::json const* firstChunk);
-
-    /** Charge the larger of partition slots and metadata rounded up to 4 KiB units,
-     * with a one-credit minimum. */
-    [[nodiscard]] size_t credits() const;
-};
 
 /**
  * Reserve process-wide credits for interactive request bookkeeping.
@@ -41,6 +21,15 @@ struct InteractiveWindowSize
 class InteractiveWindowBudget
 {
 public:
+    static constexpr size_t MaxPartitions = 128;
+    static constexpr size_t MaxBytes = 1024 * 1024;
+
+    /** Measure one complete replacement before expanding output keys. An empty withdrawal
+     * costs zero; nullopt means it exceeds the window. A missing or non-array requests field
+     * throws. */
+    [[nodiscard]] static std::optional<size_t>
+    requiredCredits(nlohmann::json const& envelope, size_t wireBytes);
+
     class Account;
     class Lease;
     using LeasePtr = std::shared_ptr<Lease>;
@@ -58,11 +47,8 @@ public:
         /** The budget and account outlive disconnected sockets with a retiring backend callback. */
         explicit Account(std::shared_ptr<InteractiveWindowBudget> budget);
 
-        /**
-         * Admit a new window or grow its lease to the cumulative cost after a chunk.
-         * On refusal the previous charge stands. The client can retry its latest window.
-         */
-        [[nodiscard]] bool tryCharge(LeasePtr& lease, size_t credits);
+        /** Reserve a nonempty window's full cost once. Null means busy, not queued. */
+        [[nodiscard]] LeasePtr tryAcquire(size_t credits);
 
     private:
         friend class Lease;

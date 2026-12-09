@@ -1037,19 +1037,26 @@ TEST_CASE(
     CHECK(execution->at("source-tile-models").at("current-bytes") == 0);
     CHECK(execution->at("output-subset-models").at("current-bytes") == 0);
 
-    // Legacy chunking cannot admit a second window on top of the first. The exact
-    // boundary rejection must neither revoke the active work nor submit either chunk.
-    auto chunk = request(2, window);
-    chunk["chunk"] = {{"index", 0}, {"isLast", false}};
-    first.send(chunk.dump());
-    chunk = request(2, {window.front()});
-    chunk["chunk"] = {{"index", 1}, {"isLast", true}};
-    first.send(chunk.dump());
+    auto oversized = window;
+    oversized.push_back(window.front());  // even a duplicate consumes one ingress slot
+    first.send(request(2, oversized).dump());
     auto rejection = first.waitForRequestStatus(2);
     REQUIRE(rejection);
     CHECK(rejection->at("admission").at("code") == "window_exceeded");
     CHECK(rejection->at("allDone") == true);
-    CHECK(metrics()["active-output-keys"] == occupied["active-output-keys"]);
+
+    // Not even an empty, final fragment may withdraw an active window. The
+    // rejection must not reserve credits or supersede the admitted request.
+    first.send(R"({"requestId":3,"chunk":{"index":0,"isLast":true},"requests":[]})");
+    rejection = first.waitForRequestStatus(3);
+    REQUIRE(rejection);
+    CHECK(rejection->at("admission").at("code") == "unsupported_chunk");
+    auto const unchanged = metrics();
+    CHECK(
+        unchanged["request-window"]["reserved-credits"] ==
+        occupied["request-window"]["reserved-credits"]);
+    CHECK(unchanged["active-output-keys"] == occupied["active-output-keys"]);
+    CHECK(unchanged["request-index-allocated-bytes"] == occupied["request-index-allocated-bytes"]);
 
     // The small viewer can join, receive, and finish while neither bulk viewer drains.
     auto const shared = TileId::fromValue(window.front());
@@ -1079,9 +1086,9 @@ TEST_CASE(
     // Keep only the last new key after a pan, and disconnect the other consumer
     // without draining its HTTP outbox. No stale payload should survive the replacement.
     auto const final = TileId::fromTileXY(count, 0, 10);
-    first.send(request(3, {window.back(), final.value()}).dump());
-    first.send(request(4, {final.value()}).dump());
-    REQUIRE(first.waitForRequestStatus(4));
+    first.send(request(4, {window.back(), final.value()}).dump());
+    first.send(request(5, {final.value()}).dump());
+    REQUIRE(first.waitForRequestStatus(5));
     slow.stop();
     source->releaseAll();
     REQUIRE(first.waitForDone(10s));
@@ -1090,11 +1097,11 @@ TEST_CASE(
     CHECK(source->fillCount(final) == 1);
 
     // A real browser includes dictionary offsets even with its final empty replacement.
-    auto const withdraw = R"({"requestId":5,"requests":[],"stringPoolOffsets":{}})";
+    auto const withdraw = R"({"requestId":6,"requests":[],"stringPoolOffsets":{}})";
     first.send(withdraw);
     smallViewer.send(withdraw);
-    REQUIRE(first.waitForRequestStatus(5));
-    REQUIRE(smallViewer.waitForRequestStatus(5));
+    REQUIRE(first.waitForRequestStatus(6));
+    REQUIRE(smallViewer.waitForRequestStatus(6));
     auto const deadline = std::chrono::steady_clock::now() + 5s;
     nlohmann::json idle;
     do {
@@ -2239,57 +2246,65 @@ TEST_CASE("HttpDataSource", "[HttpDataSource]")
                 wsClient.stop();
             }
 
-            // Indexed chunks form one atomic pending snapshot. Applying the
-            // first chunk early would clear A's handoff and recompute it when
-            // the final chunk adds A back.
+            // A rejected fragment must not drop an already delivered key's
+            // handoff. Reoffering A below is a no-op until an explicit withdrawal.
             {
-                WsTilesClient wsClient(service.port(), layerInfo);
-                REQUIRE(wsClient.connect(true));
-                auto conn = requireConnected(wsClient);
-                auto requestFor = [](int32_t tileId) {
-                    return nlohmann::json::object({
-                        {"mapId", "Tropico"},
-                        {"layerId", "WayLayer"},
-                        {"tileIds", nlohmann::json::array({tileId})},
-                    });
+                using nlohmann::json;
+                WsTilesClient client(service.port(), layerInfo);
+                REQUIRE(client.connect(true));
+                auto requestFor = [](int32_t tileId)
+                {
+                    return json::array(
+                        {{{"mapId", "Tropico"}, {"layerId", "WayLayer"}, {"tileIds", {tileId}}}});
                 };
+                auto const original = requestFor(kHttpTileIdValue);
+                auto const other = requestFor(kSecondHttpTileIdValue);
+                client.send(json{{"requestId", 699}, {"requests", original}}.dump());
+                REQUIRE(client.waitForDone(std::chrono::seconds(10)));
+                REQUIRE(client.receivedTileCount() == 1);
+                client.resetTileCount();
 
-                conn->send(
-                    nlohmann::json::object({
-                        {"requests", nlohmann::json::array({
-                            requestFor(kHttpTileIdValue),
-                        })},
-                    }).dump(),
-                    drogon::WebSocketMessageType::Text);
-                REQUIRE(wsClient.waitForDone(std::chrono::seconds(10)));
-                REQUIRE(wsClient.receivedTileCount() == 1);
-
-                wsClient.resetStatus();
-                wsClient.resetTileCount();
-                conn->send(
-                    nlohmann::json::object({
+                // A former first/last pair shares a requestId: each message gets
+                // its own terminal refusal. Even malformed/empty markers are reserved.
+                auto checkFragment = [&](json marker, json requests)
+                {
+                    client.resetStatus();
+                    json fragment = {
                         {"requestId", 700},
-                        {"chunk", {{"index", 0}, {"isLast", false}}},
-                        {"requests", nlohmann::json::array({
-                            requestFor(kSecondHttpTileIdValue),
-                        })},
-                    }).dump(),
-                    drogon::WebSocketMessageType::Text);
-                REQUIRE_FALSE(
-                    wsClient.waitForStatus(std::chrono::milliseconds(200)));
+                        {"chunk", std::move(marker)},
+                        {"requests", std::move(requests)}};
+                    // Field presence takes precedence even over invalid offset acknowledgements.
+                    if (fragment["chunk"].is_null())
+                        fragment["stringPoolOffsets"] = nullptr;
+                    client.send(fragment.dump());
+                    auto status = client.waitForRequestStatus(700);
+                    REQUIRE(status);
+                    CHECK(status->at("allDone") == true);
+                    CHECK(status->at("requests") == json::array());
+                    CHECK(status->at("admission") == json::object({{"code", "unsupported_chunk"}}));
+                };
+                checkFragment({{"index", 0}, {"isLast", false}}, other);
+                checkFragment({{"index", 1}, {"isLast", true}}, original);
+                checkFragment({{"index", 0}, {"isLast", true}}, json::array());
+                checkFragment(nullptr, json::array());
+                checkFragment(json::object(), other);
 
-                conn->send(
-                    nlohmann::json::object({
-                        {"requestId", 700},
-                        {"chunk", {{"index", 1}, {"isLast", true}}},
-                        {"requests", nlohmann::json::array({
-                            requestFor(kHttpTileIdValue),
-                        })},
-                    }).dump(),
-                    drogon::WebSocketMessageType::Text);
-                REQUIRE(wsClient.waitForDone(std::chrono::seconds(10)));
-                REQUIRE(wsClient.receivedTileCount() == 1);
-                wsClient.stop();
+                // If any fragment was interpreted as a replacement, B could have
+                // been delivered or repeating A could produce it a second time.
+                auto replace = [&](unsigned id, json const& requests)
+                {
+                    client.resetStatus();
+                    client.send(json{{"requestId", id}, {"requests", requests}}.dump());
+                    REQUIRE(client.waitForRequestStatus(id));
+                    REQUIRE(client.waitForDone(std::chrono::seconds(10)));
+                    REQUIRE(client.error().empty());
+                };
+                replace(701, original);
+                CHECK(client.receivedTileCount() == 0);
+                replace(702, json::array());
+                replace(703, original);
+                CHECK(client.receivedTileCount() == 1);
+                client.stop();
             }
 
             // A handoff uses the produced value's absolute semantic expiry.
