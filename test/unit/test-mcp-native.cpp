@@ -853,6 +853,28 @@ TEST_CASE("Native coverage summarizes large sparse masks with real covered sampl
     CHECK(source->fills == 0);
 }
 
+TEST_CASE("Native coverage selects data-level domains without confusing their grid resolution", "[mcp-native]")
+{
+    auto source = std::make_shared<NativeSource>();
+    auto coarse = TileId::fromTileXY(10, 10, 9), fine = TileId::fromTileXY(160, 160, 13);
+    auto layer = source->metadata.layers_.at("Road");
+    layer->zoomLevels_ = {13, 15};
+    layer->coverage_ = {{coarse, coarse, {}}};
+    layer->coverageByLevel_ = std::map<int, LevelCoverage>{
+        {13, {{{fine, fine, {}}}, true}}, {15, {{{coarse, coarse, {}}}, true}}};
+    NativeFixture fixture(false, source);
+    for (auto [level, tile] : {std::pair{13, fine}, std::pair{15, coarse}}) {
+        auto info = fixture.call("mapget_get_coverage",
+            {{"mapId", "Native"}, {"layerId", "Road"}, {"level", level}})["result"]["items"][0];
+        CHECK(info["coverageComplete"] == true);
+        CHECK(info["dataLevel"] == level);
+        REQUIRE(info["ranges"].size() == 1);
+        CHECK(info["ranges"][0]["min"] == tile.value());
+        CHECK(info["ranges"][0]["level"] == tile.level());
+    }
+    CHECK(source->fills == 0);
+}
+
 TEST_CASE("Native coverage never returns a truncated sparse mask", "[mcp-native]")
 {
     auto source = std::make_shared<NativeSource>();
@@ -2195,4 +2217,43 @@ TEST_CASE("Native extraction does not charge service-owned metadata per checkpoi
     REQUIRE(next["items"].size() == 1);
     CHECK(next["items"][0]["featureId"] == "Road.2");
     CHECK(next["complete"] == true);
+}
+
+TEST_CASE(
+    "Raw coverage reports completeness for the selected domain and actual response",
+    "[mcp-native][Coverage]")
+{
+    auto source = std::make_shared<NativeSource>();
+    auto domain = std::make_shared<CoverageDomain>();
+    auto a = TileId::fromTileXY(10, 10, 9), b = TileId::fromTileXY(12, 10, 9);
+    domain->coverage_ = {{a, a, {}}};
+    domain->coverageByLevel_ =
+        std::map<int, LevelCoverage>{{13, {{{a, a, {}}, {b, b, {}}}, true}}, {15, {{}, true}}};
+    source->metadata.layers_.at("Road")->coverageDomain_ = domain;
+    NativeFixture fixture(false, source);
+    auto result = [&](int level, int limit)
+    {
+        return fixture
+            .call(
+                "mapget_get_coverage",
+                {{"mapId", "Native"},
+                 {"layerId", "Road"},
+                 {"format", "raw"},
+                 {"level", level},
+                 {"limit", limit}})
+            .at("result");
+    };
+    auto limited = result(13, 1);
+    CHECK(limited.at("complete") == false);
+    auto geometry = limited.at("items").at(0);
+    CHECK(geometry.at("coverageComplete") == true);
+    CHECK(geometry.at("geometryComplete") == false);
+    REQUIRE(geometry.at("ranges").size() == 1);
+    auto full = result(13, 2).at("items").at(0);
+    CHECK(full.at("geometryComplete") == true);
+    REQUIRE(full.at("ranges").size() == 2);
+    CHECK(full.at("ranges").back().at("min") == b.value());
+    CHECK(result(15, 1).at("items").at(0).at("geometryComplete") == true);
+    CHECK(result(12, 1).at("items").at(0).at("geometryComplete") == false);
+    CHECK(source->fills == 0);
 }

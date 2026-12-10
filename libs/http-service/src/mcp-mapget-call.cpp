@@ -3,6 +3,7 @@
 #include "mcp-mapget-query.h"
 
 #include "mapget/model/layerschema.h"
+#include "mapget/model/coverage.h"
 #include "mapget/model/mapschema.h"
 #include "ndsmath/wgs84.h"
 
@@ -496,12 +497,16 @@ void McpMapgetTools::Call::listSources()
                     {"type", layer->type_},
                     {"partitionKind",
                      layer->partitionKind_ == PartitionKind::Tile ? "tile" : "object"},
-                    {"zoomLevels", layer->zoomLevels_},
+
                     {"canRead", layer->canRead_},
                     {"canWrite", layer->canWrite_},
                     {"hasSchema", bool(layer->layerSchema())},
                     {"featureTypes", Json::array()},
-                    {"coverageRangeCount", layer->coverage_.size()}};
+                    {"coverageRangeCount", layer->coverageGeometry().coverage_.size()}};
+                if (layer->zoomLevelsKnown_ || !layer->zoomLevels_.empty()) {
+                    metadata["zoomLevels"] = layer->zoomLevels_;
+                    metadata["zoomLevelsKnown"] = layer->zoomLevelsKnown_;
+                }
                 auto schema = layer->layerSchema();
                 if (details)
                     metadata["version"] = layer->version_.toJson();
@@ -547,92 +552,152 @@ void McpMapgetTools::Call::listSources()
 void McpMapgetTools::Call::getCoverage()
 {
     selectLayer();
+    auto const& domain = layer_->coverageGeometry();
+    CoverageQuery coverageQuery(*layer_);
+    std::optional<int> level;
+    if (arguments.contains("level"))
+        level = arguments.at("level").get<int>();
+    auto const perLevel = domain.coverageByLevel_.has_value();
+    auto const selectedLevel = perLevel && level.has_value();
+    auto const* ranges = &domain.coverage_;
+    bool known = coverageQuery.complete(level) || !ranges->empty() ||
+        domain.spatialExtent_.has_value();
+    if (selectedLevel) {
+        auto i = domain.coverageByLevel_->find(*level);
+        known = i != domain.coverageByLevel_->end();
+        ranges = known ? &i->second.coverage_ : nullptr;
+    }
+    auto const* extents = !perLevel && domain.spatialExtent_ ? &*domain.spatialExtent_ : nullptr;
+    const bool overview = perLevel && !selectedLevel;
+    const bool raw = arguments.value("format", std::string{"summary"}) == "raw";
     Json result{
         {"sourceId", source_.descriptor.sourceId},
         {"mapId", source_.info->mapId_},
         {"layerId", layer_->layerId_},
         {"partitionKind", layer_->partitionKind_ == PartitionKind::Tile ? "tile" : "object"},
-        {"coverageKnown", !layer_->coverage_.empty()},
+        {"coverageKnown", known},
+        {"coverageComplete", !overview && coverageQuery.complete(level)},
+        {"coverageValid", coverageQuery.valid(level)},
+        {"serviceMetadata", layer_->serviceMetadata_},
+        {"geometryComplete", false},
         {"ranges", Json::array()}};
     if (layer_->tileAssociationLevel_)
         result["tileAssociationLevel"] = *layer_->tileAssociationLevel_;
+    if (perLevel) {
+        result["dataLevels"] = Json::array();
+        for (auto const& [key, entry] : *domain.coverageByLevel_)
+            result["dataLevels"].push_back(key);
+        if (selectedLevel) result["dataLevel"] = arguments["level"];
+    }
     // Preserve completed ranges when a later bitmap exceeds the response budget.
     result = query_->boundedJson(result);
+    bool fullyEmitted = known && !overview && coverageQuery.valid(level);
     try {
-        for (auto const& coverage : layer_->coverage_) {
-            if (!step())
-                break;
-            if (arguments.contains("level") && arguments["level"] != coverage.min_.level())
-                continue;
-            if (result["ranges"].size() >= limit_) {
-                truncate("item_limit");
-                break;
+        if (extents) {
+            result["spatialExtent"] = Json::array();
+            for (auto const& extent : *extents) {
+                if (!step()) {
+                    fullyEmitted = false;
+                    break;
+                }
+                if (result["spatialExtent"].size() >= limit_) {
+                    fullyEmitted = false;
+                    truncate("item_limit");
+                    break;
+                }
+                // An extent and all its holes are atomic: a partial polygon would lie about coverage.
+                result["spatialExtent"].push_back(query_->boundedJson(extent.toJson()));
             }
-            Json range{
-                {"min", coverage.min_.value()},
-                {"max", coverage.max_.value()},
-                {"level", coverage.min_.level()}};
-            if (arguments.value("format", std::string{"summary"}) == "raw") {
-                range["filled"] = Json::array();
-                range = query_->boundedJson(range);
-                // A raw mask is all-or-nothing: omitting it would imply a full rectangle.
-                for (bool filled : coverage.filled_)
-                    range["filled"].push_back(query_->boundedJson(filled));
-            }
-            else {
-                auto const width = uint64_t(coverage.max_.x()) - coverage.min_.x() + 1;
-                auto const height = uint64_t(coverage.max_.y()) - coverage.min_.y() + 1;
-                auto const sw = coverage.min_.southWestWgs84();
-                auto const ne = coverage.max_.northEastWgs84();
-                uint64_t count = coverage.filled_.empty() ? width * height : 0;
-                auto samples = Json::array();
-                auto sample = [&](uint64_t index)
+        }
+        if (ranges)
+            for (auto const& coverage : *ranges) {
+                if (!coverage.min_.isValid() || !coverage.max_.isValid() ||
+                    coverage.min_.level() != coverage.max_.level() ||
+                    coverage.min_.x() > coverage.max_.x() || coverage.min_.y() > coverage.max_.y())
                 {
-                    if (samples.size() < 8)
-                        samples.push_back(
-                            TileId::fromTileXY(
-                                coverage.min_.x() + index % width,
-                                coverage.min_.y() + index / width,
-                                coverage.min_.level())
-                                .value());
-                };
-                if (coverage.filled_.empty()) {
-                    for (uint64_t i = 0; i < std::min(uint64_t{8}, count); ++i)
-                        sample(i);
+                    fullyEmitted = false;
+                    continue;
+                }
+                if (!step()) {
+                    fullyEmitted = false;
+                    break;
+                }
+                if (!selectedLevel && arguments.contains("level") &&
+                    arguments["level"] != coverage.min_.level())
+                    continue;
+                if (result["ranges"].size() >= limit_) {
+                    fullyEmitted = false;
+                    truncate("item_limit");
+                    break;
+                }
+                Json range{
+                    {"min", coverage.min_.value()},
+                    {"max", coverage.max_.value()},
+                    {"level", coverage.min_.level()}};
+                if (raw) {
+                    range["filled"] = Json::array();
+                    range = query_->boundedJson(range);
+                    // A raw mask is all-or-nothing: omitting it would imply a full rectangle.
+                    for (bool filled : coverage.filled_)
+                        range["filled"].push_back(query_->boundedJson(filled));
                 }
                 else {
-                    for (size_t i = 0; i < coverage.filled_.size(); ++i) {
-                        if (!step())
-                            throw std::length_error("work");
-                        if (coverage.filled_[i]) {
-                            ++count;
+                    auto const width = uint64_t(coverage.max_.x()) - coverage.min_.x() + 1;
+                    auto const height = uint64_t(coverage.max_.y()) - coverage.min_.y() + 1;
+                    auto const sw = coverage.min_.southWestWgs84();
+                    auto const ne = coverage.max_.northEastWgs84();
+                    uint64_t count = coverage.filled_.empty() ? width * height : 0;
+                    auto samples = Json::array();
+                    auto sample = [&](uint64_t index)
+                    {
+                        if (samples.size() < 8)
+                            samples.push_back(
+                                TileId::fromTileXY(
+                                    coverage.min_.x() + index % width,
+                                    coverage.min_.y() + index / width,
+                                    coverage.min_.level())
+                                    .value());
+                    };
+                    if (coverage.filled_.empty()) {
+                        for (uint64_t i = 0; i < std::min(uint64_t{8}, count); ++i)
                             sample(i);
+                    }
+                    else {
+                        for (size_t i = 0; i < coverage.filled_.size(); ++i) {
+                            if (!step())
+                                throw std::length_error("work");
+                            if (coverage.filled_[i]) {
+                                ++count;
+                                sample(i);
+                            }
                         }
                     }
+                    range["coverageShape"] = coverage.filled_.empty() ? "rectangle" : "sparse";
+                    auto west = sw.first, east = ne.first;
+                    auto south = sw.second, north = ne.second;
+                    auto const columns = uint64_t{1} << (coverage.min_.level() + 1);
+                    auto const rows = uint64_t{1} << coverage.min_.level();
+                    // Equal longitude endpoints otherwise disguise a whole-world range.
+                    if (width == columns) {
+                        west = -180;
+                        east = 180;
+                    }
+                    // Unsigned NDS grid rows can cross the north/south pole discontinuity.
+                    // Their enclosing WGS84 latitude interval then spans both hemispheres.
+                    if (rows == 1 ||
+                        (coverage.min_.y() < rows / 2 && coverage.max_.y() >= rows / 2))
+                    {
+                        south = -90;
+                        north = 90;
+                    }
+                    range["bounds"] = {west, south, east, north};
+                    range["coveredTileCount"] = count;
+                    range["sampleTileIds"] = std::move(samples);
+                    range = query_->boundedJson(range);
                 }
-                range["coverageShape"] = coverage.filled_.empty() ? "rectangle" : "sparse";
-                auto west = sw.first, east = ne.first;
-                auto south = sw.second, north = ne.second;
-                auto const columns = uint64_t{1} << (coverage.min_.level() + 1);
-                auto const rows = uint64_t{1} << coverage.min_.level();
-                // Equal longitude endpoints otherwise disguise a whole-world range.
-                if (width == columns) {
-                    west = -180;
-                    east = 180;
-                }
-                // Unsigned NDS grid rows can cross the north/south pole discontinuity.
-                // Their enclosing WGS84 latitude interval then spans both hemispheres.
-                if (rows == 1 || (coverage.min_.y() < rows / 2 && coverage.max_.y() >= rows / 2)) {
-                    south = -90;
-                    north = 90;
-                }
-                range["bounds"] = {west, south, east, north};
-                range["coveredTileCount"] = count;
-                range["sampleTileIds"] = std::move(samples);
-                range = query_->boundedJson(range);
+                result["ranges"].push_back(std::move(range));
             }
-            result["ranges"].push_back(std::move(range));
-        }
+        result["geometryComplete"] = fullyEmitted && (extents || raw);
     }
     catch (std::length_error const&) { /* Retain only fully serialized coverage records. */
     }

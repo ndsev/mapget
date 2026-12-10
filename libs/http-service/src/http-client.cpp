@@ -499,6 +499,11 @@ HttpClient::filter(FeatureLayerFilterTilesRequest::Ptr const& request)
             try {
                 auto status = nlohmann::json::parse(std::string(payload));
                 const auto state = status.value("state", std::string{});
+                if (state == "Success") {
+                    for (auto const& partition : status.value("excludedPartitions", nlohmann::json::array()))
+                        request->excludedPartitionIds_.push_back(PartitionId::fromJson(partition));
+                    request->spatialExtentRestricted_ = !request->excludedPartitionIds_.empty();
+                }
                 // Delay incoming Success until manifest/snapshot validation below;
                 // otherwise observers could see completion before usable results.
                 if (incoming && state == "Success")
@@ -598,7 +603,7 @@ HttpClient::filter(FeatureLayerFilterTilesRequest::Ptr const& request)
                     // Successful HTTP alone is insufficient: every manifest must
                     // resolve against the snapshots and cover exactly the requested
                     // target set before any incoming collection is delivered.
-                    if (!sawEnd || !sawSuccess || !reader->eos() || collections.empty())
+                    if (!sawEnd || !sawSuccess || !reader->eos())
                         throw std::runtime_error("Incomplete incoming inspection stream");
                     std::set<std::pair<MapPartitionKey, std::string>> targets;
                     for (auto const& collection : collections) {
@@ -607,7 +612,10 @@ HttpClient::filter(FeatureLayerFilterTilesRequest::Ptr const& request)
                             throw std::runtime_error("Duplicate incoming target manifest");
                     }
                     std::set<std::pair<MapPartitionKey, std::string>> expected;
+                    const std::set<PartitionId> excluded(request->excludedPartitionIds_.begin(), request->excludedPartitionIds_.end());
                     for (auto const& root : request->exactRoots_) {
+                        if (excluded.contains(root.partitionId_))
+                            continue;
                         auto key = MapPartitionKey(
                             LayerType::Features,
                             request->mapId_,

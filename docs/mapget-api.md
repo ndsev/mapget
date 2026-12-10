@@ -36,7 +36,8 @@ mapget revision. The server, datasource and browser WASM reader must agree
 on the stream's **major and minor** versions. This train uses 6.6: a sparse
 column identifies individual readings in feature subsets. A 6.5 reader
 rejects these frames. The MapSchema codec is versioned separately: declaring
-per-occurrence continuations selects codec 11 for that artifact.
+per-occurrence continuations selects codec 11 for that artifact. Spatial extent
+policies also add explicit terminal exclusion statuses.
 
 `/filter` JSON Lines interleaves status records with payload records. Select
 payloads by `type: "PartitionSubsetLayer"`; do not assume the first line is a
@@ -868,14 +869,10 @@ attachment cache in the initial implementation.
 
 ## `GET /interactive`
 
-`/interactive` is a WebSocket control channel. `/interactive/payload` carries
-the binary frames so a client can apply explicit backpressure.
-
-Each session has soft frame and byte watermarks. Crossing a watermark pauses
-admission of new jobs originating only from that session; it never blocks a
-service worker or discards completed work. Already-running and coalesced jobs
-can therefore move the outbox temporarily above a watermark. Payload draining
-reopens admission once the queue is below both thresholds.
+Send a replacement window over the WebSocket listing the outputs your client
+is still waiting to install. Pull the resulting binary frames from
+[`/interactive/payload`](#getpost-interactivepayload). Keep the rest of the
+viewport in the client so you can choose what to request next as the view changes.
 
 An interactive message contains `requests`, optional envelope-level
 `filterId`, `generation`, `channels`, optional `bindings`, and optional
@@ -899,32 +896,67 @@ inherited by each request:
 }
 ```
 
-Every completed envelope replaces the connection's complete **pending-output
-snapshot**. `partitions` (or tile-only `tileIds`) lists only outputs the client is still waiting to accept;
-it is not the client's retained viewport inventory. Repeating a key is
-idempotent while backend work is active, its frame is queued, or an unexpired
-handoff record represents bytes already placed in a payload response.
+**Size one window.** Read `requestWindow` from the initial or a subsequent
+`RequestContext`. The current limits are `{"maxPartitions":128,"maxBytes":1048576}`
+for one complete replacement in one WebSocket text message, across all groups. Each entry
+in `partitions` (or `tileIds`) costs one slot, including repeated entries; an
+empty group costs one. The byte limit includes the UTF-8 message, map/layer/filter
+names repeated in output keys, and filter definitions inherited by groups.
+Roots, bindings and priorities contribute to the metadata size too. An older
+server may omit `requestWindow`; clients can still send bounded replacements.
 
-Mapget preserves overlapping active work, prunes omitted outputs, and starts
-only additions. Indexed `chunk` messages are staged and reconciled atomically
-after the final chunk. Omitting a handed-off key releases its bookkeeping; if
-the handed-off value's own timestamp plus positive TTL has expired, repeating
-the key follows the ordinary cache/refresh path without an omit/re-add cycle.
-Missing or zero TTL has no session-side expiry. The removed `renewals`,
-`deliveryEpoch`, and `deliveryEpochs` fields remain rejected since protocol 4.
+**Refill on installation.** For a viewport of 200 partitions, send up to 128
+highest-priority pending outputs in one replacement, fewer if you reach the byte
+limit first. As your client installs tile or subset payloads, replace those
+keys with the next pending outputs. Keep the keys you still need from the
+previous window. On a pan, drop keys that have left the view. To withdraw
+everything, send a complete `{"requests":[]}`; the server accepts this even
+at capacity. `Status.allDone` reports backend completion. Payloads may still
+be queued or in transit at that point.
 
-Completed snapshots are consumed through a latest-wins mailbox outside the
-WebSocket I/O thread. If several complete snapshots arrive faster than mapget
-can apply them, an unapplied intermediate snapshot may be superseded without a
-`RequestContext` or status response. The newest snapshot is always retained,
-and running request expansion abandons a superseded candidate before its
-atomic commit. Clients must therefore treat `requestId` as an acknowledgement
-of applied state rather than expecting one response for every submitted
-update.
+**Handle a refusal.** A rejected proposal leaves the last admitted window in
+place. For a window admission refusal the server discards the proposal and sends
+`Status` with that `requestId`, `allDone:true`, `requests:[]` and an
+`admission` object:
+
+| `admission` | What the client should do |
+| --- | --- |
+| `{"code":"window_exceeded"}` | Reduce the number of outputs or the metadata, then send the smaller complete window. |
+| `{"code":"busy","retryAfterMs":250}` | The proposal fits. After the indicated delay send the window you want **now**. Retrying is the client's responsibility. |
+| `{"code":"unsupported_chunk"}` | Do not retry the fragment. Construct the current complete window without the top-level `chunk` field. |
+
+**Breaking change in 2026.6.0.** Mapget no longer assembles indexed request
+messages (`chunk.index` / `chunk.isLast`). Any proposal containing `chunk`,
+even `{"chunk":null,"requests":[]}`, is rejected, not treated as a withdrawal.
+If upgrading a custom client, do not just strip `chunk` from old fragments:
+each would replace the preceding one and cancel its omitted keys. Deploy the
+window-aware client before or alongside the backend. Both WebSocket routes
+(`/interactive` and the legacy `/tiles`) follow this rule. WebSocket frame
+fragmentation, HTTP streaming/payload pulls and the binary tile format are unchanged.
+
+**Track applied state.** A completed replacement preserves overlapping work,
+prunes omitted keys and starts additions. Repeating a key while its work is
+active, its frame queued or its handoff current is idempotent. Omitting a
+handed-off key releases its record. Repeating an expired key follows the normal
+cache/refresh path: expiry is the value's timestamp plus positive TTL. With
+missing or zero TTL the handoff lasts until omission or disconnect.
+
+Admitted replacements enter a latest-wins mailbox and are reconciled outside
+the WebSocket I/O thread. A newer replacement can
+supersede an earlier one before it is applied; that earlier one may receive no
+`RequestContext` or status. Use `requestId` to identify the applied state.
+Protocol 4 removed `renewals`, `deliveryEpoch` and `deliveryEpochs`; the
+server rejects requests containing those fields.
+
+The request window limits admission of incoming work. Separate soft **outbox**
+watermarks pause new jobs originating only from this session while it has too
+many frames or bytes queued. Already-running and coalesced jobs can still
+finish and queue their frames. Draining payloads below both watermarks reopens
+that gate. These controls use the existing binary tile stream.
 
 Server control messages are binary VTLV frames:
 
-- `RequestContext`: JSON with `requestId`, opaque UUIDv4 `clientId`, and catalog revision;
+- `RequestContext`: JSON with `requestId`, opaque UUIDv4 `clientId`, catalog revision and `requestWindow`;
 - `Status`: per-request state and final `allDone`;
 - `SourceCatalogChange`: catalog revision/progress notifications;
 - `ActionControl` (type 9): UTF-8 JSON for the separately versioned browser-action
@@ -1286,3 +1318,47 @@ Native clients receive snapshots with `onFeatureSnapshot` and manifests with
 `onIncomingRelations`; `FeatureInspectionView` validates and retains the bundle.
 Python clients can call `Client.incoming_relations(map_id, layer_id, partition, feature_id)`.
 The result exposes `target()`, `incoming()` and `collection()`.
+
+### Sharing coverage across layers
+
+A datasource can publish one `coverageDomains` array in its metadata. Each layer's
+integer `coverageDomain` references a row in that same array. The row carries the
+usual `coverage`, `coverageComplete`, `spatialExtent` and/or `coverageByLevel`
+fields. Identical immutable domains can serve feature and SourceData layers. The
+ordinary layer-level `coverage` remains a conservative overview for older clients.
+A missing or invalid domain reference makes that overview a hint only. A
+layer-level `coverageComplete: false` can downgrade a shared domain to hints.
+
+Inside the table, a rectangle with no mask is solid. `filledBits` encodes one
+row-major bit per grid cell (south row first, west to east), least-significant
+bit first in each byte, as two hexadecimal digits per byte. Unused high bits of
+the last byte are zero. For example, `8101` covers cells 0, 7 and 8 of a
+nine-cell row. Inline legacy ranges still use `filled` boolean arrays.
+
+An absent `zoomLevels` means unspecified. An explicit `zoomLevels: []` with
+`zoomLevelsKnown: true` means no supported levels; an older unmarked empty
+list remains unspecified. Nonempty lists are exhaustive unless
+`zoomLevelsKnown: false` marks them as partial. These are planning hints;
+the explicit request boundary is described below.
+
+## Filter output coverage
+
+Set `"limitToSpatialExtent": true` on a `POST /filter` envelope to skip explicit
+output tiles outside the authorized layer's complete coverage. Omit the option for
+an unrestricted query. Unknown coverage, opaque object IDs and metadata partitions
+remain eligible. The terminal success status lists the omitted `excludedPartitions`
+and sets `spatialExtentRestricted` when at least one output was omitted.
+
+Interactive clients select their own output tiles. Point-group halos, incoming
+providers and relation targets are evaluated in full for admitted outputs.
+
+`mapget_get_coverage` exposes `coverageKnown`, `coverageComplete`, `coverageValid`,
+`serviceMetadata`, and `geometryComplete`. Complete metadata and a complete
+response are separate: response budgets may truncate returned geometry. A
+geographic extent with all holes is atomic; legacy summary ranges do not contain
+complete masks. Do not treat a truncated response as exclusion geometry.
+For `coverageByLevel` sources, pass `level` to inspect the domain applicable to
+that data level. The response includes `dataLevel` and the advertised `dataLevels`;
+each returned range's `level` still describes its encoded grid resolution, which
+can be coarser. Without `level`, ranges provide the aggregate overview. For sources
+without level-specific domains, `level` continues to filter ranges by grid level.
