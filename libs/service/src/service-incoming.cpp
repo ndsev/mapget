@@ -35,32 +35,26 @@ protected:
 };
 }  // namespace
 
-bool IncomingRequestExecution::start(
-    Service::Impl& service,
-    FeatureLayerFilterTilesRequest::Ptr request,
-    std::optional<ClientAuthorization> headers)
+bool IncomingRequestExecution::validRequest(FeatureLayerFilterTilesRequest const& request)
 {
-    auto const& filter = request->filter_;
+    auto const& filter = request.filter_;
     auto const& channel = filter.channels_.front();
-    if (filter.channels_.size() != 1 || !channel.relation_ || !channel.relation_->incoming_ ||
+    return !(filter.channels_.size() != 1 || !channel.relation_ || !channel.relation_->incoming_ ||
         channel.scope_ != FeatureLayerFilterScope::Relation || channel.relation_->recursive_ ||
         channel.relation_->mergeTwoway_ || channel.relation_->relationNamePattern_ ||
         channel.rewrite_ || channel.group_ || channel.featureFilter_ || channel.entryFilter_ ||
         !channel.featureFields_.empty() || !channel.entryFields_.empty() ||
         !channel.featureTypes_.empty() || channel.geometryName_ || channel.pointCloudMaxPoints_ ||
         channel.geometryTypes_ != FeatureLayerFilterChannel::AllGeometryTypes ||
-        !filter.bindings_.empty() || request->exactRoots_.empty() ||
-        request->exactRoots_.size() > 16 || request->tileIds_.size() > 16)
-    {
-        request->notifyProgress(
-            {{"type", "mapget.filter.status"},
-             {"state", "Failed"},
-             {"error",
-              "Incoming inspection requires one unfiltered relation channel and 1-16 exact roots; "
-              "recursion, merging, projections and spatial filtering are unsupported."}});
-        request->setStatus(RequestStatus::Aborted);
-        return false;
-    }
+        !filter.bindings_.empty() || request.exactRoots_.empty() ||
+        request.exactRoots_.size() > 16 || request.tileIds_.size() > 16);
+}
+
+bool IncomingRequestExecution::start(
+    Service::Impl& service,
+    FeatureLayerFilterTilesRequest::Ptr request,
+    std::optional<ClientAuthorization> headers)
+{
     auto state = std::shared_ptr<IncomingRequestExecution>(new IncomingRequestExecution);
     state->service_ = &service;
     state->request_ = request;
@@ -107,7 +101,6 @@ void IncomingRequestExecution::submit(std::vector<LayerTilesRequest::Ptr> const&
         if (terminal_ || request_->isCancelled())
             return;
         for (auto const& job : jobs) {
-            job->spatialExtentPolicy_ = request_->filter_.spatialExtentPolicy_;
             job->setWorkAdmissionGate(request_->workAdmissionGate_);
             request_->childRequests_.push_back(job);
         }
@@ -289,13 +282,6 @@ void IncomingRequestExecution::discover(RequestStatus status)
                     continue;
                 }
 
-                if (!source->permits(request_->filter_.spatialExtentPolicy_, layerId, key.partitionId_)) {
-                    request_->spatialExtentRestricted_ = true;
-                    collection.issues_.push_back("Incoming provider outside spatial extent.");
-                    collection.status_ = Status::Partial;
-                    continue;
-                }
-
                 // Complete describes the declared, searched scope. Earlier gaps
                 // remain in issues_ and make the result partial even if this
                 // particular provider is compatible and can be loaded.
@@ -315,7 +301,6 @@ void IncomingRequestExecution::discover(RequestStatus status)
                     layerId,
                     std::vector<PartitionId>{key.partitionId_});
                 child->sourceId_ = source->sourceId;
-                child->spatialExtentPolicy_ = request_->filter_.spatialExtentPolicy_;
                 child->onFeatureLayer(
                     [self = shared_from_this(),
                      declarations,
@@ -595,11 +580,7 @@ void IncomingRequestExecution::finish()
             fail("Datasource catalog changed during incoming discovery; retry required.");
             return;
         }
-        auto excluded = nlohmann::json::array();
-        for (auto const& partition : request_->excludedPartitionIds_) excluded.push_back(partition.toJson());
-        request_->notifyProgress({{"type", "mapget.filter.status"}, {"state", "Success"},
-            {"excludedPartitions", std::move(excluded)},
-            {"spatialExtentRestricted", request_->spatialExtentRestricted_.load()}});
+        request_->notifyProgress(request_->terminalStatus("Success"));
     }
     catch (std::exception const& error) {
         fail(error.what());

@@ -52,10 +52,29 @@
 
 #include "nlohmann/json.hpp"
 
+#include "../../libs/http-service/src/tiles-ws-controller.h"
 #include "../../libs/http-service/src/tiles-request-json.h"
 #include "shape-point-lane-fixture.h"
 #include "test-http-service-fixture.h"
 #include "utility.h"
+
+namespace mapget
+{
+/** Hold the control lane, not any datasource worker or network event loop. */
+struct InteractiveControlTest
+{
+    static std::promise<void> pause(HttpService& service)
+    {
+        std::promise<void> release;
+        auto resume = release.get_future().share();
+        for (size_t i = 0; i < service.INTERACTIVE_CONTROL_THREAD_COUNT; ++i) {
+            REQUIRE(service.enqueueInteractiveControlTask([resume] { resume.wait(); }));
+        }
+        // Destruction on assertion failure also wakes every waiter (broken promise).
+        return release;
+    }
+};
+}  // namespace mapget
 
 using namespace mapget;
 namespace fs = std::filesystem;
@@ -588,6 +607,31 @@ public:
         return statusHistory_;
     }
 
+    /** Observe one request by id without draining payloads (a deliberately slow consumer). */
+    std::optional<nlohmann::json> waitForRequestStatus(uint64_t id)
+    {
+        std::unique_lock lock(mutex_);
+        auto find = [&]
+        {
+            return std::ranges::find_if(
+                statusHistory_,
+                [id](auto const& status) { return status.value("requestId", uint64_t{}) == id; });
+        };
+        if (!cv_.wait_for(
+                lock,
+                std::chrono::seconds(5),
+                [&] { return find() != statusHistory_.end(); }))
+            return std::nullopt;
+        return *find();
+    }
+
+    /** Return the hard limits actually advertised on this socket. */
+    nlohmann::json requestWindow() const
+    {
+        std::lock_guard lock(mutex_);
+        return requestWindow_;
+    }
+
     std::optional<nlohmann::json> lastStatus() const
     {
         std::lock_guard lock(mutex_);
@@ -687,6 +731,7 @@ private:
                     {
                         std::lock_guard lock(mutex_);
                         clientId_ = parsed["clientId"].get<std::string>();
+                        requestWindow_ = parsed.value("requestWindow", nlohmann::json::object());
                     }
                     cv_.notify_all();
                 }
@@ -728,6 +773,7 @@ private:
     std::mutex readerMutex_;
     std::atomic_int receivedTileCount_{0};
     std::string clientId_;
+    nlohmann::json requestWindow_;
     std::unique_ptr<trantor::EventLoopThread> loopThread_;
     drogon::WebSocketClientPtr client_;
     SyncHttpClient pullClient_;
@@ -936,6 +982,174 @@ TEST_CASE(
         } while (!removed && std::chrono::steady_clock::now() < deadline);
         REQUIRE(removed);
     }
+}
+
+TEST_CASE(
+    "Simultaneous viewport windows retain shared work and release request memory",
+    "[HttpDataSource][interactive-window]")
+{
+    using namespace std::chrono_literals;
+    auto& service = test::httpService();
+    auto source = std::make_shared<BlockingInteractiveDataSource>("WindowMap");
+    service.add(source);
+    auto cleanup = [&](auto*)
+    {
+        source->releaseAll();
+        service.remove(source);
+    };
+    std::unique_ptr<BlockingInteractiveDataSource, decltype(cleanup)>
+        releaseOnExit(source.get(), cleanup);
+
+    auto layer = source->info().getLayer("BlockingLayer");
+    WsTilesClient first(service.port(), layer), slow(service.port(), layer, false),
+        smallViewer(service.port(), layer);
+    auto metrics = detail::tilesWebSocketMetricsSnapshot;
+    auto const baseline = metrics();
+    REQUIRE(first.connect(true));
+    REQUIRE(smallViewer.connect(true));
+    REQUIRE(first.waitForClientId(5s));
+    REQUIRE(smallViewer.waitForClientId(5s));
+    // MSVC's empty ordered containers allocate sentinels. An idle open
+    // socket may own index bytes even though it holds no demand or credits.
+    auto const twoIdleSessions = metrics();
+    REQUIRE(slow.connect(true, "/tiles"));  // legacy route has the same hard admission boundary
+    auto const limits = first.requestWindow();
+    auto const count = limits.at("maxPartitions").get<size_t>();
+    REQUIRE(count == 128);
+    REQUIRE(limits.at("maxBytes") == 1024 * 1024);
+
+    std::vector<int32_t> window;
+    for (size_t i = 0; i != count; ++i)
+        window.push_back(TileId::fromTileXY(i, 0, 10).value());
+    auto request = [](int id, std::vector<int32_t> const& ids)
+    {
+        return nlohmann::json{
+            {"requestId", id},
+            {"requests",
+             {{{"mapId", "WindowMap"}, {"layerId", "BlockingLayer"}, {"tileIds", ids}}}}};
+    };
+    first.send(request(1, window).dump());
+    auto filtered = request(1, window);
+    filtered["filterId"] = "viewport";
+    filtered["generation"] = 1;
+    filtered["channels"] = {{{"channelId", "features"}, {"scope", "feature"}}};
+    slow.send(filtered.dump());
+    REQUIRE(first.waitForRequestStatus(1));
+    REQUIRE(slow.waitForRequestStatus(1));
+    REQUIRE(source->waitForStarted({TileId::fromValue(window.front())}, 5s));
+
+    // No tile has completed. This is index storage, not cache entries or queued frames.
+    auto occupied = metrics();
+    CHECK(occupied["active-output-keys"] == 2 * count);
+    auto const indexBytes = occupied.at("request-index-allocated-bytes").get<size_t>();
+    CAPTURE(indexBytes);
+    CHECK(indexBytes > baseline.at("request-index-allocated-bytes").get<size_t>());
+    CHECK(
+        occupied["pending-controller-allocated-bytes"] ==
+        baseline["pending-controller-allocated-bytes"]);
+    auto const filters = service.getMemoryStatistics().at("active-filters");
+    auto execution = std::ranges::find_if(
+        filters,
+        [](auto const& row)
+        { return row.at("map-id") == "WindowMap" && row.at("filter-id") == "viewport"; });
+    REQUIRE(execution != filters.end());
+    auto const orchestrationBytes =
+        execution->at("orchestration").at("current-bytes").get<size_t>();
+    CAPTURE(orchestrationBytes);
+    CHECK(orchestrationBytes > 0);
+    CHECK(execution->at("source-tile-models").at("current-bytes") == 0);
+    CHECK(execution->at("output-subset-models").at("current-bytes") == 0);
+
+    auto oversized = window;
+    oversized.push_back(window.front());  // even a duplicate consumes one ingress slot
+    first.send(request(2, oversized).dump());
+    auto rejection = first.waitForRequestStatus(2);
+    REQUIRE(rejection);
+    CHECK(rejection->at("admission").at("code") == "window_exceeded");
+    CHECK(rejection->at("allDone") == true);
+
+    // Not even an empty, final fragment may withdraw an active window. The
+    // rejection must not reserve credits or supersede the admitted request.
+    first.send(R"({"requestId":3,"chunk":{"index":0,"isLast":true},"requests":[]})");
+    rejection = first.waitForRequestStatus(3);
+    REQUIRE(rejection);
+    CHECK(rejection->at("admission").at("code") == "unsupported_chunk");
+    auto const unchanged = metrics();
+    CHECK(
+        unchanged["request-window"]["reserved-credits"] ==
+        occupied["request-window"]["reserved-credits"]);
+    CHECK(unchanged["active-output-keys"] == occupied["active-output-keys"]);
+    CHECK(unchanged["request-index-allocated-bytes"] == occupied["request-index-allocated-bytes"]);
+
+    // The small viewer can join, receive, and finish while neither bulk viewer drains.
+    auto const shared = TileId::fromValue(window.front());
+    smallViewer.send(request(1, {window.front()}).dump());
+    REQUIRE(smallViewer.waitForRequestStatus(1));
+    source->release({shared});
+    REQUIRE(smallViewer.waitForDone(5s));
+    REQUIRE(smallViewer.error().empty());
+    CHECK(smallViewer.receivedTileCount() == 1);
+    CHECK(source->fillCount(shared) == 1);
+
+    // Sharing a tile is not required for progress. Allow just the leading bulk
+    // fills to release worker permits, never the tail of either 128-tile request.
+    auto const privateTile = TileId::fromTileXY(count + 1, 0, 10);
+    smallViewer.send(request(2, {privateTile.value()}).dump());
+    REQUIRE(smallViewer.waitForRequestStatus(2));
+    std::set<PartitionId> leadingTiles{privateTile};
+    for (size_t i = 0; i != 12; ++i)
+        leadingTiles.insert(TileId::fromValue(window.at(i)));
+    source->release(leadingTiles);
+    REQUIRE(smallViewer.waitForDone(5s));
+    REQUIRE(smallViewer.error().empty());
+    CHECK(smallViewer.receivedTileCount() == 2);
+    CHECK(source->fillCount(privateTile) == 1);
+    CHECK(source->fillCount(TileId::fromValue(window.back())) == 0);
+
+    // Keep only the last new key after a pan, and disconnect the other consumer
+    // without draining its HTTP outbox. No stale payload should survive the replacement.
+    auto const final = TileId::fromTileXY(count, 0, 10);
+    first.send(request(4, {window.back(), final.value()}).dump());
+    first.send(request(5, {final.value()}).dump());
+    REQUIRE(first.waitForRequestStatus(5));
+    slow.stop();
+    source->releaseAll();
+    REQUIRE(first.waitForDone(10s));
+    REQUIRE(first.error().empty());
+    CHECK(first.receivedTileCount() == 1);
+    CHECK(source->fillCount(final) == 1);
+
+    // A real browser includes dictionary offsets even with its final empty replacement.
+    auto const withdraw = R"({"requestId":6,"requests":[],"stringPoolOffsets":{}})";
+    first.send(withdraw);
+    smallViewer.send(withdraw);
+    REQUIRE(first.waitForRequestStatus(6));
+    REQUIRE(smallViewer.waitForRequestStatus(6));
+    auto footprint = [](nlohmann::json const& counters)
+    {
+        return nlohmann::json{
+            {"sessions", counters.at("active-sessions")},
+            {"indexBytes", counters.at("request-index-allocated-bytes")},
+            {"credits", counters.at("request-window").at("reserved-credits")},
+            {"activeKeys", counters.at("active-output-keys")},
+            {"queuedKeys", counters.at("queued-output-keys")},
+            {"handoffs", counters.at("handoff-output-keys")}};
+    };
+    auto expectRestored = [&](nlohmann::json const& before)
+    {
+        auto const expected = footprint(before);
+        auto observed = footprint(metrics());
+        auto const deadline = std::chrono::steady_clock::now() + 5s;
+        while (observed != expected && std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(5ms);
+            observed = footprint(metrics());
+        }
+        CHECK(observed == expected);
+    };
+    expectRestored(twoIdleSessions);
+    first.stop();
+    smallViewer.stop();
+    expectRestored(baseline);
 }
 
 TEST_CASE("Interactive aggregate status is sampled when sent", "[HttpDataSource][interactive-status]")
@@ -2038,13 +2252,10 @@ TEST_CASE("HttpDataSource", "[HttpDataSource]")
                 wsClient.stop();
             }
 
-            // Complete snapshots use a latest-wins mailbox. A deliberately
-            // expensive candidate keeps reconciliation busy while two small
-            // replacements arrive; the final replacement must become active.
-            // An intermediate may already have started before its successor
-            // reaches the mailbox and is canceled normally in that case.
+            // Occupy both control workers before sending valid windows. FIFO tasks
+            // make mailbox supersession deterministic without an oversized JSON fixture.
             {
-                constexpr size_t RepeatedTileCount = 250'000;
+                auto releaseControl = InteractiveControlTest::pause(service);
                 auto source = std::make_shared<BlockingInteractiveDataSource>(
                     "CoalescingInteractiveMap");
                 service.add(source);
@@ -2078,27 +2289,20 @@ TEST_CASE("HttpDataSource", "[HttpDataSource]")
                     }).dump();
                 };
 
-                auto repeatedIds = std::vector<int32_t>(
-                    RepeatedTileCount,
-                    kHttpTileIdValue);
-                conn->send(
-                    nlohmann::json::object({
-                        {"requestId", 800},
-                        {"requests", nlohmann::json::array({
-                            nlohmann::json::object({
-                                {"mapId", "UnknownCoalescingMap"},
-                                {"layerId", "BlockingLayer"},
-                                {"tileIds", std::move(repeatedIds)},
-                            }),
-                        })},
-                    }).dump(),
-                    drogon::WebSocketMessageType::Text);
+                conn->send(requestFor(kHttpTileIdValue, 800), drogon::WebSocketMessageType::Text);
                 conn->send(
                     requestFor(kSecondHttpTileIdValue, 801),
                     drogon::WebSocketMessageType::Text);
                 conn->send(
                     requestFor(kThirdHttpTileIdValue, 802),
                     drogon::WebSocketMessageType::Text);
+
+                auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+                while (supersededSnapshots() < supersededBefore + 2 &&
+                       std::chrono::steady_clock::now() < deadline)
+                    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                releaseControl.set_value();
+                REQUIRE(supersededSnapshots() >= supersededBefore + 2);
 
                 auto const finalTile = TileId::fromValue(kThirdHttpTileIdValue);
                 REQUIRE(source->waitForStarted({finalTile}, std::chrono::seconds(10)));
@@ -2249,57 +2453,65 @@ TEST_CASE("HttpDataSource", "[HttpDataSource]")
                 wsClient.stop();
             }
 
-            // Indexed chunks form one atomic pending snapshot. Applying the
-            // first chunk early would clear A's handoff and recompute it when
-            // the final chunk adds A back.
+            // A rejected fragment must not drop an already delivered key's
+            // handoff. Reoffering A below is a no-op until an explicit withdrawal.
             {
-                WsTilesClient wsClient(service.port(), layerInfo);
-                REQUIRE(wsClient.connect(true));
-                auto conn = requireConnected(wsClient);
-                auto requestFor = [](int32_t tileId) {
-                    return nlohmann::json::object({
-                        {"mapId", "Tropico"},
-                        {"layerId", "WayLayer"},
-                        {"tileIds", nlohmann::json::array({tileId})},
-                    });
+                using nlohmann::json;
+                WsTilesClient client(service.port(), layerInfo);
+                REQUIRE(client.connect(true));
+                auto requestFor = [](int32_t tileId)
+                {
+                    return json::array(
+                        {{{"mapId", "Tropico"}, {"layerId", "WayLayer"}, {"tileIds", {tileId}}}});
                 };
+                auto const original = requestFor(kHttpTileIdValue);
+                auto const other = requestFor(kSecondHttpTileIdValue);
+                client.send(json{{"requestId", 699}, {"requests", original}}.dump());
+                REQUIRE(client.waitForDone(std::chrono::seconds(10)));
+                REQUIRE(client.receivedTileCount() == 1);
+                client.resetTileCount();
 
-                conn->send(
-                    nlohmann::json::object({
-                        {"requests", nlohmann::json::array({
-                            requestFor(kHttpTileIdValue),
-                        })},
-                    }).dump(),
-                    drogon::WebSocketMessageType::Text);
-                REQUIRE(wsClient.waitForDone(std::chrono::seconds(10)));
-                REQUIRE(wsClient.receivedTileCount() == 1);
-
-                wsClient.resetStatus();
-                wsClient.resetTileCount();
-                conn->send(
-                    nlohmann::json::object({
+                // A former first/last pair shares a requestId: each message gets
+                // its own terminal refusal. Even malformed/empty markers are reserved.
+                auto checkFragment = [&](json marker, json requests)
+                {
+                    client.resetStatus();
+                    json fragment = {
                         {"requestId", 700},
-                        {"chunk", {{"index", 0}, {"isLast", false}}},
-                        {"requests", nlohmann::json::array({
-                            requestFor(kSecondHttpTileIdValue),
-                        })},
-                    }).dump(),
-                    drogon::WebSocketMessageType::Text);
-                REQUIRE_FALSE(
-                    wsClient.waitForStatus(std::chrono::milliseconds(200)));
+                        {"chunk", std::move(marker)},
+                        {"requests", std::move(requests)}};
+                    // Field presence takes precedence even over invalid offset acknowledgements.
+                    if (fragment["chunk"].is_null())
+                        fragment["stringPoolOffsets"] = nullptr;
+                    client.send(fragment.dump());
+                    auto status = client.waitForRequestStatus(700);
+                    REQUIRE(status);
+                    CHECK(status->at("allDone") == true);
+                    CHECK(status->at("requests") == json::array());
+                    CHECK(status->at("admission") == json::object({{"code", "unsupported_chunk"}}));
+                };
+                checkFragment({{"index", 0}, {"isLast", false}}, other);
+                checkFragment({{"index", 1}, {"isLast", true}}, original);
+                checkFragment({{"index", 0}, {"isLast", true}}, json::array());
+                checkFragment(nullptr, json::array());
+                checkFragment(json::object(), other);
 
-                conn->send(
-                    nlohmann::json::object({
-                        {"requestId", 700},
-                        {"chunk", {{"index", 1}, {"isLast", true}}},
-                        {"requests", nlohmann::json::array({
-                            requestFor(kHttpTileIdValue),
-                        })},
-                    }).dump(),
-                    drogon::WebSocketMessageType::Text);
-                REQUIRE(wsClient.waitForDone(std::chrono::seconds(10)));
-                REQUIRE(wsClient.receivedTileCount() == 1);
-                wsClient.stop();
+                // If any fragment was interpreted as a replacement, B could have
+                // been delivered or repeating A could produce it a second time.
+                auto replace = [&](unsigned id, json const& requests)
+                {
+                    client.resetStatus();
+                    client.send(json{{"requestId", id}, {"requests", requests}}.dump());
+                    REQUIRE(client.waitForRequestStatus(id));
+                    REQUIRE(client.waitForDone(std::chrono::seconds(10)));
+                    REQUIRE(client.error().empty());
+                };
+                replace(701, original);
+                CHECK(client.receivedTileCount() == 0);
+                replace(702, json::array());
+                replace(703, original);
+                CHECK(client.receivedTileCount() == 1);
+                client.stop();
             }
 
             // A handoff uses the produced value's absolute semantic expiry.
@@ -3122,7 +3334,7 @@ TEST_CASE("Configuration Endpoint Tests", "[Configuration]")
     fs::remove_all(tempDir);
 }
 
-TEST_CASE("Spatial exclusions complete over HTTP and interactive policy handoffs", "[Coverage][HttpDataSource]")
+TEST_CASE("Interactive requests serve selected roots independently of spatial preferences", "[Coverage][HttpDataSource]")
 {
     auto& service = test::httpService();
     auto source = std::make_shared<BlockingInteractiveDataSource>("SpatialTransportMap", true);
@@ -3133,12 +3345,11 @@ TEST_CASE("Spatial exclusions complete over HTTP and interactive policy handoffs
     auto const outside = TileId::fromValue(kSecondHttpTileIdValue);
     HttpClient http("127.0.0.1", service.port());
     auto request = std::make_shared<LayerTilesRequest>("SpatialTransportMap", "BlockingLayer", std::vector<PartitionId>{outside});
-    request->spatialExtentPolicy_.defaultLimit_ = true;
-    request->onFeatureLayer([](auto) { FAIL("Excluded HTTP requests must not synthesize empty payloads"); });
+    size_t delivered = 0;
+    request->onFeatureLayer([&](auto) { ++delivered; });
     http.request(request);
     CHECK(request->getStatus() == RequestStatus::Success);
-    CHECK(request->excludedPartitionIds_ == std::vector<PartitionId>{outside});
-    CHECK(source->fillCount(outside) == 0);
+    CHECK(delivered == 1);
 
     WsTilesClient ws(service.port(), source->info().getLayer("BlockingLayer"));
     REQUIRE(ws.connect(true));
@@ -3150,10 +3361,10 @@ TEST_CASE("Spatial exclusions complete over HTTP and interactive policy handoffs
         REQUIRE(ws.waitForDone(std::chrono::seconds(5)));
     };
     send(true);
-    CHECK(ws.receivedTileCount() == 0);
-    CHECK(source->fillCount(outside) == 0);
-    send(false);
     CHECK(ws.receivedTileCount() == 1);
+    CHECK(source->fillCount(outside) == 1);
+    send(false);
+    CHECK(ws.receivedTileCount() == 0);
     CHECK(source->fillCount(outside) == 1);
     send(true);
     CHECK(ws.receivedTileCount() == 0);
