@@ -35,6 +35,7 @@ add_executable(test.mapget
   test-schema-inventory.cpp
   test-schema-validation.cpp
   test-location.cpp
+  test-interactive-window.cpp
   test-http-datasource.cpp
   test-cache.cpp
   test-service-ttl.cpp
