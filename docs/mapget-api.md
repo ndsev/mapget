@@ -1315,8 +1315,8 @@ produce a warning on the resulting subset. Discovery uses terminal
 `outsideSpatialExtent`. An excluded attachment returns HTTP 422.
 
 Policies are part of filtered-definition identity. Change the filter generation
-when changing a policy. Interactive raw snapshots discard predecessor ownership
-and queued data when their policy changes. Protocol version 6.4 adds these spatial
+when changing a policy. Interactive snapshots deliver the tile and filter roots selected by the client. A
+change in display preferences alone does not invalidate retained outputs. Protocol version 6.4 adds these spatial
 metadata, request and terminal-status contracts.
 
 `mapget_get_coverage` exposes `coverageKnown`, `coverageComplete`, `coverageValid`,

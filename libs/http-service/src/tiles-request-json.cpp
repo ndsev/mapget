@@ -408,8 +408,6 @@ FeatureLayerFilterRequest parseFilterDefinition(
             "deliveryEpoch and deliveryEpochs are not supported");
     }
     FeatureLayerFilterRequest result;
-    if (object.contains("spatialExtentPolicy"))
-        result.spatialExtentPolicy_ = SpatialExtentPolicy::fromJson(object.at("spatialExtentPolicy"));
     if (auto id = optionalString(object, "filterId", true)) {
         result.filterId_ = std::move(*id);
     }
@@ -776,7 +774,10 @@ ParsedLayerTilesRequest parseLayerTilesRequestJson(
 FeatureLayerFilterRequest parseRestFilterEnvelopeJson(
     nlohmann::json const& envelopeJson)
 {
-    return parseFilterDefinition(envelopeJson, false);
+    auto result = parseFilterDefinition(envelopeJson, false);
+    if (envelopeJson.contains("spatialExtentPolicy"))
+        result.spatialExtentPolicy_ = SpatialExtentPolicy::fromJson(envelopeJson.at("spatialExtentPolicy"));
+    return result;
 }
 
 ParsedLayerTilesRequest parseRestFilterLayerRequestJson(

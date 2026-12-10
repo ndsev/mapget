@@ -3122,7 +3122,7 @@ TEST_CASE("Configuration Endpoint Tests", "[Configuration]")
     fs::remove_all(tempDir);
 }
 
-TEST_CASE("Spatial exclusions complete over HTTP and interactive policy handoffs", "[Coverage][HttpDataSource]")
+TEST_CASE("Interactive requests serve selected roots independently of spatial preferences", "[Coverage][HttpDataSource]")
 {
     auto& service = test::httpService();
     auto source = std::make_shared<BlockingInteractiveDataSource>("SpatialTransportMap", true);
@@ -3150,10 +3150,10 @@ TEST_CASE("Spatial exclusions complete over HTTP and interactive policy handoffs
         REQUIRE(ws.waitForDone(std::chrono::seconds(5)));
     };
     send(true);
-    CHECK(ws.receivedTileCount() == 0);
-    CHECK(source->fillCount(outside) == 0);
-    send(false);
     CHECK(ws.receivedTileCount() == 1);
+    CHECK(source->fillCount(outside) == 1);
+    send(false);
+    CHECK(ws.receivedTileCount() == 0);
     CHECK(source->fillCount(outside) == 1);
     send(true);
     CHECK(ws.receivedTileCount() == 0);
