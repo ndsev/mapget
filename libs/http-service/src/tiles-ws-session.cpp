@@ -622,7 +622,6 @@ public:
 
         std::vector<SnapshotRequest> snapshotRequests;
         std::pmr::set<MapPartitionKey> nextPendingTileKeys{&gRequestIndexMemory};
-        std::pmr::map<MapPartitionKey, SpatialExtentPolicy> nextSpatialPolicies{&gRequestIndexMemory};
         std::pmr::map<MapPartitionKey, int64_t> nextTilePriorityRanks{&gRequestIndexMemory};
         FilterRegistrationState filterRegistrations;
         try {
@@ -650,7 +649,6 @@ public:
                 for (auto const& key : pendingKeys) {
                     nextPendingTileKeys.insert(key);
                     nextTilePriorityRanks.try_emplace(key, priorityRank++);
-                    if (!parsed.filterRequest) nextSpatialPolicies.emplace(key, parsed.spatialExtentPolicy);
                 }
                 snapshotRequests.push_back(SnapshotRequest{
                     .request = std::move(parsed),
@@ -693,28 +691,15 @@ public:
                 rejectClientRequest(requestId, std::move(*error));
                 return;
             }
-            // Raw output identities omit request policy. Drop queued/handoff data
-            // and predecessor ownership when the same tile changes policy.
-            std::set<MapPartitionKey> changedSpatialPolicies;
-            for (auto const& [key, policy] : nextSpatialPolicies) {
-                auto previous = spatialPolicies_.find(key);
-                if (previous != spatialPolicies_.end() && previous->second != policy)
-                    changedSpatialPolicies.insert(key);
-            }
-            spatialPolicies_ = std::move(nextSpatialPolicies);
-            std::erase_if(handoffRecords_, [&](auto const& item) {
-                return !nextPendingTileKeys.contains(item.first) || changedSpatialPolicies.contains(item.first);
-            });
+            std::erase_if(handoffRecords_, [&](auto const& item) { return !nextPendingTileKeys.contains(item.first); });
 
             pendingTileKeys_ = std::move(nextPendingTileKeys);
             tilePriorityRanks_ = std::move(nextTilePriorityRanks);
             terminalOutputStatuses_.clear();
-            for (auto const& key : changedSpatialPolicies) pendingTileKeys_.erase(key);
             filterOutgoingByPendingLocked();
-            pendingTileKeys_.insert(changedSpatialPolicies.begin(), changedSpatialPolicies.end());
 
             for (auto owner = activeTileOwners_.begin(); owner != activeTileOwners_.end();) {
-                if (pendingTileKeys_.contains(owner->first) && !changedSpatialPolicies.contains(owner->first)) {
+                if (pendingTileKeys_.contains(owner->first)) {
                     retainedLayerOutputs[owner->second].insert(owner->first.partitionId_);
                     gTilesWsMetrics.retainedOutputs.fetch_add(1, std::memory_order_relaxed);
                     ++owner;
@@ -1346,7 +1331,6 @@ private:
             tileIds,
             priorityPartitionIds);
         request->sourceId_ = parsedRequest.sourceId;
-        request->spatialExtentPolicy_ = parsedRequest.spatialExtentPolicy;
         request->setWorkAdmissionGate(workAdmissionOpen_);
         request->featureIdsByTile_ = parsedRequest.featureIdsByTile;
         std::erase_if(
@@ -1964,11 +1948,8 @@ private:
             return;
         }
         bool shouldEmit = false;
-        auto exclusions = completedRequest->spatialExclusions();
-        exclusions["excludedPartitions"] = nlohmann::json::array();
         {
             std::lock_guard lock(mutex_);
-            exclusions["requestId"] = requestId_;
             auto const removedRequests = std::erase_if(
                 activeRequests_,
                 [&](LayerTilesRequest::Ptr const& request)
@@ -1979,9 +1960,6 @@ private:
                     ++owner;
                     continue;
                 }
-                if (std::ranges::find(completedRequest->excludedPartitionIds_, owner->first.partitionId_) !=
-                    completedRequest->excludedPartitionIds_.end())
-                    exclusions["excludedPartitions"].push_back(owner->first.partitionId_.toJson());
                 terminalOutputStatuses_[owner->first] = status;
                 owner = activeTileOwners_.erase(owner);
                 shouldEmit = true;
@@ -1990,8 +1968,6 @@ private:
             shouldEmit = shouldEmit && statusEmissionEnabled_;
         }
         if (shouldEmit) {
-            if (!exclusions["excludedPartitions"].empty())
-                sendControlMessage(TileLayerStream::MessageType::Status, exclusions.dump());
             queueStatusMessage({});
         }
     }
@@ -2286,7 +2262,6 @@ private:
         &gRequestIndexMemory};
     std::pmr::map<MapPartitionKey, RequestStatus> terminalOutputStatuses_{&gRequestIndexMemory};
     std::pmr::set<MapPartitionKey> pendingTileKeys_{&gRequestIndexMemory};
-    std::pmr::map<MapPartitionKey, SpatialExtentPolicy> spatialPolicies_{&gRequestIndexMemory};
     std::pmr::map<MapPartitionKey, int64_t> tilePriorityRanks_{&gRequestIndexMemory};
     std::pmr::map<MapPartitionKey, int64_t> queuedTileFrameRefCount_{&gRequestIndexMemory};
     std::pmr::map<MapPartitionKey, HandoffRecord> handoffRecords_{&gRequestIndexMemory};
