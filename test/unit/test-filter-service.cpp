@@ -3246,53 +3246,13 @@ public:
     }
 };
 
-TEST_CASE("Spatial policy rejects tile work before acquisition and preserves unrestricted cache owners", "[Coverage][Service]")
-{
-    Service service(std::make_shared<MemCache>(32), false);
-    auto source = std::make_shared<SpatiallyLimitedFilterDataSource>();
-    service.add(source);
-    auto limited = std::make_shared<LayerTilesRequest>("FilterMap", "Road",
-        std::vector<PartitionId>{firstTile(), secondTile()});
-    limited->spatialExtentPolicy_.defaultLimit_ = true;
-    std::vector<PartitionId> received;
-    limited->onFeatureLayer([&](auto tile) { received.push_back(tile->partitionId()); });
-    REQUIRE(service.request(std::vector<LayerTilesRequest::Ptr>{limited}));
-    limited->wait();
-    CHECK(limited->getStatus() == RequestStatus::Success);
-    CHECK(received == std::vector<PartitionId>{firstTile()});
-    CHECK(limited->excludedPartitionIds_ == std::vector<PartitionId>{secondTile()});
-    CHECK(source->requestedTiles() == std::vector<PartitionId>{firstTile()});
-    CHECK(limited->spatialExclusions()["state"] == "OutsideSpatialExtent");
-
-    auto unrestricted = std::make_shared<LayerTilesRequest>("FilterMap", "Road",
-        std::vector<PartitionId>{firstTile(), secondTile()});
-    REQUIRE(service.request(std::vector<LayerTilesRequest::Ptr>{unrestricted}));
-    unrestricted->wait();
-    CHECK(source->requestedTiles().size() == 2);
-    auto excluded = std::make_shared<LayerTilesRequest>("FilterMap", "Road", std::vector<PartitionId>{secondTile()});
-    excluded->spatialExtentPolicy_.defaultLimit_ = true;
-    excluded->onFeatureLayer([](auto) { FAIL("Excluded cached payload must not be delivered"); });
-    REQUIRE(service.request(std::vector<LayerTilesRequest::Ptr>{excluded}));
-    excluded->wait();
-    CHECK(excluded->isDone());
-    CHECK(excluded->excludedPartitionIds_.size() == 1);
-    CHECK(source->requestedTiles().size() == 2);
-
-    AttachmentRequest attachment{
-        .tileKey_ = MapPartitionKey(LayerType::Features, "FilterMap", "Road", secondTile()),
-        .name_ = "outside.glb"};
-    attachment.spatialExtentPolicy_.defaultLimit_ = true;
-    CHECK(service.attachment(attachment).status_ == RequestStatus::OutsideSpatialExtent);
-    CHECK(source->requestedTiles().size() == 2);
-}
-
 TEST_CASE("Excluded filter roots terminate explicitly without a source load", "[Coverage][Service]")
 {
     Service service(std::make_shared<MemCache>(32), false);
     auto source = std::make_shared<SpatiallyLimitedFilterDataSource>();
     service.add(source);
     FeatureLayerFilterRequest filter;
-    filter.spatialExtentPolicy_.defaultLimit_ = true;
+    filter.limitToSpatialExtent_ = true;
     FeatureLayerFilterChannel channel;
     channel.channelId_ = "coverage";
     channel.featureFields_ = {"id"};
@@ -3309,13 +3269,13 @@ TEST_CASE("Excluded filter roots terminate explicitly without a source load", "[
     CHECK(source->requestedTiles().empty());
 }
 
-TEST_CASE("Coverage-clipped point-group halos complete without loading excluded neighbours", "[Coverage][Service]")
+TEST_CASE("Coverage-limited roots still load the full point-group halo", "[Coverage][Service]")
 {
     Service service(std::make_shared<MemCache>(32), false);
     auto source = std::make_shared<SpatiallyLimitedFilterDataSource>();
     service.add(source);
     FeatureLayerFilterRequest filter;
-    filter.spatialExtentPolicy_.defaultLimit_ = true;
+    filter.limitToSpatialExtent_ = true;
     FeatureLayerFilterChannel channel;
     channel.channelId_ = "groups";
     channel.featureFilter_ = "true";
@@ -3330,7 +3290,63 @@ TEST_CASE("Coverage-clipped point-group halos complete without loading excluded 
     request->wait();
     REQUIRE(request->getStatus() == RequestStatus::Success);
     REQUIRE(output);
-    CHECK_FALSE(output->warnings().empty());
-    CHECK(request->spatialExtentRestricted_);
-    CHECK(source->requestedTiles() == std::vector<PartitionId>{firstTile()});
+    CHECK(output->warnings().empty());
+    CHECK_FALSE(request->spatialExtentRestricted_.load());
+    CHECK(source->requestedTiles().size() > 1);
+}
+
+TEST_CASE("Extent clipping preserves exact-root selection and original validation", "[Coverage][Service][relation]")
+{
+    Service service(std::make_shared<MemCache>(16), false);
+    auto source = std::make_shared<SpatiallyLimitedFilterDataSource>();
+    service.add(source);
+    FeatureLayerFilterRequest filter;
+    filter.limitToSpatialExtent_ = true;
+    FeatureLayerFilterChannel channel;
+    channel.channelId_ = "related";
+    channel.scope_ = FeatureLayerFilterScope::Relation;
+    channel.relation_.emplace();
+    filter.channels_.push_back(channel);
+    auto request = std::make_shared<FeatureLayerFilterTilesRequest>("FilterMap", "Road",
+        std::vector<PartitionId>{firstTile(), secondTile()}, filter);
+    FeatureLayerFilterRoot root;
+    root.partitionId_ = secondTile();
+    root.canonicalFeatureId_ = "Road.1";
+    SECTION("The only selected root is excluded") {
+        request->exactRoots_ = {root};
+        request->onFilterResult([](auto) { FAIL("No unrelated output should be scanned"); });
+        REQUIRE(service.request(request));
+        request->wait();
+        CHECK(request->getStatus() == RequestStatus::Success);
+        CHECK(request->excludedPartitionIds_ == std::vector<PartitionId>{secondTile()});
+    }
+    SECTION("Excluded roots cannot bypass incoming inspection validation") {
+        request->filter_.channels_.front().relation_->incoming_ = true;
+        request->filter_.channels_.front().relation_->recursive_ = true;
+        request->exactRoots_ = {root};
+        CHECK_FALSE(service.request(request));
+        CHECK(request->getStatus() == RequestStatus::Aborted);
+    }
+    SECTION("Invalid roots are rejected before coverage clipping") {
+        root.partitionId_ = TileId::fromTileXY(1,1,2);
+        request->exactRoots_ = {root};
+        CHECK_FALSE(service.request(request));
+        CHECK(request->getStatus() == RequestStatus::Aborted);
+    }
+    CHECK(source->requestedTiles().empty());
+}
+
+TEST_CASE("Only POST filter envelopes accept output extent limits", "[Coverage][tiles-request]")
+{
+    using Json = nlohmann::json;
+    auto item = Json{{"mapId", "Map"}, {"layerId", "Layer"}, {"tileIds", {firstTile().value()}}};
+    auto envelope = Json::parse(R"({"filterId":"view","generation":1,"channels":[{"channelId":"a","scope":"feature"}]})");
+    CHECK_FALSE(detail::parseRestFilterEnvelopeJson(envelope).limitToSpatialExtent_);
+    envelope["limitToSpatialExtent"] = true;
+    CHECK(detail::parseRestFilterEnvelopeJson(envelope).limitToSpatialExtent_);
+    detail::inheritFilterFields(item, envelope);
+    item["limitToSpatialExtent"] = true;
+    CHECK_FALSE(detail::parseLayerTilesRequestJson(item).filterRequest->limitToSpatialExtent_);
+    envelope["limitToSpatialExtent"] = "true";
+    CHECK_THROWS(detail::parseRestFilterEnvelopeJson(envelope));
 }

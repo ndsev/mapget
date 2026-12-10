@@ -1288,36 +1288,16 @@ Native clients receive snapshots with `onFeatureSnapshot` and manifests with
 Python clients can call `Client.incoming_relations(map_id, layer_id, partition, feature_id)`.
 The result exposes `target()`, `incoming()` and `collection()`.
 
-## Request-scoped spatial extent limits
+## Filter output coverage
 
-Spatial requests accept `spatialExtentPolicy`:
+Set `"limitToSpatialExtent": true` on a `POST /filter` envelope to skip explicit
+output tiles outside the authorized layer's complete coverage. Omit the option for
+an unrestricted query. Unknown coverage, opaque object IDs and metadata partitions
+remain eligible. The terminal success status lists the omitted `excludedPartitions`
+and sets `spatialExtentRestricted` when at least one output was omitted.
 
-```json
-{"defaultLimit": true, "maps": {"AnUnrestrictedMap": false}}
-```
-
-The map override wins over the default. Omitting the policy preserves legacy
-unrestricted requests. The server obtains geometry from its current authorized
-catalog; clients do not supply trusted exclusion geometry. `/tiles` request
-items, filtered requests, `/locate`, and `/objects/discover` propagate this policy
-to spatial child work. `/attachment` accepts its JSON serialization as the
-`spatialExtentPolicy` query parameter. Service-wide metadata remains available.
-Opaque object IDs remain unrestricted without sufficient spatial evidence;
-association-tile discovery is restricted before datasource work.
-
-Raw tile streams report excluded partitions with a Status record whose `type`
-is `mapget.spatialExtent.status`, `state` is `OutsideSpatialExtent`, and
-`excludedPartitions` contains tagged partition identities, alongside `mapId` and
-`layerId`. Requests still terminate successfully; exclusions produce no synthetic
-empty tile, cache entry, or TTL renewal. Filter status records carry
-`excludedPartitions` and `spatialExtentRestricted`; clipped point-group halos also
-produce a warning on the resulting subset. Discovery uses terminal
-`outsideSpatialExtent`. An excluded attachment returns HTTP 422.
-
-Policies are part of filtered-definition identity. Change the filter generation
-when changing a policy. Interactive snapshots deliver the tile and filter roots selected by the client. A
-change in display preferences alone does not invalidate retained outputs. Protocol version 6.4 adds these spatial
-metadata, request and terminal-status contracts.
+Interactive clients select their own output tiles. Point-group halos, incoming
+providers and relation targets are evaluated in full for admitted outputs.
 
 `mapget_get_coverage` exposes `coverageKnown`, `coverageComplete`, `coverageValid`,
 `serviceMetadata`, and `geometryComplete`. Complete metadata and a complete
@@ -1329,7 +1309,3 @@ that data level. The response includes `dataLevel` and the advertised `dataLevel
 each returned range's `level` still describes its encoded grid resolution, which
 can be coarser. Without `level`, ranges provide the aggregate overview. For sources
 without level-specific domains, `level` continues to filter ranges by grid level.
-
-`/locate` also returns `spatialExtentExclusions`, parallel to `responses`, containing
-excluded candidate partition keys for each request. An empty match list with a
-nonempty exclusion list reports an outside-extent result without fetching payloads.

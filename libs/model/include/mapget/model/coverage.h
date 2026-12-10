@@ -77,19 +77,4 @@ private:
     bool hasBounds_ = false;
     std::optional<std::map<int, bool>> completeByLevel_;
 };
-
-/** Request-scoped per-map policy; omitted policies retain legacy unrestricted behavior. */
-struct SpatialExtentPolicy
-{
-    bool defaultLimit_ = false;
-    std::map<std::string, bool> maps_;
-
-    /** Resolve a destination map's setting, including cross-map dependencies. */
-    [[nodiscard]] bool limits(std::string const& mapId) const;
-    /** Parse and validate a compact policy without trusting client-supplied geometry. */
-    static SpatialExtentPolicy fromJson(nlohmann::json const& json);
-    /** Canonical serialization also serves as policy-dependent result identity. */
-    [[nodiscard]] nlohmann::json toJson() const;
-    bool operator==(SpatialExtentPolicy const&) const = default;
-};
 }

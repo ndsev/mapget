@@ -242,10 +242,6 @@ TEST_CASE("Malformed optional shapes fail open without losing the layer", "[Cove
     json["spatialExtent"] = "invalid";
     auto parsed = LayerInfo::fromJson(json);
     CHECK(parsed->coverageComplete_ == false);
-    auto policy = SpatialExtentPolicy::fromJson({{"defaultLimit",true},{"maps",{{"map/exception",false}}}});
-    CHECK(policy.limits("map/default"));
-    CHECK_FALSE(policy.limits("map/exception"));
-    CHECK(SpatialExtentPolicy::fromJson(policy.toJson()) == policy);
 }
 
 TEST_CASE("Malformed packed coverage cannot become authoritative through numeric narrowing", "[Coverage][DataSourceInfo]") {

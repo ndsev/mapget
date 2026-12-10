@@ -3133,12 +3133,11 @@ TEST_CASE("Interactive requests serve selected roots independently of spatial pr
     auto const outside = TileId::fromValue(kSecondHttpTileIdValue);
     HttpClient http("127.0.0.1", service.port());
     auto request = std::make_shared<LayerTilesRequest>("SpatialTransportMap", "BlockingLayer", std::vector<PartitionId>{outside});
-    request->spatialExtentPolicy_.defaultLimit_ = true;
-    request->onFeatureLayer([](auto) { FAIL("Excluded HTTP requests must not synthesize empty payloads"); });
+    size_t delivered = 0;
+    request->onFeatureLayer([&](auto) { ++delivered; });
     http.request(request);
     CHECK(request->getStatus() == RequestStatus::Success);
-    CHECK(request->excludedPartitionIds_ == std::vector<PartitionId>{outside});
-    CHECK(source->fillCount(outside) == 0);
+    CHECK(delivered == 1);
 
     WsTilesClient ws(service.port(), source->info().getLayer("BlockingLayer"));
     REQUIRE(ws.connect(true));

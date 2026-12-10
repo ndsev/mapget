@@ -137,10 +137,9 @@ bool Service::request(
 }
 
 std::vector<LocateResponse> Service::locate(
-    LocateRequest const& request, std::optional<ClientAuthorization> const& authorization,
-    std::vector<MapPartitionKey>* spatialExclusions)
+    LocateRequest const& request, std::optional<ClientAuthorization> const& authorization)
 {
-    return impl_->locate(request, authorization, spatialExclusions);
+    return impl_->locate(request, authorization);
 }
 
 void Service::abort(const LayerTilesRequest::Ptr& r)
