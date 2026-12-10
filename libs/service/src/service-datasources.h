@@ -1,4 +1,5 @@
 #pragma once
+#include "mapget/model/coverage.h"
 
 #include "mapget/service/service.h"
 
@@ -35,9 +36,8 @@ struct RegisteredDataSource
 
     /** Rebuild only when creating/replacing a detached catalog snapshot. */
     void prepareCoverage();
-    /** Shared admission boundary for roots, dependencies and discovery association tiles. */
-    [[nodiscard]] bool permits(SpatialExtentPolicy const& policy, std::string const& layerId,
-        PartitionId partition) const;
+    /** Test one explicitly requested REST output against published coverage. */
+    [[nodiscard]] bool permits(std::string const& layerId, PartitionId partition) const;
 
     /** A composed map is accessible only when every contributing provider permits access. */
     [[nodiscard]] bool authorized(std::optional<ClientAuthorization> const& headers) const;

@@ -1,5 +1,4 @@
 #pragma once
-#include "coverage.h"
 
 #include <compare>
 #include <cstddef>
@@ -279,8 +278,8 @@ struct FeatureLayerFilterRequest
     uint64_t generation_ = 0;
     std::vector<FeatureLayerFilterChannel> channels_;
     std::map<std::string, FeatureLayerFilterBinding> bindings_;
-    /** Owner-view policy inherited by every server-expanded dependency. */
-    SpatialExtentPolicy spatialExtentPolicy_;
+    /** Restrict explicit REST output partitions to the layer's complete coverage. */
+    bool limitToSpatialExtent_ = false;
 
     /**
      * Identify channels whose membership is not provably false after binding constants.

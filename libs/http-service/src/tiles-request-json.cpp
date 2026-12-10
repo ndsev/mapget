@@ -488,8 +488,6 @@ void parseRequestBase(
     result.mapId = requireString(requestJson, "mapId");
     result.layerId = requireString(requestJson, "layerId");
     result.sourceId = optionalString(requestJson, "sourceId");
-    if (requestJson.contains("spatialExtentPolicy"))
-        result.spatialExtentPolicy = SpatialExtentPolicy::fromJson(requestJson.at("spatialExtentPolicy"));
     parsePlainPartitionIdsInto(result, requestJson, result.layerId);
 
     // Delivery attempts are transport-owned in protocol 4.0. Silently
@@ -764,8 +762,7 @@ FeatureLayerFilterRequest parseRestFilterEnvelopeJson(
     nlohmann::json const& envelopeJson)
 {
     auto result = parseFilterDefinition(envelopeJson, false);
-    if (envelopeJson.contains("spatialExtentPolicy"))
-        result.spatialExtentPolicy_ = SpatialExtentPolicy::fromJson(envelopeJson.at("spatialExtentPolicy"));
+    result.limitToSpatialExtent_ = envelopeJson.value("limitToSpatialExtent", false);
     return result;
 }
 
@@ -784,8 +781,6 @@ ParsedLayerTilesRequest parseRestFilterLayerRequestJson(
             "featureIds is supported only by plain /tiles requests");
     }
     result.filterRequest = filterTemplate;
-    if (requestJson.contains("spatialExtentPolicy"))
-        result.filterRequest->spatialExtentPolicy_ = result.spatialExtentPolicy;
     return result;
 }
 
@@ -922,8 +917,8 @@ nlohmann::json filterRequestToJson(
     bool includeIdentity)
 {
     auto result = nlohmann::json::object();
-    if (request.spatialExtentPolicy_ != SpatialExtentPolicy{})
-        result["spatialExtentPolicy"] = request.spatialExtentPolicy_.toJson();
+    if (!includeIdentity && request.limitToSpatialExtent_)
+        result["limitToSpatialExtent"] = true;
     if (includeIdentity) {
         result["filterId"] = request.filterId_;
         result["generation"] = request.generation_;

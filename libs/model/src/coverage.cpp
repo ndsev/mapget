@@ -352,21 +352,4 @@ std::vector<CoverageTileRange> CoverageQuery::rectangles(CoverageBounds viewport
     }
     return result;
 }
-
-bool SpatialExtentPolicy::limits(std::string const& mapId) const
-{
-    auto found = maps_.find(mapId);
-    return found == maps_.end() ? defaultLimit_ : found->second;
-}
-
-SpatialExtentPolicy SpatialExtentPolicy::fromJson(nlohmann::json const& json)
-{
-    if (!json.is_object()) throw std::invalid_argument("spatialExtentPolicy must be an object.");
-    return {json.value("defaultLimit", false), json.value("maps", std::map<std::string, bool>{})};
-}
-
-nlohmann::json SpatialExtentPolicy::toJson() const
-{
-    return {{"defaultLimit", defaultLimit_}, {"maps", maps_}};
-}
 }

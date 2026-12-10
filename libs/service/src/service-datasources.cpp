@@ -75,10 +75,10 @@ void RegisteredDataSource::prepareCoverage()
         coverage.emplace(id, CoverageQuery(*layer));
 }
 
-bool RegisteredDataSource::permits(SpatialExtentPolicy const& policy, std::string const& layerId,
+bool RegisteredDataSource::permits(std::string const& layerId,
     PartitionId partition) const
 {
-    if (!policy.limits(info->mapId_) || partition.kind() != PartitionKind::Tile) return true;
+    if (partition.kind() != PartitionKind::Tile) return true;
     auto found = coverage.find(layerId);
     return found == coverage.end() || found->second.permits(partition.tileId());
 }
