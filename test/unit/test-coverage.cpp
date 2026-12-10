@@ -1,6 +1,7 @@
 #include <catch2/catch_test_macros.hpp>
 #include <future>
 #include <set>
+#include "../../libs/model/src/coverage-index.h"
 #include "mapget/model/coverage.h"
 
 using namespace mapget;
@@ -388,4 +389,41 @@ TEST_CASE(
     CHECK_FALSE(query.complete(15));
     CHECK(query.permits(TileId::fromTileXY(20000, 100, 15)));
     CHECK(query.permits(TileId{}));
+}
+
+TEST_CASE(
+    "Fragmented coverage queries prune remote leaves before checking geometry",
+    "[Coverage][spatial-index]")
+{
+    using mapget::detail::CoverageBoundsIndex;
+    CoverageBoundsIndex tree;
+    std::vector<CoverageBounds> boxes;
+    auto add = [&](double x, double y)
+    {
+        tree.add({boxes.size(), 0});
+        boxes.push_back({x, y, x + .001, y + .001});
+    };
+    // Two separated regional clusters and one island, last in original source order.
+    for (int i = 0; i < 4096; ++i)
+        add((i % 2 ? -140. : 120.) + (i % 64) * .01, 20. + (i / 64) * .01);
+    auto island = boxes.size();
+    add(-8., 48.);
+    tree.prepare([&](auto item) { return boxes[item.region_]; });
+    auto candidates = [&](CoverageBounds window)
+    {
+        std::vector<size_t> result;
+        REQUIRE(tree.visit(
+            window,
+            [&](auto item)
+            {
+                result.push_back(item.region_);
+                return true;
+            }));
+        return result;
+    };
+    auto hits = candidates(boxes[island]);
+    REQUIRE(std::ranges::find(hits, island) != hits.end());
+    CHECK(hits.size() <= 16);  // At most nearby leaf items, not the 4,096 earlier regions.
+    CHECK(candidates(boxes.front()).size() <= 32);
+    CHECK(candidates({70., -40., 71., -39.}).empty());
 }

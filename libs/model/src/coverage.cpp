@@ -1,9 +1,10 @@
 #include "coverage.h"
-#include "mapget/log.h"
 #include <algorithm>
 #include <cmath>
 #include <limits>
 #include <tuple>
+#include "coverage-index.h"
+#include "mapget/log.h"
 
 namespace mapget
 {
@@ -90,21 +91,8 @@ struct PreparedCoverage
         bool geographic_ = false;
         std::optional<int> dataLevel_;
     };
-    struct Item
-    {
-        size_t region_, rectangle_;
-    };
-    struct Node
-    {
-        CoverageBounds bounds_;
-        size_t first_, end_, right_ = 0;
-    };
-    // Index occupied bounds, not all cells at the requested display resolution.
-    struct Index
-    {
-        std::vector<Item> items_;
-        std::vector<Node> nodes_;
-    };
+    using Index = CoverageBoundsIndex;
+    using Item = Index::Item;
     std::vector<Region> regions_;
     std::map<int, Index> indices_;  // -1 is the unscoped geometry
     size_t retainedBytes_ = 0;
@@ -123,7 +111,6 @@ struct PreparedCoverage
     PreparedCoverage(CoverageGeometry const& raw, std::string_view layerId);
     bool appendGrid(std::vector<Coverage> const& grid, std::optional<int> level);
     void index();
-    void build(Index& index, size_t first, size_t end);
     [[nodiscard]] CoverageBounds const& box(Item item) const
     {
         return regions_[item.region_].rectangles_[item.rectangle_];
@@ -299,14 +286,6 @@ bool disjoint(CoverageBounds a, CoverageBounds b, bool closed)
         a.east_ <= b.west_ || a.west_ >= b.east_ || a.north_ <= b.south_ || a.south_ >= b.north_;
 }
 
-CoverageBounds envelope(CoverageBounds a, CoverageBounds b)
-{
-    return {
-        std::min(a.west_, b.west_),
-        std::min(a.south_, b.south_),
-        std::max(a.east_, b.east_),
-        std::max(a.north_, b.north_)};
-}
 }  // namespace
 
 void detail::PreparedCoverage::index()
@@ -315,40 +294,14 @@ void detail::PreparedCoverage::index()
         auto const& region = regions_[r];
         if (region.rectangles_.empty())
             continue;
-        auto& items = indices_[region.dataLevel_.value_or(-1)].items_;
+        auto& index = indices_[region.dataLevel_.value_or(-1)];
         for (size_t i = 0; i < region.rectangles_.size(); ++i)
-            items.push_back({r, i});
+            index.add({r, i});
     }
     for (auto& [level, tree] : indices_)
-        build(tree, 0, tree.items_.size());
+        tree.prepare([&](Item item) { return box(item); });
     hasBounds_ = !indices_.empty();
     retainedBytes_ = bytes();
-}
-
-void detail::PreparedCoverage::build(Index& tree, size_t first, size_t end)
-{
-    auto bounds = box(tree.items_[first]);
-    for (auto i = first + 1; i < end; ++i)
-        bounds = envelope(bounds, box(tree.items_[i]));
-    const auto node = tree.nodes_.size();
-    tree.nodes_.push_back({bounds, first, end});
-    if (end - first <= 8)
-        return;
-    auto middle = first + (end - first) / 2;
-    bool splitX = bounds.east_ - bounds.west_ >= bounds.north_ - bounds.south_;
-    auto center = [&, splitX](Item item)
-    {
-        auto const& b = box(item);
-        return splitX ? b.west_ + b.east_ : b.south_ + b.north_;
-    };
-    std::nth_element(
-        tree.items_.begin() + first,
-        tree.items_.begin() + middle,
-        tree.items_.begin() + end,
-        [&](Item a, Item b) { return center(a) < center(b); });
-    build(tree, first, middle);
-    tree.nodes_[node].right_ = tree.nodes_.size();
-    build(tree, middle, end);
 }
 
 template <class Visitor>
@@ -364,38 +317,29 @@ void detail::PreparedCoverage::visit(
             auto a = area;
             a.west_ += shift;
             a.east_ += shift;
-            auto descend = [&](auto const& self, size_t node) -> bool
-            {
-                auto const& n = tree.nodes_[node];
-                if (disjoint(a, n.bounds_, true))
-                    return true;
-                if (n.right_)
-                    return self(self, node + 1) && self(self, n.right_);
-                for (auto i = n.first_; i < n.end_; ++i) {
-                    const auto item = tree.items_[i];
-                    if (selected && *selected != item.region_)
-                        continue;
-                    auto const& region = regions_[item.region_];
-                    auto const& b = box(item);
-                    if (disjoint(a, b, region.geographic_))
-                        continue;
-                    auto hit = Relation::Boundary;
-                    if (!region.exterior_.empty())
-                        hit = ndsmath::classifyPolygonRectangle(
-                            region.exterior_,
-                            region.holes_,
-                            {a.west_, a.south_},
-                            {a.east_, a.north_});
-                    else if (
-                        a.west_ >= b.west_ && a.east_ <= b.east_ && a.south_ >= b.south_ &&
-                        a.north_ <= b.north_)
-                        hit = Relation::Inside;
-                    if (hit != Relation::Outside && !visitor(item.region_, hit))
-                        return false;
-                }
-                return true;
-            };
-            if (!descend(descend, 0))
+            if (!tree.visit(
+                    a,
+                    [&](Item item)
+                    {
+                        if (selected && *selected != item.region_)
+                            return true;
+                        auto const& region = regions_[item.region_];
+                        auto const& b = box(item);
+                        if (disjoint(a, b, region.geographic_))
+                            return true;
+                        auto hit = Relation::Boundary;
+                        if (!region.exterior_.empty())
+                            hit = ndsmath::classifyPolygonRectangle(
+                                region.exterior_,
+                                region.holes_,
+                                {a.west_, a.south_},
+                                {a.east_, a.north_});
+                        else if (
+                            a.west_ >= b.west_ && a.east_ <= b.east_ && a.south_ >= b.south_ &&
+                            a.north_ <= b.north_)
+                            hit = Relation::Inside;
+                        return hit == Relation::Outside || visitor(item.region_, hit);
+                    }))
                 return false;
         }
         return true;
@@ -424,8 +368,7 @@ size_t detail::PreparedCoverage::bytes() const
             bytes += hole.capacity() * sizeof(ndsmath::PlanarRing::value_type);
     }
     for (auto const& [level, tree] : indices_)
-        bytes += sizeof(Index) + 4 * sizeof(void*) + tree.items_.capacity() * sizeof(Item) +
-            tree.nodes_.capacity() * sizeof(Node);
+        bytes += sizeof(Index) + 4 * sizeof(void*) + tree.capacityBytes();
     if (completeByLevel_)
         bytes += completeByLevel_->size() *
             (sizeof(std::pair<const int, LevelState>) + 3 * sizeof(void*));
