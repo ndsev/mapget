@@ -368,6 +368,12 @@ The process is expected to log a line indicating the port it is listening on, wh
 
 `GridDataSource` is a procedural generator for synthetic map data. It is useful for load testing, demos and automated tests where no real map data is available. Configuration is fully contained in the YAML entry and follows a flexible schema.
 
+Ordinary Grid layers advertise NDS tile levels **13, 14 and 15** in the source
+catalog. Choose one of these levels when requesting a tile directly. The generator
+lays out streets about 90 metres apart; a coarse overview tile would otherwise
+contain a city-scale grid or more. An unsupported level returns an error tile
+before generation. Traffic layers advertise just their configured level.
+
 Required fields:
 
 - `type`: must be `GridDataSource`.
@@ -412,7 +418,8 @@ sources:
               max: 130
 ```
 
-The generator will produce deterministic but varied features for any requested tile ID. The full set of fields is defined in the `gridsource` library and can be explored by looking at example configurations or the header file.
+At a supported level, the tile ID seeds the generator, so repeated requests produce
+the same layout. The full set of fields is defined in the `gridsource` library.
 
 Building layers configured with `geometry.type: polygon` emit one polygon
 footprint per building; `geometry.type: mesh` retains the legacy pair of flat
