@@ -22,6 +22,7 @@ add_executable(test.mapget
   test-featurelayer-filter.cpp
   test-simfil-geometry.cpp
   test-info.cpp
+  test-coverage.cpp
   test-mapschema-metadata.cpp
   test-mapschema.cpp
   test-mapschema-json.cpp
@@ -34,6 +35,7 @@ add_executable(test.mapget
   test-schema-inventory.cpp
   test-schema-validation.cpp
   test-location.cpp
+  test-interactive-window.cpp
   test-http-datasource.cpp
   test-cache.cpp
   test-service-ttl.cpp

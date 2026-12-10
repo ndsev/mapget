@@ -752,3 +752,34 @@ Datasource editor visibility is controlled by `allow-post-config` and `no-get-co
 | `true` | `true` | Model is empty, schema is returned. | Empty editor; applying overwrites datasource config. |
 
 <!-- --8<-- [end:yamlconf] -->
+
+
+## Map and layer display labels
+
+Give a datasource a literal map caption with `mapLabel`. To caption its layers,
+map their exact, case-sensitive technical IDs to text under `layer-labels`:
+
+```yaml
+sources:
+  - type: GeoJsonFolder
+    folder: ./validation-results
+    mapId: Results/SMap/2026-09-24
+    mapLabel: September validation
+    layer-labels:
+      Road: Road Network
+      '05.12.06.37': Road connectivity
+```
+
+The ready source catalog publishes the resolved `mapLabel` and each layer's
+`layerLabel`. Use `mapId` and `layerId` for requests, relations, grouping and
+saved state. Changing a caption does not change schema or tile identity.
+
+Omit a setting to inherit the producer's caption. Each configured caption must
+be nonblank text (up to 4096 UTF-8 bytes); a source may name up to 512 layers.
+An empty mapping is valid. The configuration editor preserves numeric-looking
+and boolean-looking captions as text. Captions are trimmed for display.
+
+The primary datasource owns its map and existing layer captions. A layer added
+only by add-ons inherits a caption when the contributors that supplied one agree
+after trimming. A conflict falls back to the technical ID and produces a warning.
+A primary source can explicitly caption that composed layer using its exact ID.

@@ -379,6 +379,18 @@ nlohmann::json yamlToJson(
     std::unordered_map<std::string, std::string>* maskedSecretMap = nullptr,
     bool maskCurrentNode = false);
 
+/** Convert an editable top-level config section, preserving literal source captions and masked
+ * credentials. */
+nlohmann::json configSectionToJson(
+    std::string_view section,
+    YAML::Node const& node,
+    bool maskSecrets,
+    std::unordered_map<std::string, std::string>* secrets = nullptr);
+YAML::Node configSectionToYaml(
+    std::string_view section,
+    nlohmann::json const& json,
+    std::unordered_map<std::string, std::string> const& secrets = {});
+
 /** Parse a YAML or JSON document from a string buffer into JSON. */
 [[nodiscard]] nlohmann::json parseStructuredDocument(
     std::string_view content,

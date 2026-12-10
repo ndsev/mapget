@@ -193,9 +193,9 @@ class NativeMcpTest(unittest.TestCase):
         if self._testMethodName == "test_native_config_revision_and_persistence":
             self.extra_options = ["--allow-post-config", "--mcp-config-read", "true",
                                   "--mcp-config-write", "true", "--mcp-direct-config-persistence", "true"]
-            self.config_path.write_text(json.dumps({"sources": [{"type": "GridDataSource", "enabled": False,
-                                                               "password": "fake-regression-secret"}],
-                                                   "private-host-setting": "preserve-me"}))
+            source = {"type": "GridDataSource", "enabled": False, "password": "fake-regression-secret",
+                      "mapLabel": "false", "layer-labels": {"Road": "0123", "password": "MASKED:caption"}}
+            self.config_path.write_text(json.dumps({"sources": [source], "private-host-setting": "preserve-me"}))
         self.process = subprocess.Popen([
             str(MAPGET_BINARY), "--config", str(self.config_path), "serve", "--host", "127.0.0.1", "-p", str(self.port),
             "--no-location", "--worker-count", "2", "--mcp", "local",
@@ -777,6 +777,33 @@ class NativeMcpTest(unittest.TestCase):
         current = self.call("mapget_get_config", {})["structuredContent"]["items"][0]
         self.assertNotIn("fake-regression-secret", json.dumps(current))
         self.assertNotIn("private-host-setting", current["model"])
+        # Both endpoints edit the same model; preserve literal text and masked credentials on a no-op save.
+        connection = self.connection()
+        connection.request("GET", "/config")
+        response = connection.getresponse()
+        self.assertEqual(response.status, 200)
+        editable = json.loads(response.read())["model"]
+        connection.close()
+        self.assertEqual(editable["sources"], current["model"]["sources"])
+        self.assertEqual(editable["sources"][0]["mapLabel"], "false")
+        captions = {"Road": "0123", "password": "MASKED:caption"}
+        self.assertEqual(editable["sources"][0]["layer-labels"], captions)
+        connection = self.connection()
+        connection.request("POST", "/config", json.dumps(editable), {"Content-Type": "application/json"})
+        response = connection.getresponse()
+        self.assertEqual(response.status, 200, response.read())
+        connection.close()
+        current = self.call("mapget_get_config", {})["structuredContent"]["items"][0]
+        self.assertEqual(current["model"]["sources"], editable["sources"])
+        invalid = dict(editable, sources=[dict(editable["sources"][0], mapLabel=None)])
+        connection = self.connection()
+        connection.request("POST", "/config", json.dumps(invalid), {"Content-Type": "application/json"})
+        response = connection.getresponse()
+        self.assertGreaterEqual(response.status, 400, response.read())
+        connection.close()
+        reread = self.call("mapget_get_config", {})["structuredContent"]["items"][0]
+        self.assertEqual(reread, current)
+
         model = current["model"]
         model["sources"][0]["ttl"] = 60
         reply = self.call("mapget_set_config", {"model": model, "expectedRevision": current["revision"]})

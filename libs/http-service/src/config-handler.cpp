@@ -261,7 +261,7 @@ void HttpService::Impl::handleGetConfigRequest(
         std::unordered_map<std::string, std::string> maskedSecretMap;
         for (const auto& key : configService.topLevelDataSourceConfigKeys()) {
             if (auto configYamlEntry = configYaml[key])
-                jsonConfig[key] = yamlToJson(configYaml[key], true, &maskedSecretMap);
+                jsonConfig[key] = configSectionToJson(key, configYaml[key], true, &maskedSecretMap);
         }
 
         nlohmann::json combinedJson = {
@@ -357,7 +357,7 @@ nlohmann::json HttpService::Impl::datasourceConfiguration() const
     std::unordered_map<std::string, std::string> masked;
     for (auto const& key : service.topLevelDataSourceConfigKeys())
         if (yaml[key])
-            model[key] = yamlToJson(yaml[key], true, &masked);
+            model[key] = configSectionToJson(key, yaml[key], true, &masked);
     return {
         {"model", std::move(model)},
         {"revision", service.getConfigFileRevision().value_or("")},
@@ -384,27 +384,12 @@ nlohmann::json HttpService::Impl::updateDatasourceConfiguration(
     auto const keys = service.topLevelDataSourceConfigKeys();
     for (auto const& key : keys)
         if (yaml[key])
-            (void)yamlToJson(yaml[key], true, &masked);
-    // A stale/forged mask must never silently replace a real credential with the mask text.
-    std::vector<nlohmann::json const*> pending{&model};
-    while (!pending.empty()) {
-        auto value = pending.back();
-        pending.pop_back();
-        if (value->is_string()) {
-            auto const& text = value->get_ref<std::string const&>();
-            if (text.starts_with("MASKED:") && !masked.contains(text))
-                throw std::invalid_argument("Unknown masked credential");
-        }
-        else if (value->is_structured()) {
-            for (auto const& child : *value)
-                pending.push_back(&child);
-        }
-    }
-    // Never let an MCP datasource edit alter OAuth, listener or host runtime configuration.
+            (void)configSectionToJson(key, yaml[key], true, &masked);
+    // Both edit interfaces may write only registered datasource configuration sections.
     for (auto const& [key, value] : model.items()) {
         if (std::find(keys.begin(), keys.end(), key) == keys.end())
             throw std::invalid_argument("Unknown datasource configuration section");
-        yaml[key] = jsonToYaml(value, masked);
+        yaml[key] = configSectionToYaml(key, value, masked);
     }
     service.validateDataSourceConfig(yaml);
     if (service.getConfigFileRevision() != revision)
