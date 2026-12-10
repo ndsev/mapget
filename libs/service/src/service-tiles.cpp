@@ -212,6 +212,11 @@ void TileLoadJob::run() noexcept
         // filter/direct consumer, but those CPU/transport phases must not
         // consume the datasource's backend-concurrency budget.
         releasePermit();
+        if (layer->layerInfo()->type_ == LayerType::Features) {
+            if (isCancelled())
+                throw TileLoadCancelled();
+            layer->setSourceId(registration_->sourceId);
+        }
         scheduler_.completeTileJob(*state_, layer, true);
     }
     catch (TileLoadCancelled const&) {
@@ -304,7 +309,8 @@ void loadAddOnTiles(
         // Add-on strings must be cloned into a writable namespace shared by
         // both models; datasource-owned pools remain authoritative and frozen.
         auto combinedPoolId = baseTile->stringPoolId() + "|" + addOnTile->stringPoolId();
-        baseTile->setStrings(cache->getStringPool(combinedPoolId));
+        if (auto result = baseTile->setStrings(cache->getStringPool(combinedPoolId)); !result)
+            raise(result.error().message);
         baseTile->setStringPoolId(combinedPoolId);
 
         PartitionFeatureLayer::CloneCache cloneCache;
@@ -777,11 +783,12 @@ bool Service::Impl::requestTiles(
                 request->setStatus(RequestStatus::Aborted);
                 break;
             }
+            auto const& metadata = *registration->info->layers_.at(request->layerId_);
             if (std::ranges::any_of(
                     request->tileIds_,
-                    [&](auto const& id) { return id.kind() != context.partitionKind_; }))
+                    [&](auto const& id) { return !metadata.acceptsPartition(id); }))
                 throw std::invalid_argument(
-                    "Requested partition kind does not match layer metadata.");
+                    "Requested partition is not an address accepted by this layer.");
             request->prepareResolvedLayer(context.layerType_);
             if (request->isDone()) {
                 request->notifyStatus();

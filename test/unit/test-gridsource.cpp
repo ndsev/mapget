@@ -3,7 +3,9 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <future>
+#include <map>
 #include <string>
 
 #include "gridsource/gridsource.h"
@@ -376,4 +378,123 @@ TEST_CASE("Grid traffic rejects unsupported request levels without renewal", "[g
     REQUIRE(tile->error());
     REQUIRE(tile->numRoots() == 0);
     REQUIRE(tile->ttl() == 0ms);
+}
+
+TEST_CASE("Grid advertises exactly the levels it can fill", "[gridsource][grid-bounds]")
+{
+    auto config = trafficConfig();
+    for (auto shape : {"polygon", "mesh"})
+        config["layers"].push_back(YAML::Load(
+            std::string("{name: ") + shape + ", featureType: Building, geometry: {type: " + shape +
+            "}}"));
+    GridDataSource source(config);
+    auto const info = source.info();
+    auto const initialBytes = source.estimatedRetainedMemoryBytes();
+    for (auto const& [name, layer] : info.layers_) {
+        CAPTURE(name);
+        const auto traffic = name == "DevSrc-TrafficLayer";
+        const auto levels = traffic ? std::vector<int>{13} : std::vector<int>{13, 14, 15};
+        REQUIRE(layer->zoomLevelsKnown_);
+        REQUIRE(layer->zoomLevels_ == levels);
+        REQUIRE(layer->toJson().at("zoomLevels").get<std::vector<int>>() == levels);
+        // The adjacent level is a bounded regression input even on a broken implementation.
+        auto tile = makeTile(info, name, TileId::fromWgs84(11.0, 48.0, 12));
+        source.fill(tile);
+        REQUIRE(tile->error().has_value());
+        CHECK(tile->numRoots() == 0);
+        CHECK(tile->ttl() == 0ms);
+        CHECK(source.estimatedRetainedMemoryBytes() == initialBytes);
+    }
+    for (auto const& [name, layer] : info.layers_) {
+        for (auto level : layer->zoomLevels_) {
+            CAPTURE(name, level);
+            auto tile = makeTile(info, name, TileId::fromWgs84(11.0, 48.0, level));
+            source.fill(tile);
+            REQUIRE_FALSE(tile->error());
+            REQUIRE(tile->numRoots() > 0);
+        }
+    }
+    for (int level = 0; level <= 15; ++level) {
+        auto tile = TileId::fromWgs84(11.0, 48.0, level);
+        LocateRequest req{
+            info.mapId_,
+            "DevSrc-Road",
+            {{"tileId", int64_t{tile.value()}}, {"DevSrc-RoadId", int64_t{1000}}}};
+        CHECK(source.locate(req).empty() == (level < 13));
+    }
+}
+
+TEST_CASE(
+    "Grid roads keep endpoint positions, IDs and ordered backlinks",
+    "[gridsource][grid-bounds]")
+{
+    GridDataSource source(trafficConfig());
+    auto const info = source.info();
+    auto key = TileId::fromWgs84(11.0, 48.0, 15);
+    auto roads = makeTile(info, "DevSrc-RoadLayer", key);
+    auto points = makeTile(info, "DevSrc-IntersectionLayer", key);
+    source.fill(roads);
+    source.fill(points);
+    REQUIRE(roads->numRoots() > 0);
+    std::map<std::string, Point> positions;
+    std::map<std::string, std::vector<std::string>> backlinks, expected;
+    for (size_t i = 0; i < points->numRoots(); ++i) {
+        auto point = points->at(i);
+        auto id = point->id()->toString();
+        REQUIRE(id.ends_with("." + std::to_string(100 + i)));
+        positions[id] = point->firstGeometry().points_.at(0);
+        point->forEachRelation(
+            [&](auto const& link)
+            {
+                CHECK(link->name() == "connectedRoad");
+                backlinks[id].push_back(link->target()->toString());
+                return true;
+            });
+    }
+    for (size_t i = 0; i < roads->numRoots(); ++i) {
+        auto road = roads->at(i);
+        auto id = road->id()->toString();
+        REQUIRE(id.ends_with("." + std::to_string(1000 + i)));
+        auto line = road->firstGeometry();
+        REQUIRE(line.points_.size() == 2);
+        REQUIRE(road->numRelations() == 2);
+        for (uint32_t j = 0; j < 2; ++j) {
+            auto endpoint = road->getRelation(j);
+            CHECK(endpoint->name() == (j == 0 ? "startIntersection" : "endIntersection"));
+            auto target = endpoint->target()->toString();
+            REQUIRE(positions.contains(target));
+            CHECK(std::abs(line.points_[j].x - positions.at(target).x) < 1e-8);
+            CHECK(std::abs(line.points_[j].y - positions.at(target).y) < 1e-8);
+            expected[target].push_back(id);
+        }
+    }
+    CHECK(backlinks == expected);
+}
+
+TEST_CASE("Cancelled Grid output leaves the shared topology reusable", "[gridsource][grid-bounds]")
+{
+    auto config = trafficConfig();
+    config["layers"][1]["traffic"]["tileLevel"] = 15;
+    config["layers"].push_back(
+        YAML::Load("{name: buildings, featureType: Building, geometry: {type: polygon}}"));
+    const auto clock = []
+    {
+        return std::chrono::system_clock::time_point{100s};
+    };
+    GridDataSource source(config, clock), reference(config, clock);
+    auto const info = source.info();
+    auto key = TileId::fromWgs84(11.0, 48.0, 15);
+    for (auto const& [name, layer] : info.layers_) {
+        CAPTURE(name);
+        auto partial = makeTile(info, name, key);
+        REQUIRE_THROWS_AS(
+            source.fill(partial, [&] { return partial->numRoots() >= 2; }),
+            TileLoadCancelled);
+        auto retry = makeTile(info, name, key);
+        auto complete = makeTile(reference.info(), name, key);
+        source.fill(retry);
+        reference.fill(complete);
+        REQUIRE(partial->numRoots() < complete->numRoots());
+        REQUIRE(retry->toJson().at("features") == complete->toJson().at("features"));
+    }
 }

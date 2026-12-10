@@ -8,6 +8,7 @@
 #include "mapget/model/featurelayer.h"
 #include "mapget/model/incoming-relations.h"
 #include "mapget/model/info.h"
+#include "mapget/model/display-labels.h"
 #include "mapget/model/mapschema.h"
 #include "mapget/model/simfilutil.h"
 #include "mapget/model/sourcedatalayer.h"
@@ -1158,4 +1159,36 @@ TEST_CASE(
         "Map",
         layer,
         strings));
+}
+
+TEST_CASE("Literal source captions preserve metadata identity", "[DataSourceInfo][labels]")
+{
+    auto original = DataSourceInfo::fromJson(nlohmann::json{
+        {"mapId", "Results/run"}, {"stringPoolId", "labels"},
+        {"layers", {{"05.12", {{"layerId", "05.12"}, {"type", "Features"}}}}}});
+    auto labeledJson = original.toJson();
+    labeledJson["mapLabel"] = "  Validation  ";
+    labeledJson["layers"]["05.12"]["layerLabel"] = "Road connectivity";
+    auto labeled = DataSourceInfo::fromJson(labeledJson, [&](auto const&) { return original.mapSchema_; });
+    CHECK(labeled.schemaId_ == original.schemaId_);
+    CHECK(labeled.mapId_ == original.mapId_);
+    CHECK(labeled.mapLabel_ == "Validation");
+    CHECK(LayerInfo::fromJson(labeled.layers_.at("05.12")->toJson())->layerLabel_ == "Road connectivity");
+    auto labels = DataSourceLabels::fromJson(
+        {{"mapLabel", "Runs"}, {"layer-labels", {{"05.*", "literal key"}, {"05.12", "Exact"}}}});
+    labels.apply(labeled);
+    CHECK(labeled.mapLabel_ == "Runs");
+    CHECK(labeled.layers_.at("05.12")->layerLabel_ == "Exact");
+    CHECK(labeled.mapId_ == original.mapId_);
+    labeled.layers_.at("05.12")->layerLabel_ = "  producer  ";
+    DataSourceLabels::fromJson({{"layer-labels", {{"05.*", "not a match"}}}}).apply(labeled);
+    CHECK(labeled.layers_.at("05.12")->layerLabel_ == "producer");
+    labeled.mapLabel_ = "  ";
+    DataSourceLabels{}.apply(labeled);
+    CHECK_FALSE(labeled.mapLabel_);
+    CHECK(labeled.schemaId_ == original.schemaId_);
+    auto published = labeled.toJson();
+    CHECK_FALSE(published.contains("mapLabel"));
+    CHECK_FALSE(published.contains("layer-labels"));
+    CHECK(published.at("layers").at("05.12").at("layerLabel") == "producer");
 }

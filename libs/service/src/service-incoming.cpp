@@ -35,32 +35,26 @@ protected:
 };
 }  // namespace
 
-bool IncomingRequestExecution::start(
-    Service::Impl& service,
-    FeatureLayerFilterTilesRequest::Ptr request,
-    std::optional<ClientAuthorization> headers)
+bool IncomingRequestExecution::validRequest(FeatureLayerFilterTilesRequest const& request)
 {
-    auto const& filter = request->filter_;
+    auto const& filter = request.filter_;
     auto const& channel = filter.channels_.front();
-    if (filter.channels_.size() != 1 || !channel.relation_ || !channel.relation_->incoming_ ||
+    return !(filter.channels_.size() != 1 || !channel.relation_ || !channel.relation_->incoming_ ||
         channel.scope_ != FeatureLayerFilterScope::Relation || channel.relation_->recursive_ ||
         channel.relation_->mergeTwoway_ || channel.relation_->relationNamePattern_ ||
         channel.rewrite_ || channel.group_ || channel.featureFilter_ || channel.entryFilter_ ||
         !channel.featureFields_.empty() || !channel.entryFields_.empty() ||
         !channel.featureTypes_.empty() || channel.geometryName_ || channel.pointCloudMaxPoints_ ||
         channel.geometryTypes_ != FeatureLayerFilterChannel::AllGeometryTypes ||
-        !filter.bindings_.empty() || request->exactRoots_.empty() ||
-        request->exactRoots_.size() > 16 || request->tileIds_.size() > 16)
-    {
-        request->notifyProgress(
-            {{"type", "mapget.filter.status"},
-             {"state", "Failed"},
-             {"error",
-              "Incoming inspection requires one unfiltered relation channel and 1-16 exact roots; "
-              "recursion, merging, projections and spatial filtering are unsupported."}});
-        request->setStatus(RequestStatus::Aborted);
-        return false;
-    }
+        !filter.bindings_.empty() || request.exactRoots_.empty() ||
+        request.exactRoots_.size() > 16 || request.tileIds_.size() > 16);
+}
+
+bool IncomingRequestExecution::start(
+    Service::Impl& service,
+    FeatureLayerFilterTilesRequest::Ptr request,
+    std::optional<ClientAuthorization> headers)
+{
     auto state = std::shared_ptr<IncomingRequestExecution>(new IncomingRequestExecution);
     state->service_ = &service;
     state->request_ = request;
@@ -260,7 +254,8 @@ void IncomingRequestExecution::discover(RequestStatus status)
                 bool compatible = key.partitionId_.kind() == info->partitionKind_ &&
                     compatibleTarget(*info, *targets_[i]);
                 if (compatible && info->partitionKind_ == PartitionKind::Tile &&
-                    !info->zoomLevels_.empty()) {
+                    info->zoomLevelsKnown_)
+                {
                     auto tile = key.partitionId_.tileId();
                     compatible = tile.value() != 0 &&
                         std::ranges::find(info->zoomLevels_, tile.level()) !=
@@ -586,7 +581,7 @@ void IncomingRequestExecution::finish()
             fail("Datasource catalog changed during incoming discovery; retry required.");
             return;
         }
-        request_->notifyProgress({{"type", "mapget.filter.status"}, {"state", "Success"}});
+        request_->notifyProgress(request_->terminalStatus("Success"));
     }
     catch (std::exception const& error) {
         fail(error.what());

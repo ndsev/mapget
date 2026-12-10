@@ -1,4 +1,5 @@
 #include "test-http-service-fixture.h"
+#include "utility.h"
 #if MAPGET_WITH_MCP
 #include "../../libs/http-service/src/mcp-mapget-tools.h"
 #endif
@@ -10,10 +11,11 @@
 #include "mapget/model/stream.h"
 #include "process.hpp"
 
-#include <catch2/catch_test_macros.hpp>
 #include <drogon/HttpClient.h>
 #include <drogon/HttpRequest.h>
+#include <fmt/format.h>
 #include <trantor/net/EventLoopThread.h>
+#include <catch2/catch_test_macros.hpp>
 
 #include <algorithm>
 #include <array>
@@ -34,6 +36,7 @@ namespace
 class SchemaTestSource final : public DataSource
 {
 public:
+    using DataSource::fill;
     explicit SchemaTestSource(
         std::string map,
         std::string field = "speed",
@@ -93,8 +96,9 @@ public:
     }
 
     DataSourceInfo info() override { return info_; }
-    void fill(PartitionFeatureLayer::Ptr const&) override {}
-    void fill(PartitionSourceDataLayer::Ptr const&) override {}
+    void fill(PartitionFeatureLayer::Ptr const&) override { ++fills; }
+    void fill(PartitionSourceDataLayer::Ptr const&) override { ++fills; }
+    std::atomic_uint fills = 0;
 
 private:
     DataSourceInfo info_;
@@ -246,6 +250,261 @@ std::string drainSchema(drogon::HttpResponsePtr const& response)
 }
 
 } // namespace
+
+TEST_CASE(
+    "Schema explorer separates use-site declarations from shared physical types",
+    "[HttpSchema][schema-explorer-contracts]")
+{
+    using Json = nlohmann::json;
+    using Query = std::vector<std::pair<std::string, std::string>>;
+    auto map = std::make_shared<MapSchema>(MapFormat{"schema-http-test", "1", {}});
+    auto road = map->newLayer("Road", LayerType::Features);
+    auto feature = road->newFeature({"Road", {{{"roadId", {}, IdPartDataType::U32}}}});
+    auto lane = map->newLayer("Lane", LayerType::Features);
+    (void)lane->newFeature({"Lane", {{{"laneId", {}, IdPartDataType::U32}}}});
+    map->addFeatureType(
+        {"External", {{{"externalId", "not a produced root", IdPartDataType::STR}}}});
+    road->setRelationDeclarations(
+        {{"Road",
+          "adjacent",
+          {"Road"},
+          true,
+          LayerSchema::RelationDeclaration::Locality::SameContainer},
+         {"Road",
+          "externalLink",
+          {"External"},
+          true,
+          LayerSchema::RelationDeclaration::Locality::MayCrossContainer}});
+    auto integer = map->schemaType(map->primitive(simfil::SchemaType::Kind::Int));
+    auto record = map->newObjectType();
+    record.addField("angle", integer);
+    record.addAlias("rawAngle", "angle");
+    map->registerSchemaKey("review-key", integer.id());
+    road->registerSchemaKey("review-key", record.id());
+    for (int i = 0; i < 40; ++i)
+        road->registerSchemaKey(fmt::format("test/{}", i), record.id());
+    auto payload = map->newAttribute("physical-samples");
+    payload.addField("records", map->schemaType(map->arrayOf(record.id())));
+    for (auto name : {"RoadADAS", "RoadGeometry", "Unmeasured"})
+        road->bindAttribute(payload, "Road", name, "CURVATURE");
+    PointSeries::Codec codec{.tableOnly_ = true};
+    for (int i = 0; i < 40; ++i)
+        codec.codes_.emplace_back(i, 0.25 * i);
+    codec.codes_.push_back({INT64_MAX, {}, "outside range", 15., {}});
+    road->addPointCodec("curvature", codec);
+    for (int i = 0; i < 34; ++i)
+        road->addPointCodec(fmt::format("unused-{}", i), {.scale_ = 2., .offset_ = 1.});
+    for (auto const& [layer, geometry] :
+         {std::pair{"RoadADAS", "ADAS"}, {"RoadGeometry", "centerline"}})
+    {
+        road->addPointSeries(
+            {.featureType_ = "Road",
+             .attributeLayer_ = layer,
+             .attribute_ = "CURVATURE",
+             .geometryName_ = geometry,
+             .omittedValidityCovers_ = true,
+             .records_ = {"records"},
+             .fields_ = {{"bend", {"angle"}, "1/m", "curvature"}},
+             .markerTag_ = "bend-anchor"});
+    }
+    road->setJsonSchemaAnnotations(
+        record.id(),
+        {{"description", "A measured angle"}, {"examples", {UINT64_MAX}}});
+    auto oversized = map->addSchema(simfil::SchemaType::Kind::String);
+    road->setJsonSchemaAnnotations(oversized, {{"description", std::string(40 * 1024, 'x')}});
+    map->finalize();
+
+    SchemaHttpFixture fixture;
+    auto source = std::make_shared<SchemaTestSource>("ExplorerContracts", map);
+    source->requireAuthHeaderRegexMatchOption("x-schema-access", std::regex("^allowed$"));
+    fixture.add(source);
+    AuthHeaders headers{{"x-schema-access", "allowed"}};
+    auto call = [&](Query query, AuthHeaders const& auth)
+    {
+        query.emplace_back("mapSchemaId", std::string(map->schemaId()));
+        return fixture.get("/schema/inspect", query, auth);
+    };
+    auto fetch = [&](Query query)
+    {
+        auto response = call(query, headers);
+        INFO(response->body());
+        REQUIRE(response->statusCode() == drogon::k200OK);
+        CHECK(response->getHeader("cache-control") == "no-store");
+        return Json::parse(response->body());
+    };
+    Query points{{"view", "pointMeasurements"}, {"layerId", "Road"}};
+    CHECK(call(points, {})->statusCode() == drogon::k404NotFound);
+    auto catalog = Json::parse(fixture.get("/schemas", {}, headers)->body());
+    auto const& layers = catalog["schemas"][0]["layers"];
+    auto layer = std::ranges::find_if(layers, [](auto& item) { return item["layerId"] == "Road"; });
+    REQUIRE(layer != layers.end());
+    CHECK((*layer)["pointSeriesCount"] == 2);
+    CHECK((*layer)["pointCodecCount"] == 35);
+    CHECK((*layer)["featureTypes"][0]["pointSeriesCount"] == 2);
+    CHECK(catalog.dump().find("bend-anchor") == std::string::npos);
+    auto list = fetch(points);
+    REQUIRE(list["items"].size() == 2);
+    CHECK_FALSE(list["items"][0].contains("position"));
+    auto one = fetch({{"view", "pointMeasurements"}, {"layerId", "Road"}, {"series", "0"}});
+    CHECK(one["attributeTypeId"] == payload.id());
+    auto exported = road->toJsonSchema().at("x-mapget").at("pointMeasurements").at("series").at(0);
+    auto interchange = one;
+    interchange.erase("attributeTypeId");
+    CHECK(interchange == exported);
+    CHECK(one["markerTag"] == "bend-anchor");
+    CHECK(one["fields"][0]["unit"] == "1/m");
+    CHECK(one["position"]["kind"] == "dense");
+    for (auto term :
+         {"pointMeasurements", "point series", "CURVATURE", "1/m", "bend", "center-line"}) {
+        auto search =
+            fetch({{"typeId", std::to_string(feature.id())}, {"layerId", "Road"}, {"find", term}});
+        CHECK(
+            search["pointMeasurements"]["items"].size() ==
+            (std::string_view(term) == "center-line" ? 1 : 2));
+        if (std::string_view(term) == "pointMeasurements")
+            CHECK(search["items"].empty());
+    }
+    auto physical = fetch({{"typeId", std::to_string(payload.id())}});
+    auto sites = physical["descriptor"]["attributeOwners"];
+    REQUIRE(sites.size() == 3);
+    for (auto const& site : sites) {
+        CHECK(site["pointSeriesCount"] == (site["layer"] == "Unmeasured" ? 0 : 1));
+        CHECK(site["attributeQueryTypeId"] == road->attributeQuerySchema("Road", payload.id()));
+    }
+    auto queryType =
+        fetch({{"typeId", std::to_string(road->attributeQuerySchema("Road", payload.id()))}});
+    CHECK(queryType["baseTypeId"] == payload.id());
+    auto container =
+        map->schemaType(road->attributeLayerMapSchema("Road")).field("RoadADAS").type();
+    CHECK(fetch({{"typeId", std::to_string(container.id())}})["fields"][0]["multimap"] == true);
+    CHECK(fetch({{"view", "pointMeasurements"}, {"layerId", "Lane"}})["items"].empty());
+    CHECK(
+        fetch(
+            {{"view", "pointMeasurements"},
+             {"layerId", "Road"},
+             {"featureType", "Road"},
+             {"attributeLayer", "RoadADAS"},
+             {"attribute", "CURVATURE"}})["items"]
+            .size() == 1);
+    CHECK(fetch(
+              {{"view", "pointMeasurements"},
+               {"layerId", "Road"},
+               {"featureType", "Road"},
+               {"attributeLayer", "Unmeasured"},
+               {"attribute", "CURVATURE"}})["items"]
+              .empty());
+    auto codes = fetch({{"view", "codecs"}, {"layerId", "Road"}, {"codec", "curvature"}});
+    CHECK(codes["codes"].size() == 32);
+    CHECK(codes["nextOffset"] == 32);
+    CHECK(
+        fetch({{"view", "codecs"}, {"layerId", "Road"}, {"codec", "curvature"}, {"offset", "32"}})
+            ["codes"]
+                .size() == 9);
+    // Zero is a valid selector and an explicitly present physical value, not "unspecified".
+    auto zero =
+        fetch({{"view", "codecs"}, {"layerId", "Road"}, {"codec", "curvature"}, {"raw", "0"}});
+    REQUIRE(zero["codes"].size() == 1);
+    CHECK(zero["codes"][0]["raw"] == "0");
+    CHECK(zero["codes"][0]["value"] == 0.0);
+    CHECK(zero["nextOffset"].is_null());
+    auto raw = fetch(
+        {{"view", "codecs"},
+         {"layerId", "Road"},
+         {"codec", "curvature"},
+         {"raw", "9223372036854775807"}});
+    REQUIRE(raw["codes"].size() == 1);
+    CHECK(raw["codes"][0]["raw"] == "9223372036854775807");
+    CHECK(raw["codes"][0]["status"] == "outside range");
+    CHECK_FALSE(raw["codes"][0].contains("value"));
+    auto names = fetch({{"view", "codecs"}, {"layerId", "Road"}});
+    REQUIRE(names["items"].size() == 32);
+    auto lastNames =
+        fetch({{"view", "codecs"}, {"layerId", "Road"}, {"after", names["nextAfter"]}});
+    REQUIRE(lastNames["items"].size() == 3);
+    CHECK(lastNames["nextAfter"].is_null());
+    auto pastNames = fetch(
+        {{"view", "codecs"}, {"layerId", "Road"}, {"after", lastNames["items"].back()["name"]}});
+    CHECK(pastNames["items"].empty());
+    CHECK(pastNames["nextAfter"].is_null());
+    auto incoming =
+        fetch({{"view", "incomingRelations"}, {"layerId", "Road"}, {"featureType", "Road"}});
+    REQUIRE(incoming["items"].size() == 1);
+    CHECK(incoming["items"][0]["locality"] == "same-container");
+    CHECK(incoming["undeclaredFeatureLayers"] == 1);
+    auto referred = fetch({{"view", "incomingRelations"}, {"featureType", "External"}});
+    REQUIRE(referred["items"].size() == 1);
+    CHECK(referred["items"][0]["name"] == "externalLink");
+    CHECK(
+        call(
+            {{"view", "incomingRelations"}, {"layerId", "Road"}, {"featureType", "External"}},
+            headers)
+            ->statusCode() == drogon::k404NotFound);
+    auto identities = fetch({{"view", "identities"}})["items"];
+    auto external =
+        std::ranges::find_if(identities, [](auto& id) { return id["name"] == "External"; });
+    REQUIRE(external != identities.end());
+    CHECK((*external)["producers"].empty());
+    CHECK(
+        fetch(
+            {{"view", "identities"},
+             {"identity", "External"}})["uniqueIdCompositions"][0][0]["partId"] == "externalId");
+    CHECK(fetch({{"typeId", std::to_string(record.id())}})["fieldAliases"][0]["target"] == "angle");
+    auto annotations = fetch({{"view", "annotations"}, {"typeId", std::to_string(record.id())}});
+    CHECK(annotations["description"] == "A measured angle");
+    CHECK(annotations["examples"][0]["value"] == "18446744073709551615");
+    CHECK(
+        fetch({{"view", "typeKeys"}, {"prefix", "review-key"}})["items"][0]["typeId"] ==
+        integer.id());
+    CHECK(
+        fetch({{"view", "typeKeys"}, {"layerId", "Road"}, {"prefix", "review-key"}})
+            ["items"][0]["typeId"] == record.id());
+    auto keys = fetch({{"view", "typeKeys"}, {"layerId", "Road"}, {"prefix", "test/"}});
+    CHECK(keys["nextOffset"] == 32);
+    CHECK(
+        fetch({{"view", "typeKeys"}, {"layerId", "Road"}, {"prefix", "test/"}, {"offset", "32"}})
+            ["items"]
+                .size() == 8);
+    CHECK(
+        call({{"view", "annotations"}, {"typeId", std::to_string(oversized)}}, headers)
+            ->statusCode() == drogon::k413RequestEntityTooLarge);
+    for (Query q :
+         {Query{{"view", "pointMeasurements"}, {"layerId", "Road"}, {"series", "3"}},
+          Query{{"view", "pointMeasurements"}, {"layerId", "Road"}, {"featureType", "Lane"}},
+          Query{
+              {"view", "pointMeasurements"},
+              {"layerId", "Road"},
+              {"typeId", std::to_string(record.id())},
+              {"featureType", "Road"}},
+          Query{
+              {"layerId", "Road"},
+              {"find", "pointMeasurements"},
+              {"typeId", std::to_string(record.id())},
+              {"featureType", "Road"}},
+          Query{{"view", "codecs"}, {"layerId", "Lane"}, {"codec", "curvature"}}})
+        CHECK(call(q, headers)->statusCode() == drogon::k404NotFound);
+    for (Query q :
+         {Query{{"view", "codecs"}, {"layerId", "Road"}, {"codec", "curvature"}, {"raw", "1.2"}},
+          Query{
+              {"view", "codecs"},
+              {"layerId", "Road"},
+              {"codec", "curvature"},
+              {"raw", "0"},
+              {"offset", "0"}},
+          Query{
+              {"view", "pointMeasurements"},
+              {"layerId", "Road"},
+              {"series", "0"},
+              {"offset", "0"}},
+          Query{{"view", "codecs"}, {"layerId", "Road"}, {"offset", "0"}},
+          Query{{"view", "typeKeys"}, {"featureType", "Road"}},
+          Query{{"view", "pointMeasurements"}, {"layerId", "Road"}, {"offset", "-1"}},
+          Query{{"view", "pointMeasurements"}, {"layerId", "Road"}, {"attribute", "CURVATURE"}},
+          Query{{"view", "unknown"}}})
+        CHECK(call(q, headers)->statusCode() == drogon::k400BadRequest);
+    CHECK(source->fills.load() == 0);
+    fixture.service_.remove(source);
+    CHECK(call(points, headers)->statusCode() == drogon::k404NotFound);
+}
 
 TEST_CASE("HTTP schema RPC binds compact catalogs to exact binary artifacts", "[HttpSchema]")
 {
@@ -789,8 +1048,11 @@ TEST_CASE(
         }));
     std::weak_ptr<MapSchema const> retired = effective;
     effective.reset();
+    CHECK_FALSE(retired.expired());  // The caller's catalog snapshot still owns the schema.
     catalog.sources.clear();
-    CHECK(retired.expired());
+    // The detached composer may still be releasing the promise that published this graph.
+    REQUIRE_NOTHROW(test::waitForCondition(
+        [&retired] { return retired.expired(); }, std::chrono::seconds(2)));
 }
 
 TEST_CASE("Remote datasource initialization resolves schema before exposing metadata", "[HttpSchema][HttpDataSource]")
@@ -872,9 +1134,19 @@ TEST_CASE("HTTP-decoded layers outlive the client without retaining its schema r
     CHECK_FALSE(escaped->schemaPool("uninstalled-after-client-destruction"));
 }
 
-TEST_CASE("Remote datasource cancellation is checked before connection setup", "[HttpSchema]")
+TEST_CASE(
+    "Datasource cancellation precedes local fills and remote connection setup",
+    "[HttpSchema]")
 {
-    CHECK_THROWS_AS(RemoteDataSource("127.0.0.1", 1, [] { return true; }), TileLoadCancelled);
+    SchemaTestSource source("Cancelled");
+    auto cancelled = []
+    {
+        return true;
+    };
+    CHECK_THROWS_AS(source.fill(PartitionFeatureLayer::Ptr{}, cancelled), TileLoadCancelled);
+    CHECK_THROWS_AS(source.fill(PartitionSourceDataLayer::Ptr{}, cancelled), TileLoadCancelled);
+    CHECK(source.fills == 0);
+    CHECK_THROWS_AS(RemoteDataSource("127.0.0.1", 1, cancelled), TileLoadCancelled);
 }
 
 TEST_CASE("Remote schema wait cancellation leaves shared loading available to other sources", "[HttpSchema][HttpDataSource]")

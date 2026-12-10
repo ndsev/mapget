@@ -368,6 +368,12 @@ The process is expected to log a line indicating the port it is listening on, wh
 
 `GridDataSource` is a procedural generator for synthetic map data. It is useful for load testing, demos and automated tests where no real map data is available. Configuration is fully contained in the YAML entry and follows a flexible schema.
 
+Ordinary Grid layers advertise NDS tile levels **13, 14 and 15** in the source
+catalog. Choose one of these levels when requesting a tile directly. The generator
+lays out streets about 90 metres apart; a coarse overview tile would otherwise
+contain a city-scale grid or more. An unsupported level returns an error tile
+before generation. Traffic layers advertise just their configured level.
+
 Required fields:
 
 - `type`: must be `GridDataSource`.
@@ -412,7 +418,8 @@ sources:
               max: 130
 ```
 
-The generator will produce deterministic but varied features for any requested tile ID. The full set of fields is defined in the `gridsource` library and can be explored by looking at example configurations or the header file.
+At a supported level, the tile ID seeds the generator, so repeated requests produce
+the same layout. The full set of fields is defined in the `gridsource` library.
 
 Building layers configured with `geometry.type: polygon` emit one polygon
 footprint per building; `geometry.type: mesh` retains the legacy pair of flat
@@ -590,13 +597,23 @@ If `dataSourceInfo` is omitted, mapget emits a strong warning and falls back to 
 
 ### GeoJSON feature lookup
 
-Both `GeoJsonFolder` and `GeoJsonEndpoint` support locating features whose
-**primary ID composition contains an integer `tileId`**. This enables reference
-resolution used by hover information, relations, and feature navigation.
-Locate first returns candidates for every feature layer whose metadata matches
-the requested ID. It does not read files or fetch tiles during candidate
-planning; the service loads candidate tiles through its ordinary cache/scheduler
-and checks that the exact feature exists before returning a location.
+To make a road selectable through a relation or a hover link, declare an
+integer `tileId` in its **primary ID composition**. `GeoJsonFolder` and
+`GeoJsonEndpoint` use the ID parts to select candidate tiles in each matching
+feature layer. The service then loads those candidates through its usual
+cache and scheduler and verifies the feature before returning its location.
+
+For a cross-map target, send the target map, type and **named** ID parts.
+For example: `{"mapId":"Other","typeId":"Road","id":{"tileId":123,"roadId":"main"}}`.
+If the input instead supplies `"id":"Road.123.main"`, the importer needs an
+explicit Road identity declaration to recover the part names and types. A
+reference-only declaration is sufficient.
+
+If a relation is invalid, these datasource adapters include the owning
+feature and relation in a tile warning and keep the feature, geometry and
+remaining relations. A property pointing to the skipped relation becomes
+`null`; surviving references still point to the same relations. A strict
+model import raises an error for an invalid relation.
 
 Declare the actual feature types and ID parts in `dataSourceInfo`, for example:
 
@@ -620,14 +637,12 @@ Convertible legacy tile parts are translated for tile routing only; the feature
 ID itself is preserved. Synthesized metadata already uses a primary composition
 of `tileId` and `featureIndex`.
 
-Loading a tile successfully does not guarantee that all references in it are
-resolvable. A reference may name an undeclared feature type, use a secondary ID,
-or omit `tileId`. Merely declaring a secondary composition does not describe how
-to translate it to a stored primary ID. These cases require matching metadata
-and primary references, or a custom datasource `locate()` resolver. The generic
-implementation does not scan the whole source or guess secondary-to-primary
-mappings. Unsupported requests reaching the GeoJSON resolver log the requested
-reference and the reason it cannot be routed.
+If the feature displays but its link fails, check the target map, feature
+type and primary ID parts. The generic resolver routes by the primary
+`tileId`. For an alternate ID such as a road code, provide the primary parts
+in the link or implement a custom `locate()` that translates the code.
+The GeoJSON resolver logs the requested reference and reason when it cannot
+route a request.
 
 ## HTTP settings for tools and UIs
 
@@ -744,3 +759,34 @@ Datasource editor visibility is controlled by `allow-post-config` and `no-get-co
 | `true` | `true` | Model is empty, schema is returned. | Empty editor; applying overwrites datasource config. |
 
 <!-- --8<-- [end:yamlconf] -->
+
+
+## Map and layer display labels
+
+Give a datasource a literal map caption with `mapLabel`. To caption its layers,
+map their exact, case-sensitive technical IDs to text under `layer-labels`:
+
+```yaml
+sources:
+  - type: GeoJsonFolder
+    folder: ./validation-results
+    mapId: Results/SMap/2026-09-24
+    mapLabel: September validation
+    layer-labels:
+      Road: Road Network
+      '05.12.06.37': Road connectivity
+```
+
+The ready source catalog publishes the resolved `mapLabel` and each layer's
+`layerLabel`. Use `mapId` and `layerId` for requests, relations, grouping and
+saved state. Changing a caption does not change schema or tile identity.
+
+Omit a setting to inherit the producer's caption. Each configured caption must
+be nonblank text (up to 4096 UTF-8 bytes); a source may name up to 512 layers.
+An empty mapping is valid. The configuration editor preserves numeric-looking
+and boolean-looking captions as text. Captions are trimmed for display.
+
+The primary datasource owns its map and existing layer captions. A layer added
+only by add-ons inherits a caption when the contributors that supplied one agree
+after trimming. A conflict falls back to the technical ID and produces a warning.
+A primary source can explicitly caption that composed layer using its exact ID.

@@ -554,6 +554,34 @@ channel also retains aggregate issues. Dictionary mapping uses existing IDs
 only: no downstream string-pool insertion or per-subset replacement dictionary.
 Protocol 5.3 readers must consume this sequence shape, not the former scalar slots.
 
+### Original shape points
+
+To expose a measurement on a feature, [declare its record paths and geometry](shape-point-measurements.md#declaring-a-series).
+The [DrivePath example](shape-point-measurements.md#where-a-drivepath-stores-its-speeds)
+walks from two stored speeds to the 70 km/h reading at the middle vertex.
+
+A shape-point channel selects original geometry vertices after its feature
+predicate succeeds. Shape-point channels on the same feature share one
+`ShapePointRange` per selected geometry, so different style rules can reuse
+the geometry's coverage, distance and record indexes. The scan copies only
+successful rows and their requested projections into the subset. Its temporary
+point contexts expire at the end of the host-feature scan.
+
+The lane curvature fixture produces the same bytes for native and WASM
+consumer tests. With native tests enabled, regenerate it in a local directory.
+
+```sh
+cmake --build build --target generate-shape-point-fixture
+build/bin/generate-shape-point-fixture build/shape-point-fixture
+build/bin/generate-shape-point-fixture build/shape-point-samples --samples
+```
+
+`catalog.json` describes the source. `schema.bin` holds the MapSchema artifact
+and `dictionary.frame` holds a complete framed string-pool message. The files
+`source.bin`, `selected.bin` and `subset.bin` are raw partition payloads
+from the production writers. `expected.json` records the original ordinals,
+projection values, catalog provider and selected raw measurement for pick verification.
+
 ### Point groups
 
 The initial group operator is feature-only point-grid grouping. For tile layers, the source
@@ -788,13 +816,42 @@ source references, independent privileges and single-worker/cancellation behavio
 tracks upstream protocol schemas and real-client conformance; native unit tests
 alone do not prove that clients expose every tool to their models.
 
-An interactive replacement is the complete set of outputs the client still
-needs, not its retained viewport coverage. Reconciliation preserves matching
-active requests, reprioritizes matching queued frames, suppresses duplicate
-work while lightweight handoff records are current, and prunes omitted output
-ownership without holding the session mutex during service cancellation.
-Indexed chunks are staged until the final chunk so a partial envelope cannot
-temporarily cancel work named later in the same logical snapshot.
+When a client pans, it submits one replacement listing the outputs it still
+needs to install. Keep keys whose payloads are pending and refill slots as
+the client installs payloads. A server-side completion can precede installation.
+See the [interactive request example and limits](mapget-api.md#get-interactive).
+
+One WebSocket text message carries one complete replacement. The session
+rejects the retired top-level `chunk` field before changing dictionary
+offsets, reserving credits, or replacing anything in the mailbox. An empty
+fragment must never withdraw pending work. For a plain request the session
+sizes the whole proposal **before expanding output keys**. Reconciliation
+keeps overlapping work, reprioritizes queued frames and prunes omitted keys.
+The session releases its lock before cancelling service work.
+
+Each admitted window holds a lease on the process-wide bookkeeping budget.
+The cost in credits is the largest of 1, the partition-slot count, and the
+metadata bytes rounded up to 4 KiB units. The mailbox, reconciler and backend
+callbacks share that lease. A retiring callback can therefore keep an older
+window charged after a pan or disconnect. Its last owner releases the charge.
+
+Each connection reserves the larger of three times its largest window and
+the sum of its live windows. This leaves room for an installed window, one
+being reconciled and one waiting. One connection may hold up to 2,048 credits
+of live windows. Of 24,576 process credits, 384 are reserved for small accounts
+(largest window at most eight credits, sum at most 24). A proposal exceeding
+available capacity gets a refusal so the client can retry its latest window.
+
+In `/status-data`, `tilesWebsocket.request-window` reports reserved/peak
+credits and busy rejections. `request-index-allocated-bytes` and
+`peak-request-index-allocated-bytes` measure actual allocator requests for the
+session's output-key indices and per-request key vectors, including scratch
+indices. They exclude nested strings, JSON, service-side request objects,
+cache entries and response buffers. Compare them with
+`pending-controller-allocated-bytes` (queued frames), not just process RSS.
+After a withdrawal compare with the same sockets connected and idle: some
+standard libraries allocate a sentinel even for an empty index. After disconnect
+the session's fixed index allocations must be released as well.
 
 Complete snapshots enter a per-session latest-wins mailbox. A small shared
 control executor performs potentially expensive request expansion and
@@ -804,6 +861,8 @@ unapplied mailbox value is safe because every completed envelope describes
 full replacement state. Expansion also checks for a newer sequence before its
 atomic commit, bounding stale request churn without introducing a second
 tile-work queue.
+Each turn reconciles at most one snapshot and requeues at the executor tail if
+more have arrived; a continuously changing session cannot monopolize a worker.
 
 Filter pruning maintains an atomic count of pending outputs per source tile.
 The source-local SIMFIL cancellation probe reads that count without taking the
@@ -811,11 +870,11 @@ request coordination mutex, so an evaluation whose outputs were all removed
 can stop at its next cooperative boundary. Any partial result is discarded
 before contribution commit.
 
-The interactive outbox limits are soft admission watermarks, not result-drop
-limits. Crossing either watermark closes that session's backend work gate;
-workers never wait for `/interactive/payload`. Results from work already in
-flight or shared with another session are still queued, so the outbox may
-temporarily exceed a watermark. Draining below both limits reopens the gate.
+The outbox watermarks regulate new work originating only from this session.
+Crossing either watermark closes its backend work gate. In-flight and shared
+jobs finish normally and enqueue their frames, so the queue can temporarily
+exceed a watermark. Payload pulls drain the queue; falling below both limits
+reopens the gate.
 
 When a tile frame leaves the outbox, the session retains only its key
 and optional absolute semantic expiry from `timestamp + ttl`; it never retains
@@ -833,11 +892,13 @@ zero TTL relies on omission or connection teardown.
 - request context/status/catalog controls;
 - end of stream.
 
-Protocol 5 encodes a partition-kind tag followed by a 32-bit tile ID or a
-64-bit object ID in the common layer header. This breaks binary compatibility
-for tile payloads too: aliases and legacy JSON request fields do not preserve
-the old binary layout. Readers/writers must use matching protocol versions.
-The subset prelude has no delivery epoch (removed in protocol 4).
+Match the **major and minor** tile-stream protocol versions at both ends of a
+binary connection. The reader accepts patch differences. This release writes
+`6.3.0`; an HTTP datasource advertises its stream version in its metadata.
+The common header distinguishes a 32-bit tile ID from a 64-bit object ID by
+a partition-kind tag (introduced in protocol 5). A legacy JSON request can
+select the same tile, but its binary reply still uses the current layout.
+Protocol 4 removed the delivery epoch from the subset prelude.
 
 HTTP clients send the highest known string ID per `stringPoolId`. Writers emit
 only the missing suffix; readers merge it into `StringPoolCache`. Persistent
@@ -865,15 +926,56 @@ Both preserve unrelated public YAML; field PATCH does not reload datasources.
 
 ## Releases
 
-On `release/X.Y.Z`, set `MAPGET_VERSION` in `CMakeLists.txt` to `X.Y.Z`.
-Merge the green release PR to `main`, wait for `CI and Deploy`, then run the
-manual `Create Release` workflow from `main`. Enter the version without `v`.
+**Publish the stable release.** Set `MAPGET_VERSION` in `CMakeLists.txt` to
+`X.Y.Z` on `release/X.Y.Z`. After the canonical PR merges into `main`, an
+authorized maintainer (or Tron when enabled) publishes the reviewed GitHub
+Release draft as **final**. Use `vX.Y.Z` and set `target_commitish` to the
+**exact merge SHA**. GitHub creates a missing tag at publication. If the tag
+already exists, GitHub uses its existing target: verify the peeled commit and
+stop on a mismatch. Stable tags are immutable. See the [GitHub Releases API](https://docs.github.com/en/rest/releases/releases#update-a-release).
 
-The guarded workflow validates the CMake version and successful `main` CI,
-creates `vX.Y.Z`, and dispatches the wheel matrix. `setuptools_scm` supplies
-tagged and development versions. Release PRs publish unique development
-previews such as `2026.3.5.dev31001`; ordinary `main` pushes build but do not
-upload another snapshot.
+The final publication starts **CI and Deploy** on `release.published`. CI
+checks the event SHA, tagged commit and checkout against each other, verifies
+the tag/CMake/SCM versions, tests the wheels and verifies each package's name
+and version before uploading to PyPI. Tron's release-readiness checks, when
+enabled, happen before publication. PR builds test packages; publishing a
+final draft is the event that authorizes the stable upload. In particular,
+editing an already published prerelease does not start it.
+
+**Publish a preview.** Dispatch **CI and Deploy** on `release/X.Y.Z`. It
+serializes requests for that branch and publishes the next `X.Y.ZrcN` on
+PyPI, starting at `rc1`. A candidate is a separate package version; its
+publication leaves Git tags and GitHub Releases untouched. The workflow
+refuses previews after `X.Y.Z` is final on PyPI. See the
+[installation instructions](https://github.com/ndsev/mapget/blob/938a23dcc4868c614f243414e8fe3c996e1c1ecf/docs/mapget-setup.md#installing-mapget).
+
+**Recover a failed stable upload.** Rerun the failed jobs on the *original*
+`release.published` run. This reuses successful jobs' artifacts at the same
+commit and version and skips files already on PyPI. Changed code or wheels
+require a new version. If there is no publication run, check the publisher
+credential and workflow ref first; dispatching on a tag cannot recover it.
+
+### One-time publisher cutover
+
+1. Before the first release on this path, ensure the new workflow is on
+   `main` **and** the commit to be released. Freeze tag/release creation
+   during the switch and let any old `Create Release` run finish. Historical
+   tags still contain their original workflows; do not dispatch on them.
+2. The old `Release tags are workflow-owned` ruleset restricts creation,
+   update and deletion of `v*.*.*` together. First install and verify an
+   **independent active update/deletion restriction** on the same tags,
+   with no publisher/deploy-key bypass. Only then change the old rule to
+   **creation only** and allow the authorized release team or publisher App
+   to create those tags. Do not grant bypass on the old combined rule.
+3. Verify the effective rules and publisher identity before resuming
+   publication. Use a maintainer's GitHub session or an appropriately scoped
+   GitHub App installation token with repository Contents write. A release
+   published by a workflow's own `GITHUB_TOKEN` [does not trigger another
+   release workflow](https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/trigger-a-workflow#triggering-a-workflow-from-a-workflow).
+   Retire the old write deploy key and `MAPGET_RELEASE_DEPLOY_KEY` secret.
+   The wheel workflow needs only Contents read and its existing PyPI upload
+   credential (`KE_PYPI_TOKEN`); the release publisher does not need that
+   PyPI credential.
 
 ## Datasource initialization recovery
 
