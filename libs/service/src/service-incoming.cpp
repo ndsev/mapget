@@ -254,7 +254,8 @@ void IncomingRequestExecution::discover(RequestStatus status)
                 bool compatible = key.partitionId_.kind() == info->partitionKind_ &&
                     compatibleTarget(*info, *targets_[i]);
                 if (compatible && info->partitionKind_ == PartitionKind::Tile &&
-                    !info->zoomLevels_.empty()) {
+                    info->zoomLevelsKnown_)
+                {
                     auto tile = key.partitionId_.tileId();
                     compatible = tile.value() != 0 &&
                         std::ranges::find(info->zoomLevels_, tile.level()) !=

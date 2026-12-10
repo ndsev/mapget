@@ -3043,12 +3043,14 @@ TEST_CASE(
     REQUIRE(parsed.tileIds.size() == 1);
     REQUIRE(parsed.tileIds[0].value() == 0);
 
-    REQUIRE_THROWS(
-        detail::parseLayerTilesRequestJson({
-            {"mapId", "FilterMap"},
-            {"layerId", "Road"},
-            {"tileIds", {0}},
-        }));
+    // Parsing preserves tagged and numeric zero; the authorized layer supplies its meaning.
+    auto sourceData =
+        LayerInfo::fromJson({{"type", "SourceData"}, {"serviceMetadata", true}}, "Registry");
+    auto spatial = LayerInfo::fromJson(nlohmann::json::object(), "Road");
+    auto object = PartitionId::object(0);
+    CHECK(sourceData->acceptsPartition(parsed.tileIds.front()));
+    CHECK_FALSE(spatial->acceptsPartition(parsed.tileIds.front()));
+    CHECK_FALSE(sourceData->acceptsPartition(object));
 }
 
 TEST_CASE(
@@ -3234,13 +3236,20 @@ TEST_CASE(
 class SpatiallyLimitedFilterDataSource : public FilterDataSource
 {
 public:
-    /** Publish an authoritative grid without changing the fixture's schema. */
+    SpatiallyLimitedFilterDataSource()
+    {
+        auto oneCell = std::make_shared<CoverageDomain>();
+        oneCell->coverage_ = {{firstTile(), firstTile(), {}}};
+        oneCell->coverageComplete_ = true;
+        domain = std::move(oneCell);
+    }
+    std::shared_ptr<const CoverageDomain> domain;
+
     DataSourceInfo info() override
     {
         auto info = FilterDataSource::info();
         auto layer = std::make_shared<LayerInfo>(*info.layers_.at("Road"));
-        layer->coverage_ = {{firstTile(), firstTile(), {}}};
-        layer->coverageComplete_ = true;
+        layer->coverageDomain_ = domain;
         info.layers_["Road"] = std::move(layer);
         return info;
     }
@@ -3251,6 +3260,8 @@ TEST_CASE("Excluded filter roots terminate explicitly without a source load", "[
     Service service(std::make_shared<MemCache>(32), false);
     auto source = std::make_shared<SpatiallyLimitedFilterDataSource>();
     service.add(source);
+    CHECK(source->domain->preparedMemoryBytes() == 0);
+    CHECK(service.info().front().getLayer("Road")->coverageDomain_ == source->domain);
     FeatureLayerFilterRequest filter;
     filter.limitToSpatialExtent_ = true;
     FeatureLayerFilterChannel channel;
@@ -3263,6 +3274,7 @@ TEST_CASE("Excluded filter roots terminate explicitly without a source load", "[
     request->onStatus([&](auto const& value) { status = value; });
     REQUIRE(service.request(std::vector<FeatureLayerFilterTilesRequest::Ptr>{request}));
     request->wait();
+    CHECK(source->domain->preparedMemoryBytes() > 0);
     CHECK(request->getStatus() == RequestStatus::Success);
     CHECK(status["state"] == "Success");
     CHECK(status["excludedPartitions"].size() == 1);

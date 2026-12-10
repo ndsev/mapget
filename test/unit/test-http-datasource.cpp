@@ -845,6 +845,7 @@ nlohmann::json testDataSourceInfoJson()
                     }
                 ]
             },
+            "Registry": { "type": "SourceData", "serviceMetadata": true },
             "SourceData-WayLayer": {
                 "type": "SourceData"
             }
@@ -1183,6 +1184,30 @@ TEST_CASE("HttpDataSource", "[HttpDataSource]")
 
         REQUIRE(receivedTileCount == 1);
     }
+
+    // The global raw layer uses the same sentinel through old numeric and tagged requests.
+    for (auto query : {"tileId=0", "partition=%7B%22kind%22%3A%22tile%22%2C%22id%22%3A0%7D"}) {
+        auto [res, reply] = dsClient.get(std::string("/tile?layer=Registry&") + query);
+        REQUIRE(res == drogon::ReqResult::Ok);
+        REQUIRE(reply->statusCode() == drogon::k200OK);
+        size_t count = 0;
+        TileLayerStream::Reader reader(
+            [&](auto&&, auto&& id) { return info.getLayer(std::string(id)); },
+            [&](auto&& layer)
+            {
+                CHECK(layer->layerInfo()->type_ == LayerType::SourceData);
+                CHECK(layer->partitionId().value() == 0);
+                ++count;
+            });
+        reader.read(std::string(reply->body()));
+        CHECK(count == 1);
+    }
+    CHECK(
+        dsClient.get("/tile?layer=WayLayer&tileId=0").second->statusCode() ==
+        drogon::k400BadRequest);
+    CHECK(
+        dsClient.get("/tile?layer=SourceData-WayLayer&tileId=0").second->statusCode() ==
+        drogon::k400BadRequest);
 
     // Fetch /tile SourceData
     {

@@ -68,19 +68,62 @@ DataSourceCatalogSourceUpdate makeSourceCatalogSourceUpdate(DataSourceCatalogEnt
 
 namespace mapget::detail
 {
+struct RegisteredDataSource::CoverageCache
+{
+    struct Entry
+    {
+        std::once_flag once;
+        std::optional<CoverageQuery> query;
+        std::atomic_size_t bytes = 0;
+    };
+    std::mutex mutex;
+    std::map<std::string, Entry> entries;
+};
+
 void RegisteredDataSource::prepareCoverage()
 {
-    coverage.clear();
-    for (auto const& [id, layer] : info->layers_)
-        coverage.emplace(id, CoverageQuery(*layer));
+    coverage = std::make_shared<CoverageCache>();
 }
 
-bool RegisteredDataSource::permits(std::string const& layerId,
-    PartitionId partition) const
+bool RegisteredDataSource::permits(std::string const& layerId, PartitionId partition) const
 {
-    if (partition.kind() != PartitionKind::Tile) return true;
-    auto found = coverage.find(layerId);
-    return found == coverage.end() || found->second.permits(partition.tileId());
+    if (partition.kind() != PartitionKind::Tile || !partition.tileId().isValid())
+        return true;
+    auto layer = info->getLayer(layerId, false);
+    if (!layer || layer->serviceMetadata_)
+        return true;
+    if (layer->coverageDomain_)
+        return CoverageQuery(*layer).permits(partition.tileId());
+
+    // Legacy inline layers share one query per published snapshot. Held requests pin
+    // this registration; cache entries are never erased or moved while it is alive.
+    CoverageCache::Entry* entry;
+    {
+        std::lock_guard lock(coverage->mutex);
+        entry = &coverage->entries[layerId];
+    }
+    std::call_once(
+        entry->once,
+        [&]
+        {
+            entry->query.emplace(*layer);
+            entry->bytes.store(entry->query->retainedMemoryBytes(), std::memory_order_relaxed);
+        });
+    return entry->query->permits(partition.tileId());
+}
+
+size_t RegisteredDataSource::preparedCoverageBytes(std::set<CoverageDomain const*>& counted) const
+{
+    size_t bytes = 0;
+    for (auto const& [id, layer] : info->layers_) {
+        if (layer->coverageDomain_ && counted.insert(layer->coverageDomain_.get()).second)
+            bytes += layer->coverageDomain_->preparedMemoryBytes();
+    }
+    std::lock_guard lock(coverage->mutex);
+    for (auto const& [id, entry] : coverage->entries) {
+        bytes += entry.bytes.load(std::memory_order_relaxed);
+    }
+    return bytes;
 }
 
 bool RegisteredDataSource::authorized(std::optional<ClientAuthorization> const& headers) const
@@ -179,7 +222,7 @@ DataSourceRegistry::add(DataSource::Ptr dataSource, std::optional<std::string> s
         .nativeInfo = std::move(info),
         .sourceId = std::move(effectiveSourceId),
     });
-    registered->metadataMemory = registered->info->memoryUsage().total();
+    registered->metadataMemory = registered->info->memoryUsage(false).total();
     registered->prepareCoverage();
     auto next = sources_;
     next.push_back(registered);

@@ -2729,10 +2729,13 @@ bool detail::FilterRequestExecution::start(
     if (auto error = invalidChannel(request->filter_, registration->info->schemaId_))
         return rejectStart(request, *error);
 
+    auto const& metadata = *registration->info->layers_.at(request->layerId_);
     if (std::ranges::any_of(
             request->tileIds_,
-            [&](auto const& id) { return id.kind() != context.partitionKind_; }))
-        return rejectStart(request, "Requested partition kind does not match layer metadata.");
+            [&](auto const& id) { return !metadata.acceptsPartition(id); }))
+        return rejectStart(
+            request,
+            "Requested partition is not an address accepted by this layer.");
     auto const activeChannels = request->filter_.activeChannels();
     bool hasPointGroups = false;
     for (size_t index = 0; index < activeChannels.size(); ++index) {

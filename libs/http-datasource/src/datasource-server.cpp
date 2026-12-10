@@ -10,6 +10,7 @@
 #include <trantor/utils/ConcurrentTaskQueue.h>
 
 #include <atomic>
+#include <charconv>
 #include <chrono>
 #include <memory>
 #include <mutex>
@@ -20,6 +21,28 @@
 
 namespace mapget
 {
+
+namespace
+{
+PartitionId requestPartition(drogon::HttpRequest const& req, LayerInfo const& layer)
+{
+    PartitionId partition;
+    if (auto const& tagged = req.getParameter("partition"); !tagged.empty())
+        partition = PartitionId::fromJson(nlohmann::json::parse(tagged));
+    else {
+        auto const& text = req.getParameter("tileId");
+        int32_t raw;
+        auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), raw);
+        if (error != std::errc{} || end != text.data() + text.size())
+            throw std::invalid_argument("Expected a signed packed tile ID.");
+        partition = PartitionId::fromValue(raw);
+    }
+    if (!layer.acceptsPartition(partition))
+        throw std::invalid_argument(
+            "Requested partition is not an address accepted by this layer.");
+    return partition;
+}
+}  // namespace
 
 struct DataSourceServer::Impl
 {
@@ -232,9 +255,7 @@ void DataSourceServer::setup(drogon::HttpAppFramework& app)
                 }
 
                 auto layer = impl_->info_.getLayer(layerIdParam);
-                auto tileId = req->getParameter("partition").empty() ?
-                    PartitionId::fromValue(std::stoi(tileIdParam)) :
-                    PartitionId::fromJson(nlohmann::json::parse(req->getParameter("partition")));
+                auto tileId = requestPartition(*req, *layer);
 
                 auto stringPoolOffsetParam = (simfil::StringId)0;
                 auto const& stringPoolOffsetStr = req->getParameter("stringPoolOffset");
@@ -298,6 +319,12 @@ void DataSourceServer::setup(drogon::HttpAppFramework& app)
                 }
 
                 callback(resp);
+            }
+            catch (std::invalid_argument const& error) {
+                auto response = drogon::HttpResponse::newHttpResponse();
+                response->setStatusCode(drogon::k400BadRequest);
+                response->setBody(error.what());
+                callback(response);
             }
             catch (std::exception const& e) {
                 auto resp = drogon::HttpResponse::newHttpResponse();
@@ -388,10 +415,7 @@ void DataSourceServer::setup(drogon::HttpAppFramework& app)
                         LayerType::Features,
                         impl_->info_.mapId_,
                         std::move(layerId),
-                        req->getParameter("partition").empty() ?
-                            PartitionId::fromValue(std::stoi(tileId)) :
-                            PartitionId::fromJson(
-                                nlohmann::json::parse(req->getParameter("partition")))),
+                        requestPartition(*req, *layer)),
                     .name_ = std::move(name),
                 };
                 auto attachment = impl_->attachmentCallback_(request);

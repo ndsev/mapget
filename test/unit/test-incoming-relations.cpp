@@ -563,3 +563,23 @@ TEST_CASE("Incoming batching deduplicates snapshots and enforces provider author
         CHECK(provider->providerLoads == 0);
     }
 }
+
+TEST_CASE(
+    "Incoming planner distinguishes unsupported levels from unspecified levels",
+    "[incoming][Coverage]")
+{
+    auto exhaustive = GENERATE(true, false);
+    auto withHint = GENERATE(true, false);
+    auto source = std::make_shared<IncomingSource>();
+    auto& layer = *source->metadata.layers_.at("Lane");
+    layer.zoomLevelsKnown_ = exhaustive;
+    if (withHint)
+        layer.zoomLevels_ = {9};
+    Service service(std::make_shared<MemCache>(), false, 0ms, 1);
+    service.add(source);
+    auto request = incomingRequest(TileId::fromTileXY(1, 1, 2));
+    REQUIRE(service.request(request));
+    waitDone(request);
+    CHECK(request->getStatus() == RequestStatus::Success);
+    CHECK((source->providerLoads > 0) == !exhaustive);
+}

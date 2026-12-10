@@ -27,22 +27,11 @@ constexpr std::array<std::string_view, 6> FilterFieldNames = {
     "bindings",
 };
 
-/** Recognize the layer-name convention that permits the metadata tile-zero sentinel. */
-bool isMetadataSourceDataLayer(std::string_view layerId)
+/** Parse an address; the resolved layer decides whether it accepts the metadata sentinel. */
+PartitionId parseRequestPartitionId(nlohmann::json const& tileIdJson)
 {
-    return layerId.starts_with("Metadata-");
-}
-
-/** Parse a tagged partition or legacy signed 32-bit tile ID, preserving metadata tile zero. */
-PartitionId parseRequestPartitionId(nlohmann::json const& tileIdJson, std::string_view layerId)
-{
-    if (tileIdJson.is_object()) {
-        auto id = PartitionId::fromJson(tileIdJson);
-        if (id.kind() == PartitionKind::Tile && id.value() == 0 &&
-            !isMetadataSourceDataLayer(layerId))
-            throw std::invalid_argument("Tile zero is reserved for metadata source data.");
-        return id;
-    }
+    if (tileIdJson.is_object())
+        return PartitionId::fromJson(tileIdJson);
     if (!tileIdJson.is_number_integer() &&
         !tileIdJson.is_number_unsigned())
     {
@@ -75,9 +64,6 @@ PartitionId parseRequestPartitionId(nlohmann::json const& tileIdJson, std::strin
             "tile IDs must be signed 32-bit integers");
     }
     auto const rawPartitionId = static_cast<int32_t>(rawValue);
-    if (rawPartitionId == 0 && isMetadataSourceDataLayer(layerId)) {
-        return PartitionId();
-    }
     return PartitionId::fromValue(rawPartitionId);
 }
 
@@ -470,10 +456,7 @@ FeatureLayerFilterRequest parseFilterDefinition(
 }
 
 /** Accept exactly one partition-list spelling and retain caller order, including duplicates. */
-void parsePlainPartitionIdsInto(
-    ParsedLayerTilesRequest& result,
-    nlohmann::json const& requestJson,
-    std::string_view layerId)
+void parsePlainPartitionIdsInto(ParsedLayerTilesRequest& result, nlohmann::json const& requestJson)
 {
     if (requestJson.contains("tileIdsByNextStage")) {
         throw std::runtime_error(
@@ -487,7 +470,7 @@ void parsePlainPartitionIdsInto(
     }
     result.tileIds.reserve(tileIds->size());
     for (auto const& tileId : *tileIds) {
-        result.tileIds.emplace_back(parseRequestPartitionId(tileId, layerId));
+        result.tileIds.emplace_back(parseRequestPartitionId(tileId));
     }
 }
 
@@ -499,7 +482,7 @@ void parseRequestBase(
     result.mapId = requireString(requestJson, "mapId");
     result.layerId = requireString(requestJson, "layerId");
     result.sourceId = optionalString(requestJson, "sourceId");
-    parsePlainPartitionIdsInto(result, requestJson, result.layerId);
+    parsePlainPartitionIdsInto(result, requestJson);
 
     // Delivery attempts are transport-owned in protocol 4.0. Silently
     // accepting these fields would make an outdated client believe that its
@@ -522,8 +505,7 @@ void parseRequestBase(
         }
         result.priorityPartitionIds.reserve(priorities->size());
         for (auto const& tileId : *priorities) {
-            result.priorityPartitionIds
-                .emplace_back(parseRequestPartitionId(tileId, result.layerId));
+            result.priorityPartitionIds.emplace_back(parseRequestPartitionId(tileId));
         }
         auto const requested = std::set<PartitionId>(result.tileIds.begin(), result.tileIds.end());
         if (std::ranges::any_of(
@@ -552,8 +534,7 @@ void parseRequestBase(
                     "featureIds entries require tileId and an ids array");
             }
             auto const tileId = parseRequestPartitionId(
-                restriction.at(restriction.contains("partition") ? "partition" : "tileId"),
-                result.layerId);
+                restriction.at(restriction.contains("partition") ? "partition" : "tileId"));
             if (!requested.contains(tileId)) {
                 throw std::runtime_error(
                     "featureIds tileId values must be contained in tileIds");
@@ -618,7 +599,7 @@ void parseRequestBase(
                         "roots canonical featureId must not be empty");
                 }
                 result.exactRoots.push_back(FeatureLayerFilterRoot{
-                    parseRequestPartitionId(*tile, result.layerId),
+                    parseRequestPartitionId(*tile),
                     {},
                     {},
                     rootIndex,
@@ -676,7 +657,7 @@ void parseRequestBase(
                 }
             }
             result.exactRoots.push_back(FeatureLayerFilterRoot{
-                parseRequestPartitionId(*tile, result.layerId),
+                parseRequestPartitionId(*tile),
                 requireString(root, "typeId"),
                 std::move(idParts),
                 rootIndex,

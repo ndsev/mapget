@@ -208,6 +208,7 @@ int main(int argc, char** argv)
                     }
                 ]
             },
+            "Registry": { "type": "SourceData", "serviceMetadata": true },
             "SourceData-WayLayer": {
                 "type": "SourceData"
             }

@@ -1288,6 +1288,28 @@ Native clients receive snapshots with `onFeatureSnapshot` and manifests with
 Python clients can call `Client.incoming_relations(map_id, layer_id, partition, feature_id)`.
 The result exposes `target()`, `incoming()` and `collection()`.
 
+### Sharing coverage across layers
+
+A datasource can publish one `coverageDomains` array in its metadata. Each layer's
+integer `coverageDomain` references a row in that same array. The row carries the
+usual `coverage`, `coverageComplete`, `spatialExtent` and/or `coverageByLevel`
+fields. Identical immutable domains can serve feature and SourceData layers. The
+ordinary layer-level `coverage` remains a conservative overview for older clients.
+A missing or invalid domain reference makes that overview a hint only. A
+layer-level `coverageComplete: false` can downgrade a shared domain to hints.
+
+Inside the table, a rectangle with no mask is solid. `filledBits` encodes one
+row-major bit per grid cell (south row first, west to east), least-significant
+bit first in each byte, as two hexadecimal digits per byte. Unused high bits of
+the last byte are zero. For example, `8101` covers cells 0, 7 and 8 of a
+nine-cell row. Inline legacy ranges still use `filled` boolean arrays.
+
+An absent `zoomLevels` means unspecified. An explicit `zoomLevels: []` with
+`zoomLevelsKnown: true` means no supported levels; an older unmarked empty
+list remains unspecified. Nonempty lists are exhaustive unless
+`zoomLevelsKnown: false` marks them as partial. These are planning hints;
+the explicit request boundary is described below.
+
 ## Filter output coverage
 
 Set `"limitToSpatialExtent": true` on a `POST /filter` envelope to skip explicit

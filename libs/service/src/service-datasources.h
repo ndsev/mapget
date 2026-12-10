@@ -31,11 +31,13 @@ struct RegisteredDataSource
     /** Capacity-based size of the canonical detached metadata snapshot. */
     simfil::MemoryUsage metadataMemory;
 
-    /** Compiled coverage belongs to this exact immutable catalog generation. */
-    std::map<std::string, CoverageQuery> coverage;
+    struct CoverageCache;
+    std::shared_ptr<CoverageCache> coverage;
 
-    /** Rebuild only when creating/replacing a detached catalog snapshot. */
+    /** Install an empty lazy cache for this catalog generation. */
     void prepareCoverage();
+    /** Count already prepared geometry without retaining it or starting a validation. */
+    size_t preparedCoverageBytes(std::set<CoverageDomain const*>& counted) const;
     /** Test one explicitly requested REST output against published coverage. */
     [[nodiscard]] bool permits(std::string const& layerId, PartitionId partition) const;
 

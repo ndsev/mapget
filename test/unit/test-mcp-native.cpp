@@ -2218,3 +2218,42 @@ TEST_CASE("Native extraction does not charge service-owned metadata per checkpoi
     CHECK(next["items"][0]["featureId"] == "Road.2");
     CHECK(next["complete"] == true);
 }
+
+TEST_CASE(
+    "Raw coverage reports completeness for the selected domain and actual response",
+    "[mcp-native][Coverage]")
+{
+    auto source = std::make_shared<NativeSource>();
+    auto domain = std::make_shared<CoverageDomain>();
+    auto a = TileId::fromTileXY(10, 10, 9), b = TileId::fromTileXY(12, 10, 9);
+    domain->coverage_ = {{a, a, {}}};
+    domain->coverageByLevel_ =
+        std::map<int, LevelCoverage>{{13, {{{a, a, {}}, {b, b, {}}}, true}}, {15, {{}, true}}};
+    source->metadata.layers_.at("Road")->coverageDomain_ = domain;
+    NativeFixture fixture(false, source);
+    auto result = [&](int level, int limit)
+    {
+        return fixture
+            .call(
+                "mapget_get_coverage",
+                {{"mapId", "Native"},
+                 {"layerId", "Road"},
+                 {"format", "raw"},
+                 {"level", level},
+                 {"limit", limit}})
+            .at("result");
+    };
+    auto limited = result(13, 1);
+    CHECK(limited.at("complete") == false);
+    auto geometry = limited.at("items").at(0);
+    CHECK(geometry.at("coverageComplete") == true);
+    CHECK(geometry.at("geometryComplete") == false);
+    REQUIRE(geometry.at("ranges").size() == 1);
+    auto full = result(13, 2).at("items").at(0);
+    CHECK(full.at("geometryComplete") == true);
+    REQUIRE(full.at("ranges").size() == 2);
+    CHECK(full.at("ranges").back().at("min") == b.value());
+    CHECK(result(15, 1).at("items").at(0).at("geometryComplete") == true);
+    CHECK(result(12, 1).at("items").at(0).at("geometryComplete") == false);
+    CHECK(source->fills == 0);
+}

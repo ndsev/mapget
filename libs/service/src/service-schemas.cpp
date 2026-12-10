@@ -29,7 +29,7 @@ void DataSourceRegistry::compose(std::vector<RegisteredDataSource::Ptr>& sources
         replacement->info = replacement->nativeInfo;
         if (replacement->addOns.empty()) {
             replacement->prepareCoverage();
-            replacement->metadataMemory = replacement->info->memoryUsage().total();
+            replacement->metadataMemory = replacement->info->memoryUsage(false).total();
             source = std::move(replacement);
             continue;
         }
@@ -118,9 +118,9 @@ void DataSourceRegistry::compose(std::vector<RegisteredDataSource::Ptr>& sources
             replacement->info = std::make_shared<DataSourceInfo const>(std::move(metadata));
         }
         replacement->prepareCoverage();
-        replacement->metadataMemory = replacement->info->memoryUsage().total();
+        replacement->metadataMemory = replacement->info->memoryUsage(false).total();
         if (replacement->info != replacement->nativeInfo)
-            replacement->metadataMemory += replacement->nativeInfo->memoryUsage().total();
+            replacement->metadataMemory += replacement->nativeInfo->memoryUsage(false).total();
         source = std::move(replacement);
     }
 }
