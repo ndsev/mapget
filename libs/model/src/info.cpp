@@ -18,6 +18,17 @@
 namespace mapget
 {
 
+namespace
+{
+std::optional<std::string> importedCaption(nlohmann::json const& metadata, char const* key)
+{
+    auto field = metadata.find(key);
+    return field != metadata.end() && field->is_string() ?
+        normalizedDisplayLabel(field->get_ref<std::string const&>()) :
+        std::nullopt;
+}
+}  // namespace
+
 MapFormat MapFormat::fromJson(nlohmann::json const& json)
 {
     if (!json.is_object())
@@ -456,7 +467,7 @@ LayerInfo::fromJsonMetadata(nlohmann::json const& j, std::string const& layerId)
 
         auto result = std::make_shared<LayerInfo>();
         result->layerId_ = j.value("layerId", layerId);
-        result->layerLabel_ = normalizedDisplayLabel(j.value("layerLabel", nlohmann::json{}));
+        result->layerLabel_ = importedCaption(j, "layerLabel");
         result->type_ = type;
         auto kind = j.value("partitionKind", std::string("tile"));
         if (kind != "tile" && kind != "object")
@@ -638,7 +649,7 @@ DataSourceInfo DataSourceInfo::fromJson(const nlohmann::json& j, SchemaResolveFu
         DataSourceInfo result;
         result.stringPoolId_ = std::move(stringPoolId);
         result.mapId_ = j.at("mapId").get<std::string>();
-        result.mapLabel_ = normalizedDisplayLabel(j.value("mapLabel", nlohmann::json{}));
+        result.mapLabel_ = importedCaption(j, "mapLabel");
         result.layers_ = std::move(layers);
         result.maxParallelJobs_ = j.value("maxParallelJobs", 8);
         result.isAddOn_ = j.value("addOn", false);

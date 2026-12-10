@@ -203,14 +203,14 @@ public:
         // Nothing to do.
     }
 
-    /** Configure presentation rules before registering this datasource. */
-    void setDisplayLabels(DisplayLabelRules rules);
+    /** Set literal source captions before registering this datasource. */
+    void setDisplayLabels(DataSourceLabels labels);
 
-    /** Rules apply to this source, including its composed add-on layers. */
-    [[nodiscard]] DisplayLabelRules const& displayLabels() const;
+    /** Source captions also apply to layers contributed by add-ons. */
+    [[nodiscard]] DataSourceLabels const& displayLabels() const;
 
 protected:
-    DisplayLabelRules displayLabels_;
+    DataSourceLabels displayLabels_;
     /** Last dictionary ID persisted by the cache, used for differential remote updates. */
     static StringId
     cachedStringPoolOffset(std::string const& stringPoolId, Cache::Ptr const& cache);

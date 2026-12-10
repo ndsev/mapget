@@ -1479,20 +1479,25 @@ TEST_CASE("Common labels validate and reach the ready catalog without renaming I
 {
     ConfigReloadTest test;
     auto& configs = DataSourceConfigService::get();
-    CHECK_THROWS(configs.validateDataSourceConfig(YAML::Load(R"(
-sources:
-  - type: Reload
-    mapId: Test
-    labels: [{layerId: '*', layerLabel: 'A'}, {layerId: '**', layerLabel: 'B'}]
-)")));
+    for (auto field :
+         {"labels: []",
+          "mapLabel: null",
+          "mapLabel: '  '",
+          "layer-labels: []",
+          "layer-labels: {Features: null}",
+          "layer-labels: {Features: ' '}",
+          "layer-labels: {Features: X, Features: Y}"})
+    {
+        CAPTURE(field);
+        CHECK_THROWS(configs.validateDataSourceConfig(
+            YAML::Load(std::string("sources:\n  - type: Reload\n    mapId: Test\n    ") + field)));
+    }
     test.load(R"(
 sources:
   - type: Reload
     mapId: Test
-    labels:
-      - mapLabel: 'false'
-      - layerId: '*'
-        layerLabel: '123'
+    mapLabel: 'false'
+    layer-labels: {Features: '0123'}
 )");
     waitForCondition([&] {
         auto snapshot = test.service->sourceCatalog();
@@ -1505,6 +1510,45 @@ sources:
     REQUIRE_FALSE(info->layers_.empty());
     for (auto const& [id, layer] : info->layers_) {
         CHECK(layer->layerId_ == id);
-        CHECK(layer->layerLabel_ == "123");
+        CHECK(layer->layerLabel_ == "0123");
     }
+}
+
+TEST_CASE(
+    "Editable source captions preserve text alongside credential masks",
+    "[DataSourceConfig][labels]")
+{
+    auto input = YAML::Load(R"(
+- type: Local
+  password: fixture-secret
+  mapLabel: 'false'
+  layer-labels: {Road: '0123', password: 'null', token: 'MASKED:literal'}
+)");
+    std::unordered_map<std::string, std::string> secrets;
+    auto model = configSectionToJson("sources", input, true, &secrets);
+    CHECK(model[0]["mapLabel"] == "false");
+    CHECK(model[0]["layer-labels"]["Road"] == "0123");
+    CHECK(model[0]["layer-labels"]["password"] == "null");
+    CHECK(
+        configSectionToJson(
+            "sources",
+            YAML::Load(YAML::Dump(configSectionToYaml("sources", model, secrets))),
+            false)
+            .at(0)
+            .at("layer-labels")
+            .at("password") == "null");
+    REQUIRE(secrets.size() == 1);
+    auto mask = model[0]["password"].get<std::string>();
+    CHECK(mask.starts_with("MASKED:"));
+    model[0]["layer-labels"]["password"] = mask;
+    auto stored = YAML::Load(YAML::Dump(configSectionToYaml("sources", model, secrets)));
+    CHECK(stored[0]["password"].as<std::string>() == "fixture-secret");
+    CHECK(stored[0]["layer-labels"]["password"].as<std::string>() == mask);
+    std::unordered_map<std::string, std::string> reread;
+    CHECK(configSectionToJson("sources", stored, true, &reread) == model);
+    model[0]["password"] = "MASKED:unknown";
+    CHECK_THROWS(configSectionToYaml("sources", model, secrets));
+    model[0]["password"] = mask;
+    model[0]["mapLabel"] = false;
+    CHECK_THROWS(configSectionToYaml("sources", model, secrets));
 }

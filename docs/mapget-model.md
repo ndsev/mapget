@@ -140,8 +140,8 @@ When a tile is parsed from the binary stream, the reader calls a `LayerInfoResol
 captions, serialized as `mapLabel` and `layerLabel`. Missing or blank imported
 labels fall back to technical IDs. They survive metadata copies and service
 snapshots without changing schemas, dictionary identities or binary tile layout.
-`DisplayLabelRules` owns source-scoped rule validation and matching; the same
-model helper is exposed by erdblick's WASM binding for personal preferences.
+The service resolves literal source overrides and add-on captions when it
+publishes the catalog. Clients read the resulting captions alongside the stable IDs.
 See [display-label configuration](mapget-config.md#map-and-layer-display-labels).
 
 ### Worked Example: A Road Datasource

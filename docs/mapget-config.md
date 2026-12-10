@@ -756,43 +756,30 @@ Datasource editor visibility is controlled by `allow-post-config` and `no-get-co
 
 ## Map and layer display labels
 
-Each datasource accepts an optional `labels` array. Labels change presentation metadata;
-`mapId`, `layerId`, slash-based map groups, schema IDs and tile keys remain unchanged.
+Give a datasource a literal map caption with `mapLabel`. To caption its layers,
+map their exact, case-sensitive technical IDs to text under `layer-labels`:
 
 ```yaml
 sources:
   - type: GeoJsonFolder
     folder: ./validation-results
     mapId: Results/SMap/2026-09-24
-    labels:
-      - mapId: 'Results/SMap/*'
-        mapLabel: September validation
-      - layerId: '05.12.06.*'
-        layerLabel: Connectivity checks
-      - layerId: '05.12.06.37'
-        layerLabel: Road connectivity
+    mapLabel: September validation
+    layer-labels:
+      Road: Road Network
+      '05.12.06.37': Road connectivity
 ```
 
-A map rule contains `mapLabel` and an optional `mapId` selector. A layer rule
-contains `layerId`, `layerLabel` and an optional `mapId` selector. Rules apply only
-to the containing datasource, including layers supplied by its addons. Matching
-uses the full ID, is case-sensitive, and supports `*` for zero or more characters,
-including `/`. Escape a literal asterisk as `\*` and a backslash as `\\` in a
-single-quoted YAML selector. Other glob syntax and regular expressions are not
-supported. Labels are literal plain text, without capture substitutions.
+The ready source catalog publishes the resolved `mapLabel` and each layer's
+`layerLabel`. Use `mapId` and `layerId` for requests, relations, grouping and
+saved state. Changing a caption does not change schema or tile identity.
 
-An entirely exact target takes precedence over a target containing any wildcard;
-otherwise the last matching rule wins. Duplicate target patterns are rejected,
-including equivalent repeated stars. Rules require nonblank labels; at most 512
-rules and 4096 UTF-8 bytes per selector or label are accepted. Numeric-looking
-YAML labels and selectors remain text. Configured labels override producer
-metadata; erdblick's personal label preferences can override them for one browser.
-Removing a mapping restores the next available label or the original ID.
-Changing these YAML rules follows normal datasource configuration reload and can
-reconstruct the source. Editing browser preferences only updates presentation.
+Omit a setting to inherit the producer's caption. Each configured caption must
+be nonblank text (up to 4096 UTF-8 bytes); a source may name up to 512 layers.
+An empty mapping is valid. The configuration editor preserves numeric-looking
+and boolean-looking captions as text. Captions are trimmed for display.
 
-The ready source catalog exposes optional `mapLabel` and per-layer `layerLabel`.
-The primary source owns its map and predeclared layer captions. A new addon-only
-layer inherits a unique contributed label; conflicting labels are omitted with a
-warning, independently of registration order. Primary datasource rules can supply
-an explicit label for that composed layer.
+The primary datasource owns its map and existing layer captions. A layer added
+only by add-ons inherits a caption when the contributors that supplied one agree
+after trimming. A conflict falls back to the technical ID and produces a warning.
+A primary source can explicitly caption that composed layer using its exact ID.

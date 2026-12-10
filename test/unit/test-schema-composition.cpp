@@ -632,6 +632,8 @@ TEST_CASE(
 TEST_CASE("Add-on label conflicts are independent of registration order", "[schema2][composition][labels]")
 {
     auto reverse = GENERATE(false, true);
+    auto agree = GENERATE(false, true);
+    auto override = GENERATE(false, true);
     Service service(std::make_shared<MemCache>(8), false);
     auto base = std::make_shared<CompositionSource>();
     base->metadata.mapLabel_ = "Primary map";
@@ -641,8 +643,11 @@ TEST_CASE("Add-on label conflicts are independent of registration order", "[sche
     b->metadata.stringPoolId_ = "AnotherAddon";
     a->metadata.mapLabel_ = "Ignored map";
     a->metadata.layers_.at("Things")->layerLabel_ = "Ignored layer";
-    a->metadata.layers_.at("Extra")->layerLabel_ = "Alpha";
-    b->metadata.layers_.at("Extra")->layerLabel_ = "Beta";
+    a->metadata.layers_.at("Extra")->layerLabel_ = " Alpha ";
+    b->metadata.layers_.at("Extra")->layerLabel_ = agree ? "Alpha" : "Beta";
+    if (override)
+        base->setDisplayLabels(
+            DataSourceLabels::fromJson({{"layer-labels", {{"Extra", "Configured"}}}}));
     service.add(base);
     service.add(reverse ? b : a);
     service.add(reverse ? a : b);
@@ -651,5 +656,8 @@ TEST_CASE("Add-on label conflicts are independent of registration order", "[sche
     REQUIRE(primary != infos.end());
     CHECK(primary->mapLabel_ == "Primary map");
     CHECK(primary->layers_.at("Things")->layerLabel_ == "Primary layer");
-    CHECK_FALSE(primary->layers_.at("Extra")->layerLabel_);
+    auto expected = override ? std::optional<std::string>{"Configured"} :
+        agree                ? std::optional<std::string>{"Alpha"} :
+                               std::nullopt;
+    CHECK(primary->layers_.at("Extra")->layerLabel_ == expected);
 }

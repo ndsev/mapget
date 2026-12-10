@@ -87,8 +87,10 @@ void DataSourceRegistry::compose(std::vector<RegisteredDataSource::Ptr>& sources
             if (labels.size() == 1) label = *labels.begin();
             else {
                 label.reset();
-                log().warn("Conflicting add-on labels for '{}/{}'; using the layer ID.",
-                           metadata.mapId_, name);
+                log().warn(
+                    "Add-ons supplied conflicting captions for '{}/{}'; ignoring their captions.",
+                    metadata.mapId_,
+                    name);
             }
         }
         source->dataSource->displayLabels().apply(metadata);

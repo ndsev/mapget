@@ -11,12 +11,12 @@
 namespace mapget
 {
 
-void DataSource::setDisplayLabels(DisplayLabelRules rules)
+void DataSource::setDisplayLabels(DataSourceLabels labels)
 {
-    displayLabels_ = std::move(rules);
+    displayLabels_ = std::move(labels);
 }
 
-DisplayLabelRules const& DataSource::displayLabels() const
+DataSourceLabels const& DataSource::displayLabels() const
 {
     return displayLabels_;
 }
