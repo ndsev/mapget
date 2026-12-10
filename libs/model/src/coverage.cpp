@@ -77,7 +77,94 @@ CoverageBounds CoverageQuery::tileBounds(TileId tile)
         ne.first, tile.level() ? ne.second : 90};
 }
 
+namespace detail
+{
+struct PreparedCoverage
+{
+    using Relation = CoverageQuery::Relation;
+    struct Region
+    {
+        std::vector<CoverageBounds> rectangles_;
+        ndsmath::PlanarRing exterior_;
+        std::vector<ndsmath::PlanarRing> holes_;
+        bool geographic_ = false;
+        std::optional<int> dataLevel_;
+    };
+    struct Item
+    {
+        size_t region_, rectangle_;
+    };
+    struct Node
+    {
+        CoverageBounds bounds_;
+        size_t first_, end_, right_ = 0;
+    };
+    // Index occupied bounds, not all cells at the requested display resolution.
+    struct Index
+    {
+        std::vector<Item> items_;
+        std::vector<Node> nodes_;
+    };
+    std::vector<Region> regions_;
+    std::map<int, Index> indices_;  // -1 is the unscoped geometry
+    size_t retainedBytes_ = 0;
+    bool valid_ = true;
+    bool complete_ = false;
+    bool hasBounds_ = false;
+    struct LevelState
+    {
+        bool valid;
+        bool complete;
+    };
+    std::optional<std::map<int, LevelState>> completeByLevel_;
+    mutable std::once_flag overlapOnce_;
+    mutable std::optional<std::pair<size_t, size_t>> overlap_;
+
+    PreparedCoverage(CoverageGeometry const& raw, std::string_view layerId);
+    bool appendGrid(std::vector<Coverage> const& grid, std::optional<int> level);
+    void index();
+    void build(Index& index, size_t first, size_t end);
+    [[nodiscard]] CoverageBounds const& box(Item item) const
+    {
+        return regions_[item.region_].rectangles_[item.rectangle_];
+    }
+    [[nodiscard]] size_t bytes() const;
+    [[nodiscard]] std::optional<std::pair<size_t, size_t>> findOverlap() const;
+    template <class Visitor>
+    void visit(
+        CoverageBounds area,
+        std::optional<int> level,
+        std::optional<size_t> selected,
+        Visitor visitor) const;
+};
+}  // namespace detail
+
+CoverageGeometry const& LayerInfo::coverageGeometry() const
+{
+    return coverageDomain_ ? static_cast<CoverageGeometry const&>(*coverageDomain_) : *this;
+}
+
 CoverageQuery::CoverageQuery(LayerInfo const& layer)
+    : hintsOnly_(
+          layer.serviceMetadata_ || (layer.coverageDomain_ && layer.coverageComplete_ == false))
+{
+    if (auto const& domain = layer.coverageDomain_) {
+        std::call_once(
+            domain->prepareOnce_,
+            [&]
+            {
+                domain->prepared_ =
+                    std::make_shared<detail::PreparedCoverage>(*domain, layer.layerId_);
+                domain->preparedBytes_
+                    .store(domain->prepared_->retainedBytes_, std::memory_order_relaxed);
+            });
+        geometry_ = domain->prepared_;
+    }
+    else
+        geometry_ = std::make_shared<detail::PreparedCoverage>(layer, layer.layerId_);
+}
+
+detail::PreparedCoverage::PreparedCoverage(CoverageGeometry const& layer, std::string_view layerId)
 {
     if (layer.coverageByLevel_) {
         completeByLevel_.emplace();
@@ -87,22 +174,13 @@ CoverageQuery::CoverageQuery(LayerInfo const& layer)
                 valid_ = false;
                 continue;
             }
-            LayerInfo scoped;
-            scoped.layerId_ = layer.layerId_;
-            scoped.coverage_ = domain.coverage_;
-            scoped.coverageComplete_ = domain.complete_;
-            scoped.serviceMetadata_ = layer.serviceMetadata_;
-            CoverageQuery query(scoped);
-            completeByLevel_->emplace(level, query.complete());
-            complete_ &= query.complete();
-            valid_ &= query.valid();
-            hasBounds_ |= query.hasBounds();
-            for (auto& region : query.regions_) {
-                region.dataLevel_ = level;
-                regions_.push_back(std::move(region));
-            }
+            const bool valid = appendGrid(domain.coverage_, level);
+            completeByLevel_->emplace(level, LevelState{valid, domain.complete_ && valid});
+            valid_ &= valid;
+            complete_ &= domain.complete_;
         }
         complete_ &= valid_;
+        index();
         return;
     }
     if (layer.spatialExtent_) {
@@ -134,103 +212,291 @@ CoverageQuery::CoverageQuery(LayerInfo const& layer)
             catch (std::exception const& error) {
                 valid_ = false;
                 region = {};
-                log().warn("Incomplete spatial coverage for {}: {}", layer.layerId_, error.what());
+                log().warn("Incomplete spatial coverage for {}: {}", layerId, error.what());
             }
             regions_.push_back(std::move(region));
         }
     }
-    else {
-        for (auto const& coverage : layer.coverage_) {
-            Region region;
-            auto const a = coverage.min_, b = coverage.max_;
-            if (!a.isValid() || !b.isValid() || a.level() != b.level() || a.x() > b.x() || a.y() > b.y()) {
-                valid_ = false;
-                regions_.push_back(std::move(region));
-                continue;
-            }
-            auto width = uint64_t{b.x()} - a.x() + 1, height = uint64_t{b.y()} - a.y() + 1;
-            if (!coverage.filled_.empty() && coverage.filled_.size() != width * height) {
-                valid_ = false;
-                regions_.push_back(std::move(region));
-                continue;
-            }
-            if (coverage.filled_.empty())
-                appendGridRectangle(region.rectangles_, a.x(), a.y(), b.x(), b.y(), a.level());
-            else {
-                // Cost is proportional to the supplied mask, never to its fine-level descendants.
-                std::map<std::pair<uint32_t, uint32_t>, std::pair<uint32_t, uint32_t>> active;
-                for (uint32_t y = a.y(); y <= b.y() + 1; ++y) {
-                    std::set<std::pair<uint32_t, uint32_t>> row;
-                    if (y <= b.y()) {
-                        for (uint32_t x = a.x(); x <= b.x();) {
-                            if (!coverage.filled_[(y - a.y()) * width + x - a.x()]) { ++x; continue; }
-                            auto first = x++;
-                            while (x <= b.x() && coverage.filled_[(y - a.y()) * width + x - a.x()]) ++x;
-                            row.emplace(first, x - 1);
+    else
+        valid_ = appendGrid(layer.coverage_, {});
+    complete_ = valid_ && layer.coverageComplete_.value_or(false);
+    index();
+}
+
+bool detail::PreparedCoverage::appendGrid(
+    std::vector<Coverage> const& grid,
+    std::optional<int> level)
+{
+    bool valid = true;
+    for (auto const& coverage : grid) {
+        Region region;
+        region.dataLevel_ = level;
+        auto const a = coverage.min_, b = coverage.max_;
+        if (!a.isValid() || !b.isValid() || a.level() != b.level() || a.x() > b.x() ||
+            a.y() > b.y())
+        {
+            valid = false;
+            regions_.push_back(std::move(region));
+            continue;
+        }
+        auto width = uint64_t{b.x()} - a.x() + 1, height = uint64_t{b.y()} - a.y() + 1;
+        if (!coverage.filled_.empty() && coverage.filled_.size() != width * height) {
+            valid = false;
+            regions_.push_back(std::move(region));
+            continue;
+        }
+        if (coverage.filled_.empty())
+            appendGridRectangle(region.rectangles_, a.x(), a.y(), b.x(), b.y(), a.level());
+        else {
+            // Cost is proportional to the supplied mask, never to its fine-level descendants.
+            std::map<std::pair<uint32_t, uint32_t>, std::pair<uint32_t, uint32_t>> active;
+            for (uint32_t y = a.y(); y <= b.y() + 1; ++y) {
+                std::set<std::pair<uint32_t, uint32_t>> row;
+                if (y <= b.y()) {
+                    for (uint32_t x = a.x(); x <= b.x();) {
+                        if (!coverage.filled_[(y - a.y()) * width + x - a.x()]) {
+                            ++x;
+                            continue;
                         }
-                    }
-                    for (auto it = active.begin(); it != active.end();) {
-                        if (row.contains(it->first)) { ++it; continue; }
-                        appendGridRectangle(region.rectangles_, it->first.first, it->second.first,
-                            it->first.second, it->second.second, a.level());
-                        it = active.erase(it);
-                    }
-                    for (auto run : row) {
-                        auto [it, inserted] = active.try_emplace(run, y, y);
-                        if (!inserted) it->second.second = y;
+                        auto first = x++;
+                        while (x <= b.x() && coverage.filled_[(y - a.y()) * width + x - a.x()])
+                            ++x;
+                        row.emplace(first, x - 1);
                     }
                 }
+                for (auto it = active.begin(); it != active.end();) {
+                    if (row.contains(it->first)) {
+                        ++it;
+                        continue;
+                    }
+                    appendGridRectangle(
+                        region.rectangles_,
+                        it->first.first,
+                        it->second.first,
+                        it->first.second,
+                        it->second.second,
+                        a.level());
+                    it = active.erase(it);
+                }
+                for (auto run : row) {
+                    auto [it, inserted] = active.try_emplace(run, y, y);
+                    if (!inserted)
+                        it->second.second = y;
+                }
             }
-            regions_.push_back(std::move(region));
         }
+        regions_.push_back(std::move(region));
     }
-    complete_ = valid_ && layer.coverageComplete_.value_or(false) && !layer.serviceMetadata_;
-    hasBounds_ = std::ranges::any_of(regions_, [](auto const& region) {
-        return !region.rectangles_.empty();
-    });
+    return valid;
+}
+
+namespace
+{
+bool disjoint(CoverageBounds a, CoverageBounds b, bool closed)
+{
+    return closed ?
+        a.east_ < b.west_ || a.west_ > b.east_ || a.north_ < b.south_ || a.south_ > b.north_ :
+        a.east_ <= b.west_ || a.west_ >= b.east_ || a.north_ <= b.south_ || a.south_ >= b.north_;
+}
+
+CoverageBounds envelope(CoverageBounds a, CoverageBounds b)
+{
+    return {
+        std::min(a.west_, b.west_),
+        std::min(a.south_, b.south_),
+        std::max(a.east_, b.east_),
+        std::max(a.north_, b.north_)};
+}
+}  // namespace
+
+void detail::PreparedCoverage::index()
+{
+    for (size_t r = 0; r < regions_.size(); ++r) {
+        auto const& region = regions_[r];
+        if (region.rectangles_.empty())
+            continue;
+        auto& items = indices_[region.dataLevel_.value_or(-1)].items_;
+        for (size_t i = 0; i < region.rectangles_.size(); ++i)
+            items.push_back({r, i});
+    }
+    for (auto& [level, tree] : indices_)
+        build(tree, 0, tree.items_.size());
+    hasBounds_ = !indices_.empty();
+    retainedBytes_ = bytes();
+}
+
+void detail::PreparedCoverage::build(Index& tree, size_t first, size_t end)
+{
+    auto bounds = box(tree.items_[first]);
+    for (auto i = first + 1; i < end; ++i)
+        bounds = envelope(bounds, box(tree.items_[i]));
+    const auto node = tree.nodes_.size();
+    tree.nodes_.push_back({bounds, first, end});
+    if (end - first <= 8)
+        return;
+    auto middle = first + (end - first) / 2;
+    bool splitX = bounds.east_ - bounds.west_ >= bounds.north_ - bounds.south_;
+    auto center = [&, splitX](Item item)
+    {
+        auto const& b = box(item);
+        return splitX ? b.west_ + b.east_ : b.south_ + b.north_;
+    };
+    std::nth_element(
+        tree.items_.begin() + first,
+        tree.items_.begin() + middle,
+        tree.items_.begin() + end,
+        [&](Item a, Item b) { return center(a) < center(b); });
+    build(tree, first, middle);
+    tree.nodes_[node].right_ = tree.nodes_.size();
+    build(tree, middle, end);
+}
+
+template <class Visitor>
+void detail::PreparedCoverage::visit(
+    CoverageBounds area,
+    std::optional<int> level,
+    std::optional<size_t> selected,
+    Visitor visitor) const
+{
+    auto search = [&](Index const& tree)
+    {
+        for (double shift : {0., -360., 360.}) {
+            auto a = area;
+            a.west_ += shift;
+            a.east_ += shift;
+            auto descend = [&](auto const& self, size_t node) -> bool
+            {
+                auto const& n = tree.nodes_[node];
+                if (disjoint(a, n.bounds_, true))
+                    return true;
+                if (n.right_)
+                    return self(self, node + 1) && self(self, n.right_);
+                for (auto i = n.first_; i < n.end_; ++i) {
+                    const auto item = tree.items_[i];
+                    if (selected && *selected != item.region_)
+                        continue;
+                    auto const& region = regions_[item.region_];
+                    auto const& b = box(item);
+                    if (disjoint(a, b, region.geographic_))
+                        continue;
+                    auto hit = Relation::Boundary;
+                    if (!region.exterior_.empty())
+                        hit = ndsmath::classifyPolygonRectangle(
+                            region.exterior_,
+                            region.holes_,
+                            {a.west_, a.south_},
+                            {a.east_, a.north_});
+                    else if (
+                        a.west_ >= b.west_ && a.east_ <= b.east_ && a.south_ >= b.south_ &&
+                        a.north_ <= b.north_)
+                        hit = Relation::Inside;
+                    if (hit != Relation::Outside && !visitor(item.region_, hit))
+                        return false;
+                }
+                return true;
+            };
+            if (!descend(descend, 0))
+                return false;
+        }
+        return true;
+    };
+    if (level) {
+        if (auto i = indices_.find(-1); i != indices_.end() && !search(i->second))
+            return;
+        if (*level >= 0)
+            if (auto i = indices_.find(*level); i != indices_.end())
+                search(i->second);
+    }
+    else
+        for (auto const& [key, tree] : indices_)
+            if (!search(tree))
+                return;
+}
+
+size_t detail::PreparedCoverage::bytes() const
+{
+    size_t bytes = sizeof(*this) + regions_.capacity() * sizeof(Region);
+    for (auto const& region : regions_) {
+        bytes += region.rectangles_.capacity() * sizeof(CoverageBounds) +
+            region.exterior_.capacity() * sizeof(ndsmath::PlanarRing::value_type) +
+            region.holes_.capacity() * sizeof(ndsmath::PlanarRing);
+        for (auto const& hole : region.holes_)
+            bytes += hole.capacity() * sizeof(ndsmath::PlanarRing::value_type);
+    }
+    for (auto const& [level, tree] : indices_)
+        bytes += sizeof(Index) + 4 * sizeof(void*) + tree.items_.capacity() * sizeof(Item) +
+            tree.nodes_.capacity() * sizeof(Node);
+    if (completeByLevel_)
+        bytes += completeByLevel_->size() *
+            (sizeof(std::pair<const int, LevelState>) + 3 * sizeof(void*));
+    return bytes;
+}
+
+size_t CoverageQuery::retainedMemoryBytes() const
+{
+    return geometry_->retainedBytes_;
+}
+
+size_t CoverageDomain::preparedMemoryBytes() const
+{
+    return preparedBytes_.load(std::memory_order_relaxed);
+}
+
+bool CoverageQuery::valid(std::optional<int> level) const
+{
+    if (level && geometry_->completeByLevel_) {
+        auto i = geometry_->completeByLevel_->find(*level);
+        return i == geometry_->completeByLevel_->end() || i->second.valid;
+    }
+    return geometry_->valid_;
+}
+bool CoverageQuery::hasBounds() const
+{
+    return geometry_->hasBounds_;
+}
+size_t CoverageQuery::regionCount() const
+{
+    return geometry_->regions_.size();
 }
 
 bool CoverageQuery::complete(std::optional<int> level) const
 {
-    if (level && completeByLevel_) {
-        auto entry = completeByLevel_->find(*level);
-        return entry != completeByLevel_->end() && entry->second;
+    if (hintsOnly_)
+        return false;
+    if (level && geometry_->completeByLevel_) {
+        auto entry = geometry_->completeByLevel_->find(*level);
+        return entry != geometry_->completeByLevel_->end() && entry->second.complete;
     }
-    return complete_;
+    return geometry_->complete_;
 }
 
 CoverageQuery::Relation CoverageQuery::classify(CoverageBounds area, std::optional<size_t> selected,
     std::optional<int> level) const
 {
+    if (area.east_ < area.west_)
+        area.east_ += 360.;
     auto result = Relation::Outside;
-    auto begin = selected.value_or(0), end = selected ? begin + 1 : regions_.size();
-    for (auto i = begin; i < std::min(end, regions_.size()); ++i) {
-        auto const& region = regions_[i];
-        if (level && region.dataLevel_ && region.dataLevel_ != level) continue;
-        for (auto const& b : region.rectangles_) {
-            for (double shift : {-360., 0., 360.}) {
-                auto a = area;
-                a.west_ += shift; a.east_ += shift;
-                auto outside = region.geographic_
-                    ? a.east_ < b.west_ || a.west_ > b.east_ || a.north_ < b.south_ || a.south_ > b.north_
-                    : a.east_ <= b.west_ || a.west_ >= b.east_ || a.north_ <= b.south_ || a.south_ >= b.north_;
-                if (outside) continue;
-                auto relation = Relation::Boundary;
-                if (!region.exterior_.empty())
-                    relation = ndsmath::classifyPolygonRectangle(region.exterior_, region.holes_,
-                        {a.west_, a.south_}, {a.east_, a.north_});
-                else if (a.west_ >= b.west_ && a.east_ <= b.east_ &&
-                    a.south_ >= b.south_ && a.north_ <= b.north_)
-                    relation = Relation::Inside;
-                if (relation == Relation::Inside) return relation;
-                if (relation == Relation::Boundary) result = relation;
-            }
-        }
-    }
+    geometry_->visit(
+        area,
+        level,
+        selected,
+        [&](size_t, Relation hit)
+        {
+            result = hit;
+            return hit != Relation::Inside;
+        });
     return result;
 }
 
 std::optional<std::pair<size_t, size_t>> CoverageQuery::overlappingPolygons() const
+{
+    std::call_once(
+        geometry_->overlapOnce_,
+        [&] { geometry_->overlap_ = geometry_->findOverlap(); });
+    return geometry_->overlap_;
+}
+
+std::optional<std::pair<size_t, size_t>> detail::PreparedCoverage::findOverlap() const
 {
     if (!valid_) return {};
     for (size_t i = 0; i < regions_.size(); ++i) {
@@ -265,14 +531,23 @@ bool CoverageQuery::permits(TileId tile) const
 std::optional<size_t> CoverageQuery::regionForTile(TileId tile) const
 {
     if (!tile.isValid()) return {};
-    auto b = tileBounds(tile);
-    for (size_t i = 0; i < regions_.size(); ++i)
-        if (classify(b, i, tile.level()) != Relation::Outside) return i;
-    return {};
+    std::optional<size_t> first;
+    geometry_->visit(
+        tileBounds(tile),
+        tile.level(),
+        {},
+        [&](size_t region, Relation)
+        {
+            if (!first || region < *first)
+                first = region;
+            return *first != 0;
+        });
+    return first;
 }
 
 std::vector<CoverageBounds> CoverageQuery::bounds(std::optional<size_t> selected, std::optional<int> displayLevel) const
 {
+    auto const& regions_ = geometry_->regions_;
     std::vector<CoverageBounds> result;
     if (displayLevel && (*displayLevel < 0 || *displayLevel > 15)) return result;
     auto begin = selected.value_or(0), end = selected ? begin + 1 : regions_.size();

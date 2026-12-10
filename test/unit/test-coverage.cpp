@@ -1,6 +1,7 @@
 #include <catch2/catch_test_macros.hpp>
-#include "mapget/model/coverage.h"
+#include <future>
 #include <set>
+#include "mapget/model/coverage.h"
 
 using namespace mapget;
 
@@ -272,4 +273,119 @@ TEST_CASE("Malformed extent array arity fails open instead of truncating coordin
         auto layer=LayerInfo::fromJson(json);CHECK_FALSE(CoverageQuery(*layer).complete());
         CHECK(CoverageQuery(*layer).permits(TileId::fromWgs84(100,-40,13)));
     }
+}
+
+TEST_CASE(
+    "Shared domains round-trip compact masks, legacy outlines and level knowledge",
+    "[Coverage][DataSourceInfo]")
+{
+    using Json = nlohmann::json;
+    auto info = DataSourceInfo::fromJson(
+        Json::parse(R"({"mapId":"Grid","layers":{"A":{},"B":{},"C":{}}})"));
+    auto tile = [](unsigned x)
+    {
+        return TileId::fromTileXY(x, 2, 13);
+    };
+    auto domain = std::make_shared<CoverageDomain>();
+    Coverage stripe{tile(1), tile(9), {true, false, false, false, false, false, false, true, true}};
+    domain->coverage_ = {stripe};
+    domain->coverageByLevel_ =
+        std::map<int, LevelCoverage>{{13, {{stripe}, true}}, {15, {{}, false}}};
+    auto a = info.layers_.at("A"), b = info.layers_.at("B"), c = info.layers_.at("C");
+    for (auto layer : {a, b}) {
+        layer->coverageDomain_ = domain;
+        layer->coverage_ = {{tile(1), tile(9), {}}};  // old-client overview
+    }
+    a->zoomLevels_ = {13, 15};
+    a->zoomLevelsKnown_ = true;
+    b->zoomLevelsKnown_ = true;
+    b->coverageComplete_ = false;
+    auto wire = info.toJson();
+    REQUIRE(wire["coverageDomains"].size() == 1);
+    auto const& row = wire["coverageDomains"][0];
+    CHECK(row["coverage"][0]["filledBits"] == "8101");
+    CHECK_FALSE(row["coverage"][0].contains("filled"));
+    for (auto name : {"A", "B"}) {
+        CHECK(wire["layers"][name]["coverageDomain"] == 0);
+        CHECK(wire["layers"][name]["coverage"][0]["filled"].empty());
+        CHECK_FALSE(wire["layers"][name].contains("coverageByLevel"));
+    }
+    CHECK_FALSE(wire["layers"]["C"].contains("zoomLevels"));
+    CHECK(wire["layers"]["B"]["zoomLevelsKnown"] == true);
+    auto read = DataSourceInfo::fromJson(wire);
+    auto ra = read.getLayer("A"), rb = read.getLayer("B");
+    REQUIRE(ra->coverageDomain_);
+    CHECK(ra->coverageDomain_ == rb->coverageDomain_);
+    CHECK(rb->zoomLevelsKnown_);
+    CHECK_FALSE(read.getLayer("C")->zoomLevelsKnown_);
+    CHECK(ra->coverageDomain_->preparedMemoryBytes() == 0);
+    std::array<std::future<bool>, 4> readers;
+    for (auto& f : readers)
+        f = std::async(std::launch::async, [&] { return CoverageQuery(*ra).permits(tile(2)); });
+    for (auto& f : readers)
+        CHECK_FALSE(f.get());
+    CoverageQuery exact(*ra);
+    CHECK(exact.complete(13));
+    CHECK_FALSE(exact.complete(15));
+    CHECK(exact.permits(tile(8)));
+    CHECK(CoverageQuery(*rb).permits(tile(2)));  // per-layer downgrade keeps its shape
+    CHECK(exact.regionForTile(tile(8)) == CoverageQuery(*rb).regionForTile(tile(8)));
+    CHECK(
+        read.memoryUsage().components.at("prepared-coverage").allocatedBytes ==
+        exact.retainedMemoryBytes());
+    CHECK(read.toJson() == wire);
+    auto bad = wire;
+    bad["coverageDomains"][0]["coverageByLevel"]["13"]["coverage"][0]["filledBits"] = "81ff";
+    auto malformed = DataSourceInfo::fromJson(bad);
+    CHECK(CoverageQuery(*malformed.getLayer("A")).permits(tile(2)));
+    bad = wire;
+    bad["layers"]["A"]["coverageDomain"] = 27;
+    bad["layers"]["A"]["coverageComplete"] = true;
+    CHECK(CoverageQuery(*DataSourceInfo::fromJson(bad).getLayer("A")).permits(tile(400)));
+    CHECK_FALSE(LayerInfo::fromJson(Json::parse(R"({"zoomLevels":[]})"), "A")->zoomLevelsKnown_);
+    CHECK(LayerInfo::fromJson(Json::parse(R"({"zoomLevels":[13]})"), "A")->zoomLevelsKnown_);
+    c->zoomLevels_ = {13};  // partial knowledge must not become an exhaustive list in transit
+    CHECK_FALSE(DataSourceInfo::fromJson(info.toJson()).getLayer("C")->zoomLevelsKnown_);
+}
+
+TEST_CASE(
+    "Fragmented grid index agrees with source-order membership on both sides of the world",
+    "[Coverage][spatial-index]")
+{
+    auto domain = std::make_shared<CoverageDomain>();
+    domain->coverageByLevel_.emplace();
+    auto& fine = (*domain->coverageByLevel_)[13];
+    fine.complete_ = true;
+    std::map<int32_t, size_t> first;
+    for (unsigned i = 0; i < 1800; ++i) {
+        const auto x = (i % 2 ? 11000u : 10u) + i % 29, y = 500 + i % 41;
+        auto at = [y](unsigned col)
+        {
+            return TileId::fromTileXY(col, y, 13);
+        };
+        first.try_emplace(at(x).value(), fine.coverage_.size());
+        first.try_emplace(at(x + 2).value(), fine.coverage_.size());
+        fine.coverage_.push_back({at(x), at(x + 2), {true, false, true}});
+    }
+    auto coarse = TileId::fromTileXY(2, 2, 5);
+    (*domain->coverageByLevel_)[15] = {{{coarse, coarse, {}}}, false};
+    LayerInfo layer;
+    layer.coverageDomain_ = domain;
+    CoverageQuery query(layer);
+    for (unsigned origin : {10, 11000, 5000}) {
+        for (unsigned x = origin; x < origin + 35; ++x) {
+            for (unsigned y = 498; y < 545; ++y) {
+                auto tile = TileId::fromTileXY(x, y, 13);
+                auto found = first.find(tile.value());
+                CAPTURE(x, y);
+                REQUIRE(query.permits(tile) == (found != first.end()));
+                REQUIRE(
+                    query.regionForTile(tile) ==
+                    (found == first.end() ? std::nullopt : std::optional{found->second}));
+            }
+        }
+    }
+    CHECK_FALSE(query.complete(15));
+    CHECK(query.permits(TileId::fromTileXY(20000, 100, 15)));
+    CHECK(query.permits(TileId{}));
 }

@@ -32,10 +32,12 @@ public:
     /** Validate and normalize all contributors; invalid metadata disables exclusion. */
     explicit CoverageQuery(LayerInfo const& layer);
     [[nodiscard]] bool complete(std::optional<int> level = {}) const;
-    [[nodiscard]] bool valid() const { return valid_; }
-    [[nodiscard]] size_t regionCount() const { return regions_.size(); }
+    [[nodiscard]] bool valid(std::optional<int> level = {}) const;
+    /** Capacity retained by the normalized shapes and their spatial index. */
+    [[nodiscard]] size_t retainedMemoryBytes() const;
+    [[nodiscard]] size_t regionCount() const;
     /** Usable geometry can survive incomplete coverage; empty regions do not provide bounds. */
-    [[nodiscard]] bool hasBounds() const { return hasBounds_; }
+    [[nodiscard]] bool hasBounds() const;
     /** First intersecting/touching polygon pair, including containment and dateline equivalence.
      * This is an optional producer check; overlaps remain valid for generic unions.
      * Bounding-box-only regions are not bounding polygons and are ignored.
@@ -62,19 +64,7 @@ public:
     [[nodiscard]] static std::pair<CoverageTileRange, CoverageTileRange> split(CoverageTileRange range);
 
 private:
-    /** One original region, retaining polygons separately from grid cells' half-open edges. */
-    struct Region
-    {
-        std::vector<CoverageBounds> rectangles_;
-        ndsmath::PlanarRing exterior_;
-        std::vector<ndsmath::PlanarRing> holes_;
-        bool geographic_ = false;
-        std::optional<int> dataLevel_;
-    };
-    std::vector<Region> regions_;
-    bool valid_ = true;
-    bool complete_ = false;
-    bool hasBounds_ = false;
-    std::optional<std::map<int, bool>> completeByLevel_;
+    std::shared_ptr<detail::PreparedCoverage const> geometry_;
+    bool hintsOnly_ = false;
 };
 }
