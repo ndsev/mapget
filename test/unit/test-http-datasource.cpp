@@ -1437,6 +1437,15 @@ TEST_CASE("HttpDataSource", "[HttpDataSource]")
     CHECK(
         dsClient.get("/tile?layer=SourceData-WayLayer&tileId=0").second->statusCode() ==
         drogon::k400BadRequest);
+    // A valid request whose supplier fails conversion is a server error, not a bad address.
+    auto failureTile = TileId::fromWgs84(3.2, -4.1, 7);
+    auto [status, error] = dsClient.get(
+        "/tile",
+        {},
+        {{"layer", "SourceData-WayLayer"}, {"tileId", std::to_string(failureTile.value())}});
+    REQUIRE(status == drogon::ReqResult::Ok);
+    REQUIRE(error);
+    CHECK(error->statusCode() == drogon::k500InternalServerError);
 
     // Fetch /tile SourceData
     {

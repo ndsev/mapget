@@ -261,7 +261,17 @@ void DataSourceServer::setup(drogon::HttpAppFramework& app)
                 }
 
                 auto layer = impl_->info_.getLayer(layerIdParam);
-                auto tileId = requestPartition(*req, *layer);
+                PartitionId tileId;
+                try {
+                    tileId = requestPartition(*req, *layer);
+                }
+                catch (std::invalid_argument const& error) {
+                    auto response = drogon::HttpResponse::newHttpResponse();
+                    response->setStatusCode(drogon::k400BadRequest);
+                    response->setBody(error.what());
+                    callback(response);
+                    return;
+                }
 
                 auto stringPoolOffsetParam = (simfil::StringId)0;
                 auto const& stringPoolOffsetStr = req->getParameter("stringPoolOffset");
@@ -325,12 +335,6 @@ void DataSourceServer::setup(drogon::HttpAppFramework& app)
                 }
 
                 callback(resp);
-            }
-            catch (std::invalid_argument const& error) {
-                auto response = drogon::HttpResponse::newHttpResponse();
-                response->setStatusCode(drogon::k400BadRequest);
-                response->setBody(error.what());
-                callback(response);
             }
             catch (std::exception const& e) {
                 auto resp = drogon::HttpResponse::newHttpResponse();

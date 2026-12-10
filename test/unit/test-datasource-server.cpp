@@ -250,7 +250,12 @@ int main(int argc, char** argv)
                     });
             }
         });
-    ds.onTileSourceDataRequest([&](const auto&) {});
+    ds.onTileSourceDataRequest(
+        [](auto const& tile)
+        {
+            if (tile->tileId() == TileId::fromWgs84(3.2, -4.1, 7))
+                throw std::invalid_argument("Invalid data during provider conversion.");
+        });
     ds.onLocateRequest(
         [&](LocateRequest const& request) ->
             std::vector<LocateCandidate>
