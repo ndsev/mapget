@@ -412,6 +412,10 @@ public:
 
     /** Optional exact relation roots grouped by their requested origin tile. */
     std::vector<FeatureLayerFilterRoot> exactRoots_;
+    /** Explicit output partitions omitted by extent-limited REST filters. */
+    std::vector<PartitionId> excludedPartitionIds_;
+    std::atomic_bool spatialExtentRestricted_{false};
+    [[nodiscard]] nlohmann::json terminalStatus(std::string state) const;
 
     /**
      * Receive each emitted subset; callbacks for different outputs may overlap.

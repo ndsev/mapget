@@ -783,11 +783,12 @@ bool Service::Impl::requestTiles(
                 request->setStatus(RequestStatus::Aborted);
                 break;
             }
+            auto const& metadata = *registration->info->layers_.at(request->layerId_);
             if (std::ranges::any_of(
                     request->tileIds_,
-                    [&](auto const& id) { return id.kind() != context.partitionKind_; }))
+                    [&](auto const& id) { return !metadata.acceptsPartition(id); }))
                 throw std::invalid_argument(
-                    "Requested partition kind does not match layer metadata.");
+                    "Requested partition is not an address accepted by this layer.");
             request->prepareResolvedLayer(context.layerType_);
             if (request->isDone()) {
                 request->notifyStatus();

@@ -1324,6 +1324,7 @@ function renderMemory(memory) {
         appendMemoryRow(body, "Cache", "Allocated serialized tile blobs, indexes, and retained datasource string-pool state owned by the selected cache implementation.", memory["cache-current-bytes"] || 0);
         appendMemoryRow(body, "REST pending stream buffers", "Capacity retained by active stateless streaming responses while clients consume their payloads.", rest["pending-capacity-bytes"] || 0, rest["peak-pending-capacity-bytes"] ?? null);
         appendMemoryRow(body, "Schema artifact buffers", "Encoded schema capacity retained by the one-entry HTTP cache or active schema responses, counted once even when several responses share a buffer. Evicted buffers remain counted until their last response finishes. Excludes decoded schemas, already counted under mapget metadata.", schemas["allocated-bytes"] || 0);
+        appendMemoryRow(body, "Interactive request indices", "Output-key index nodes and per-request key vectors, including reconciliation scratch space. Excludes string buffers, cache entries and payloads.", interactive["request-index-allocated-bytes"] || 0, interactive["peak-request-index-allocated-bytes"] ?? null);
         appendMemoryRow(body, "Interactive pending frame buffers", "Capacity retained by interactive sessions for binary frames waiting to be pulled by clients.", interactive["pending-controller-allocated-bytes"] || 0, interactive["peak-pending-controller-allocated-bytes"] ?? null);
         if (reconciliation["allocator-live-outside-known-ownership-bytes"] !== undefined) appendMemoryRow(body, "Allocator live outside known ownership", "Diagnostic difference between allocator-live bytes and instrumented ownership. It can include uninstrumented heap, allocator bookkeeping, and estimator mismatch.", reconciliation["allocator-live-outside-known-ownership-bytes"]);
         if (reconciliation["anonymous-resident-outside-allocator-live-bytes"] !== undefined) appendMemoryRow(body, "Anonymous residency outside allocator live", "Diagnostic difference between anonymous RSS and allocator-live bytes. Common causes are resident allocator slack or fragmentation, thread stacks, and opaque anonymous mappings.", reconciliation["anonymous-resident-outside-allocator-live-bytes"]);
@@ -1370,6 +1371,8 @@ function renderMemory(memory) {
 const interactiveMetricDefinitions = [
     ["Active connections", "active-connections", formatInt],
     ["Active sessions", "active-sessions", formatInt],
+    ["Request index allocation", "request-index-allocated-bytes", formatBytes],
+    ["Peak request index allocation", "peak-request-index-allocated-bytes", formatBytes],
     ["Queued payload frames", "pending-controller-frames", formatInt],
     ["Queued payload bytes", "pending-controller-bytes", formatBytes],
     ["Allocated queue capacity", "pending-controller-allocated-bytes", formatBytes],

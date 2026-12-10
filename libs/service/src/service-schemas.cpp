@@ -28,7 +28,8 @@ void DataSourceRegistry::compose(std::vector<RegisteredDataSource::Ptr>& sources
         replacement->addOns = std::move(addons);
         replacement->info = replacement->nativeInfo;
         if (replacement->addOns.empty()) {
-            replacement->metadataMemory = replacement->info->memoryUsage().total();
+            replacement->prepareCoverage();
+            replacement->metadataMemory = replacement->info->memoryUsage(false).total();
             source = std::move(replacement);
             continue;
         }
@@ -54,6 +55,10 @@ void DataSourceRegistry::compose(std::vector<RegisteredDataSource::Ptr>& sources
                         existing->partitionKind_ != layer->partitionKind_)
                         throw std::invalid_argument(
                             "Add-on layer kind/partition conflicts with the base map: " + name);
+                    // Base bounds cannot exclude contributions until full composition is available.
+                    existing->coverageComplete_ = false;
+                    if (existing->coverageByLevel_)
+                        for (auto& [level, domain] : *existing->coverageByLevel_) domain.complete_ = false;
                 }
                 else if (layer->partitionKind_ == PartitionKind::Object)
                     throw std::invalid_argument(
@@ -107,13 +112,15 @@ void DataSourceRegistry::compose(std::vector<RegisteredDataSource::Ptr>& sources
                 std::move(format), owners, MapSchema::IdentityPolicy::BaseWithAddOns));
             replacement->info = std::make_shared<DataSourceInfo const>(std::move(metadata));
         }
-        else if (metadata.layers_.size() != replacement->nativeInfo->layers_.size()) {
+        else {
+            // Coverage can change even when the composed schema and layer list are identical.
             metadata.setMapSchema(base);
             replacement->info = std::make_shared<DataSourceInfo const>(std::move(metadata));
         }
-        replacement->metadataMemory = replacement->info->memoryUsage().total();
+        replacement->prepareCoverage();
+        replacement->metadataMemory = replacement->info->memoryUsage(false).total();
         if (replacement->info != replacement->nativeInfo)
-            replacement->metadataMemory += replacement->nativeInfo->memoryUsage().total();
+            replacement->metadataMemory += replacement->nativeInfo->memoryUsage(false).total();
         source = std::move(replacement);
     }
 }

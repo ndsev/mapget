@@ -615,7 +615,7 @@ void FilterRequestExecution::releaseReadyOutput(ReadyOutput& output)
 [[nodiscard]] nlohmann::json FilterRequestExecution::progress(std::string state)
 {
     std::lock_guard lock(mutex);
-    auto status = makeFilterStatusJson(*request, std::move(state));
+    auto status = state == "Success" ? request->terminalStatus(state) : makeFilterStatusJson(*request, std::move(state));
     status["outputTilesRequested"] = outputs.size() - prunedOutputTiles;
     status["sourceTilesQueued"] = sourcePartitionIds.size();
     status["sourceTilesLoaded"] = loadedSourceTiles;
@@ -2559,6 +2559,16 @@ bool detail::FilterRequestExecution::rejectStart(
     return false;
 }
 
+nlohmann::json FeatureLayerFilterTilesRequest::terminalStatus(std::string state) const
+{
+    auto status = makeFilterStatusJson(*this, std::move(state));
+    auto& excluded = status["excludedPartitions"] = nlohmann::json::array();
+    for (auto const& partition : excludedPartitionIds_)
+        excluded.push_back(partition.toJson());
+    status["spatialExtentRestricted"] = !excludedPartitionIds_.empty();
+    return status;
+}
+
 tl::expected<void, simfil::Error> detail::FilterRequestExecution::prepareExactRoots(
     FeatureLayerFilterTilesRequest::Ptr const& request,
     bool hasStoredRelations)
@@ -2719,10 +2729,13 @@ bool detail::FilterRequestExecution::start(
     if (auto error = invalidChannel(request->filter_, registration->info->schemaId_))
         return rejectStart(request, *error);
 
+    auto const& metadata = *registration->info->layers_.at(request->layerId_);
     if (std::ranges::any_of(
             request->tileIds_,
-            [&](auto const& id) { return id.kind() != context.partitionKind_; }))
-        return rejectStart(request, "Requested partition kind does not match layer metadata.");
+            [&](auto const& id) { return !metadata.acceptsPartition(id); }))
+        return rejectStart(
+            request,
+            "Requested partition is not an address accepted by this layer.");
     auto const activeChannels = request->filter_.activeChannels();
     bool hasPointGroups = false;
     for (size_t index = 0; index < activeChannels.size(); ++index) {
@@ -2736,9 +2749,39 @@ bool detail::FilterRequestExecution::start(
         return rejectStart(request, exactRootsPrepared.error().message);
     }
 
-    if (std::ranges::any_of(request->filter_.channels_, [](auto const& channel) {
-            return channel.relation_ && channel.relation_->incoming_;
-        })) {
+    const bool incoming = std::ranges::any_of(request->filter_.channels_, [](auto const& channel) {
+        return channel.relation_ && channel.relation_->incoming_;
+    });
+    if (incoming && !IncomingRequestExecution::validRequest(*request))
+        return rejectStart(request,
+            "Incoming inspection requires one unfiltered relation channel and 1-16 exact roots.");
+    if (request->filter_.limitToSpatialExtent_) {
+        std::set<PartitionId> excluded;
+        std::erase_if(request->tileIds_, [&](PartitionId partition) {
+            if (registration->permits(request->layerId_, partition))
+                return false;
+            if (excluded.insert(partition).second)
+                request->excludedPartitionIds_.push_back(partition);
+            request->priorityPartitionIds_.erase(partition);
+            return true;
+        });
+        request->spatialExtentRestricted_ = !excluded.empty();
+        // Keep the original root ordinals. An empty explicit selection must not
+        // fall back to scanning relations from every admitted feature.
+        bool noSelectedRoots = !request->exactRoots_.empty() &&
+            std::ranges::all_of(request->exactRoots_, [&](auto const& root) { return excluded.contains(root.partitionId_); });
+        bool onlyRelations = std::ranges::all_of(request->filter_.channels_, [](auto const& channel) {
+            return channel.scope_ == FeatureLayerFilterScope::Relation;
+        });
+        if (request->tileIds_.empty() || (noSelectedRoots && onlyRelations)) {
+            request->notifyProgress(request->terminalStatus("Success"));
+            request->setStatus(RequestStatus::Success);
+            return true;
+        }
+        if (incoming)
+            std::erase_if(request->exactRoots_, [&](auto const& root) { return excluded.contains(root.partitionId_); });
+    }
+    if (incoming) {
         return IncomingRequestExecution::start(service, request, clientAuthorization);
     }
 

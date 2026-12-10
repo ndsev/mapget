@@ -30,7 +30,7 @@ else()
     CPMAddPackage(
         NAME ndsmath
         GITHUB_REPOSITORY ndsev/ndslive-math
-        GIT_TAG v1.1.1
+        GIT_TAG v1.2.0
         GIT_SHALLOW FALSE
         SOURCE_SUBDIR cpp
         OPTIONS

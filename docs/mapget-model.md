@@ -1269,3 +1269,52 @@ claims global completeness. `issues` explains incomplete discovery, and expiry
 includes dependencies that yielded no matches. The catalog's
 `incomingRelationTargetTypes` and `incomingRelationCoverageUnknown` are small
 service-derived hints; backend authorization and scope checks still apply.
+
+## Spatial coverage metadata
+
+A layer may publish `spatialExtent`, an array of geographic regions. Each region
+has `bounds: [west, south, east, north]` in WGS84 degrees and may have an
+`exterior` ring and `holes` (arrays of `[longitude, latitude]` pairs).
+East smaller than west denotes an antimeridian crossing. A supplied exterior is
+authoritative; its hole interiors are excluded and all ring edges are included.
+A tile touching the shape is included. Every region contributes.
+
+`coverageComplete: true` explicitly authorizes negative filtering only when the
+metadata validates. Missing/false completeness or malformed
+optional metadata leaves spatial requests unrestricted. Present authoritative
+`spatialExtent: []` with completeness true means known empty. Otherwise the
+legacy `coverage` grid ranges/bitmaps supply the shape (an empty list with explicit
+completeness true also means known empty); an empty `filled` mask
+still means the whole rectangle. Geographic extents override their legacy grid
+approximation, preserving holes. Coverage resolution is independent of requested
+data resolution. `serviceMetadata: true` identifies nonspatial service metadata
+and exempts it from exclusion.
+
+Sources whose availability differs by data level may additionally publish
+`coverageByLevel`, for example:
+
+```json
+{"13": {"coverage": [33588352], "complete": true},
+ "15": {"coverage": [], "complete": false}}
+```
+
+Keys identify requested data levels in `0..15`, independently of the encoded
+coverage cells' grid resolution. This map takes precedence over the aggregate
+`coverage` and `spatialExtent` for admission, selection, overlay bounds and picking.
+An absent level is unknown. An empty entry with `complete: true` is known empty;
+an incomplete entry never authorizes exclusions at that level. Unknown coverage
+on another level does not disable a complete level's filter. The aggregate
+`coverage` remains a conservative overview for consumers without level selection.
+Service metadata is exempt regardless of this map. Source-specific index-level
+selection belongs in the producer; the evaluator consumes the resolved domains.
+
+`CoverageQuery` in the native model interprets these rules for both the service
+and erdblick's WASM boundary. It provides compact rectangles and original-region
+bounds without expanding an entire large rectangle into individual cells.
+Uncertain add-on composites are marked incomplete pending full contributor union.
+
+Polygon validity uses robust orientation at full input precision: translating a
+small polygon must not turn it into unknown coverage. `CoverageQuery::overlappingPolygons()`
+returns the first overlapping pair of geographic polygon-region indices (bbox-only regions are excluded), including shared
+boundaries and respecting holes/dateline wrapping. This is a producer validation
+helper; generic mapget coverage still accepts unions of overlapping regions.
