@@ -27,8 +27,14 @@ namespace
 PartitionId requestPartition(drogon::HttpRequest const& req, LayerInfo const& layer)
 {
     PartitionId partition;
-    if (auto const& tagged = req.getParameter("partition"); !tagged.empty())
-        partition = PartitionId::fromJson(nlohmann::json::parse(tagged));
+    if (auto const& tagged = req.getParameter("partition"); !tagged.empty()) {
+        try {
+            partition = PartitionId::fromJson(nlohmann::json::parse(tagged));
+        }
+        catch (nlohmann::json::exception const& error) {
+            throw std::invalid_argument(std::string("Invalid tagged partition: ") + error.what());
+        }
+    }
     else {
         auto const& text = req.getParameter("tileId");
         int32_t raw;

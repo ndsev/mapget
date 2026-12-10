@@ -286,9 +286,10 @@ public:
             loopThread_->getLoop());
     }
 
-    std::pair<drogon::ReqResult, drogon::HttpResponsePtr> get(
-        std::string path,
-        std::vector<std::pair<std::string, std::string>> headers = {})
+    std::pair<drogon::ReqResult, drogon::HttpResponsePtr>
+    get(std::string path,
+        std::vector<std::pair<std::string, std::string>> headers = {},
+        std::vector<std::pair<std::string, std::string>> parameters = {})
     {
         auto req = drogon::HttpRequest::newHttpRequest();
         req->setMethod(drogon::Get);
@@ -296,6 +297,8 @@ public:
         for (auto const& [key, value] : headers) {
             req->addHeader(key, value);
         }
+        for (auto const& [key, value] : parameters)
+            req->setParameter(key, value);
         return client_->sendRequest(req);
     }
 
@@ -1400,9 +1403,13 @@ TEST_CASE("HttpDataSource", "[HttpDataSource]")
     }
 
     // The global raw layer uses the same sentinel through old numeric and tagged requests.
-    for (auto query : {"tileId=0", "partition=%7B%22kind%22%3A%22tile%22%2C%22id%22%3A0%7D"}) {
-        auto [res, reply] = dsClient.get(std::string("/tile?layer=Registry&") + query);
+    for (auto key : {std::string{"tileId"}, std::string{"partition"}}) {
+        CAPTURE(key);
+        auto value = key == "tileId" ? "0" : PartitionId{}.toJson().dump();
+        auto [res, reply] = dsClient.get("/tile", {}, {{"layer", "Registry"}, {key, value}});
         REQUIRE(res == drogon::ReqResult::Ok);
+        REQUIRE(reply);
+        INFO((reply->statusCode() == drogon::k200OK ? "" : std::string(reply->body())));
         REQUIRE(reply->statusCode() == drogon::k200OK);
         size_t count = 0;
         TileLayerStream::Reader reader(
@@ -1415,6 +1422,14 @@ TEST_CASE("HttpDataSource", "[HttpDataSource]")
             });
         reader.read(std::string(reply->body()));
         CHECK(count == 1);
+    }
+    for (auto malformed : {"{", R"({"id":0})", R"({"kind":"object","id":7})"}) {
+        CAPTURE(malformed);
+        auto [res, reply] =
+            dsClient.get("/tile", {}, {{"layer", "Registry"}, {"partition", malformed}});
+        REQUIRE(res == drogon::ReqResult::Ok);
+        REQUIRE(reply);
+        CHECK(reply->statusCode() == drogon::k400BadRequest);
     }
     CHECK(
         dsClient.get("/tile?layer=WayLayer&tileId=0").second->statusCode() ==
