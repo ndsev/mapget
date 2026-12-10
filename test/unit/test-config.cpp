@@ -5,6 +5,7 @@
 #include <filesystem>
 #include <fstream>
 #include <future>
+#include <set>
 #include <string>
 #include <system_error>
 #include <utility>
@@ -36,6 +37,10 @@ using mapget::test::waitForCondition;
 
 TEST_CASE("Temporary config directories are private and exclusively owned", "[DataSourceConfig][temporary-directory]")
 {
+    std::set<std::string> names;
+    for (int i = 0; i < 32; ++i)
+        REQUIRE(names.insert(test::generateTimestampedDirectoryName("mapget_private")).second);
+
     auto root = fs::temp_directory_path() / test::generateTimestampedDirectoryName("mapget_private");
     {
         test::TemporaryDirectory directory(root);
