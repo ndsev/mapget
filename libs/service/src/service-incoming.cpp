@@ -33,6 +33,32 @@ protected:
         return traits_type::not_eof(value);
     }
 };
+
+/** A partition-constrained miss can mean that the reference belongs to a neighbor.
+ * Ask the same provider for its routing plan only. Keep the miss unresolved unless
+ * every candidate unambiguously puts the reference outside the selected partition.
+ */
+std::vector<LocateCandidate> locateIncomingReference(
+    DataSource& provider, LocateRequest query, PartitionFeatureLayer const& target)
+{
+    auto scoped = provider.locate(query);
+    if (!scoped.empty())
+        return scoped;
+
+    query.partition_.reset();
+    auto candidates = provider.locate(query);
+    auto const& layer = *target.layerInfo();
+    auto outside = [&](LocateCandidate const& candidate)
+    {
+        auto const& key = candidate.tileKey_;
+        return key.mapId_ == target.mapId() && key.layer_ == layer.type_ &&
+            key.layerId_ == layer.layerId_ && layer.acceptsPartition(key.partitionId_) &&
+            key.partitionId_ != target.partitionId();
+    };
+    if (std::ranges::all_of(candidates, outside))
+        return candidates;
+    return {};
+}
 }  // namespace
 
 bool IncomingRequestExecution::validRequest(FeatureLayerFilterTilesRequest const& request)
@@ -396,7 +422,8 @@ void IncomingRequestExecution::scan(
                             issue("Incoming inspection reached its secondary-reference limit.");
                             return;
                         }
-                        locations.emplace(key, provider->locate(query));
+                        locations.emplace(
+                            key, locateIncomingReference(*provider, std::move(query), target->model()));
                     }
                     auto const& candidates = locations.at(key);
                     std::set<std::string> selected;

@@ -191,6 +191,66 @@ TEST_CASE("Incoming discovery includes every declared forward family without opt
     }
 }
 
+TEST_CASE("Incoming secondary references distinguish neighboring partitions from misses", "[incoming]")
+{
+    struct RoutedSource final : IncomingSource
+    {
+        using IncomingSource::IncomingSource;
+        std::vector<LocateCandidate> routes;
+
+        std::vector<LocateCandidate> locate(LocateRequest const& query) override
+        {
+            if (query.partition_ || query.layerId_ != "Surface" || query.getIntIdPart("alias") != 9)
+                return {};
+            return routes;
+        }
+    };
+
+    auto const object = GENERATE(false, true);
+    auto const selected =
+        object ? PartitionId::object(7) : PartitionId(TileId::fromTileXY(1, 1, 2));
+    auto const neighbor =
+        object ? PartitionId::object(8) : PartitionId(TileId::fromTileXY(2, 1, 2));
+    auto source = std::make_shared<RoutedSource>(object);
+    auto key = MapPartitionKey(LayerType::Features, "IncomingMap", "Surface", neighbor);
+    source->routes.emplace_back(key, "Surface.1");
+    bool outside = false;
+    SECTION("The secondary ID is routed to another partition")
+    {
+        outside = true;
+    }
+    SECTION("The secondary ID cannot be routed")
+    {
+        source->routes.clear();
+    }
+    SECTION("The unconstrained plan also names the selected partition")
+    {
+        key.partitionId_ = selected;
+        source->routes.emplace_back(key, "Surface.2");
+    }
+    SECTION("A route for another layer cannot rule out a local match")
+    {
+        source->routes.front().tileKey_.layerId_ = "Unrelated";
+    }
+
+    Service service(std::make_shared<MemCache>(), false, 0ms, 1);
+    service.add(source);
+    auto request = incomingRequest(selected);
+    std::vector<IncomingRelationCollection> result;
+    request->onIncomingRelations([&](auto const& value) { result.push_back(value); });
+    REQUIRE(service.request(request));
+    waitDone(request);
+    REQUIRE(request->getStatus() == RequestStatus::Success);
+    REQUIRE(result.size() == 1);
+    auto const& collection = result.front();
+    CHECK(collection.complete_ == outside);
+    CHECK(collection.issues_.empty() == outside);
+    REQUIRE(collection.relations_.size() == 2);
+    CHECK(collection.relations_[0].relationIndex_ == 0);
+    CHECK(collection.relations_[1].relationIndex_ == 1);
+    CHECK(source->tileLoads == 2);  // Only the selected Surface and its local Lane provider.
+}
+
 TEST_CASE("Incoming partial and empty results retain dependency expiry", "[incoming]") {
     auto mode = GENERATE(0,1,2);
     Service service(std::make_shared<MemCache>(),false,0ms,1);
