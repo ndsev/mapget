@@ -1,6 +1,7 @@
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -1558,6 +1559,67 @@ TEST_CASE(
     REQUIRE(relation->values()->toJson() == R"([["Road"],["Road"],[true]])"_json);
     REQUIRE(relation->sourceGeometry()->numGeometries() == 1);
     REQUIRE(relation->targetGeometry()->numGeometries() == 1);
+}
+
+TEST_CASE(
+    "Parallel relations and self loops consume each selected reverse ordinal once",
+    "[feature-layer-filter][relation]")
+{
+    auto source = makeRelationSource();  // The initial pair has ordinal zero in both directions.
+    auto first = source->at(0);
+    auto second = source->at(1);
+    first->addRelation("next", second->id());
+    first->addRelation("next", second->id());
+    for (int ordinal = 1; ordinal <= 10; ++ordinal)
+        second->addRelation(ordinal == 2 || ordinal == 10 ? "previous" : "ignored", first->id());
+    for (int i = 0; i < 3; ++i)
+        first->addRelation("next", first->id());
+
+    FeatureLayerFilterChannel channel;
+    channel.channelId_ = "topology";
+    channel.scope_ = FeatureLayerFilterScope::Relation;
+    channel.relation_ = FeatureLayerStoredRelationOptions{
+        .relationNamePattern_ = "connected|next|previous",
+        .mergeTwoway_ = true,
+    };
+    channel.entryFields_ = {"$relationIndex", "$twoway"};
+    FeatureLayerFilterRequest request;
+    request.channels_.push_back(channel);
+    auto result = request.filterSource(*source, true);
+    REQUIRE(result);
+    auto& descriptors = result->relationDescriptors_;
+    REQUIRE(descriptors.size() == 9);
+    // Allow repeated discovery of an edge and arbitrary order across tile contributions.
+    descriptors.push_back(descriptors.front());
+    std::ranges::reverse(descriptors);
+    auto completed = request.completeRelations(
+        *result->layer_, descriptors, std::array{MapPartitionKey(*source)});
+    REQUIRE(completed);
+    REQUIRE(completed->issues_.empty());
+
+    auto output = result->layer_->at(0);
+    REQUIRE(output->featureEntryCount() == 2);
+    std::vector<std::string> ids;
+    auto projections = nlohmann::json::array();
+    REQUIRE(output->forEachRelationEntry(
+        [&](auto const& entry)
+        {
+            ids.push_back(entry->relationId());
+            projections.push_back(entry->values()->toJson());
+            return true;
+        }));
+    auto const prefix = source->id().toString() + ":";
+    auto const a = prefix + first->id()->toString() + "#";
+    auto const b = prefix + second->id()->toString() + "#";
+    // IDs sort lexically: reverse ordinal 10 precedes 2. A loop cannot pair with itself.
+    CHECK(ids == std::vector<std::string>{
+        a + "0<->" + b + "0",
+        a + "1<->" + b + "10",
+        a + "2<->" + b + "2",
+        a + "3<->" + a + "4",
+        a + "5",
+    });
+    CHECK(projections == R"([[[0],[true]],[[1],[true]],[[2],[true]],[[3],[true]],[[5],[false]]])"_json);
 }
 
 TEST_CASE(

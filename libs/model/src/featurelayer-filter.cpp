@@ -10,6 +10,7 @@
 #include <exception>
 #include <limits>
 #include <map>
+#include <ranges>
 #include <regex>
 #include <set>
 #include <tuple>
@@ -1937,15 +1938,6 @@ static std::string stableFeatureIdentity(model_ptr<Feature> const& feature)
         feature->id()->toString());
 }
 
-/** Build the stable identity of one directed stored relation. */
-static std::string directedRelationIdentity(FeatureLayerRelationDescriptor const& descriptor)
-{
-    return fmt::format(
-        "{}#{}",
-        stableFeatureIdentity(descriptor.source_),
-        descriptor.relationOrdinal_);
-}
-
 model_ptr<GeometryCollection> FeatureLayerFilterRequest::copyRelationEffectiveGeometry(
     PartitionSubsetLayer& target,
     model_ptr<Feature> const& feature,
@@ -3035,6 +3027,22 @@ FeatureLayerFilterRequest::completeRelations(
     size_t skippedOwnerOutsideCoverage = 0;
     CancellationProbe cancellation(cancellationCheck);
 
+    // Compilation and bindings belong to the source model, not to an individual
+    // edge. Retain the evaluator while its descriptors keep that model alive.
+    std::map<PartitionFeatureLayer const*, std::unique_ptr<ExpressionEvaluator>> evaluators;
+    auto evaluatorFor = [&](PartitionFeatureLayer const& model)
+        -> tl::expected<ExpressionEvaluator*, simfil::Error>
+    {
+        auto& evaluator = evaluators[&model];
+        if (!evaluator) {
+            auto created = ExpressionEvaluator::create(model, bindings_, traces, compileCache);
+            if (!created)
+                return tl::unexpected(created.error());
+            evaluator = std::move(*created);
+        }
+        return evaluator.get();
+    };
+
     for (size_t channelIndex = 0; channelIndex < channels_.size(); ++channelIndex) {
         if (cancellation.boundary()) {
             return FeatureLayerRelationCompletion{
@@ -3088,7 +3096,14 @@ FeatureLayerFilterRequest::completeRelations(
                  std::regex_match(relation->name().begin(), relation->name().end(), *namePattern));
         };
 
-        std::vector<FeatureLayerRelationDescriptor const*> channelDescriptors;
+        struct DirectedRelation
+        {
+            FeatureLayerRelationDescriptor const* descriptor_;
+            std::string source_;
+            std::string target_;
+            std::string id_;
+        };
+        std::vector<DirectedRelation> directed;
         for (auto const& descriptor : descriptors) {
             if (cancellation.periodic()) {
                 return FeatureLayerRelationCompletion{
@@ -3101,19 +3116,36 @@ FeatureLayerFilterRequest::completeRelations(
             if (descriptor.channelIndex_ == channelIndex && descriptor.source_ &&
                 descriptor.relation_ && descriptor.target_)
             {
-                channelDescriptors.push_back(&descriptor);
+                auto source = stableFeatureIdentity(descriptor.source_);
+                auto id = fmt::format("{}#{}", source, descriptor.relationOrdinal_);
+                directed.push_back({
+                    &descriptor,
+                    std::move(source),
+                    stableFeatureIdentity(descriptor.target_),
+                    std::move(id),
+                });
             }
         }
-        std::ranges::sort(
-            channelDescriptors,
-            [](auto const* left, auto const* right)
-            { return directedRelationIdentity(*left) < directedRelationIdentity(*right); });
+        std::ranges::sort(directed, {}, &DirectedRelation::id_);
 
-        using Emission = std::tuple<std::string, FeatureLayerRelationDescriptor const*, bool>;
+        // Borrow keys from the now stable, sorted vector. Popping from the back
+        // pairs parallel edges in exactly the same lexical order as emission.
+        using Endpoints = std::pair<std::string_view, std::string_view>;
+        std::map<Endpoints, std::vector<std::string const*>> byEndpoints;
+        if (definition.relation_->mergeTwoway_) {
+            for (auto const& edge : directed | std::views::reverse) {
+                if (cancellation.periodic())
+                    return FeatureLayerRelationCompletion{
+                        issues.values(), std::move(traces), entriesAdded, skippedOwnerOutsideCoverage};
+                byEndpoints[{edge.source_, edge.target_}].push_back(&edge.id_);
+            }
+        }
+
+        using Emission = std::tuple<std::string, DirectedRelation const*, bool>;
         std::vector<Emission> emissions;
         std::set<std::string> consumedRelations;
 
-        for (auto const* descriptor : channelDescriptors) {
+        for (auto const& edge : directed) {
             if (cancellation.periodic()) {
                 return FeatureLayerRelationCompletion{
                     issues.values(),
@@ -3122,42 +3154,29 @@ FeatureLayerFilterRequest::completeRelations(
                     skippedOwnerOutsideCoverage,
                 };
             }
-            auto const directedId = directedRelationIdentity(*descriptor);
-            if (consumedRelations.contains(directedId)) {
+            auto const* descriptor = edge.descriptor_;
+            if (!consumedRelations.insert(edge.id_).second) {
                 continue;
             }
-            consumedRelations.insert(directedId);
 
             bool twoway = false;
             std::string reverseId;
             if (definition.relation_->mergeTwoway_) {
-                // Consume at most one reverse edge per directed relation. Pairing
-                // uses endpoint identity after the channel's name selection.
-                auto const sourceIdentity = stableFeatureIdentity(descriptor->source_);
-                auto const targetIdentity = stableFeatureIdentity(descriptor->target_);
-
-                for (auto const* candidate : channelDescriptors) {
-                    if (cancellation.periodic()) {
-                        return FeatureLayerRelationCompletion{
-                            issues.values(),
-                            std::move(traces),
-                            entriesAdded,
-                            skippedOwnerOutsideCoverage,
-                        };
+                auto opposite = byEndpoints.find({edge.target_, edge.source_});
+                if (opposite != byEndpoints.end()) {
+                    auto& candidates = opposite->second;
+                    while (!candidates.empty()) {
+                        auto const& candidateId = *candidates.back();
+                        candidates.pop_back();
+                        if (consumedRelations.insert(candidateId).second) {
+                            reverseId = candidateId;
+                            twoway = true;
+                            break;
+                        }
                     }
-                    auto const candidateId = directedRelationIdentity(*candidate);
-                    if (consumedRelations.contains(candidateId) ||
-                        stableFeatureIdentity(candidate->source_) != targetIdentity ||
-                        stableFeatureIdentity(candidate->target_) != sourceIdentity)
-                    {
-                        continue;
-                    }
-                    reverseId = candidateId;
-                    consumedRelations.insert(candidateId);
-                    twoway = true;
-                    break;
                 }
 
+                // A target outside the channel's roots can still own the reverse edge.
                 if (!twoway) {
                     for (uint32_t ordinal = 0; ordinal < descriptor->target_->numRelations();
                          ++ordinal) {
@@ -3173,7 +3192,7 @@ FeatureLayerFilterRequest::completeRelations(
                         {
                             continue;
                         }
-                        auto candidateId = fmt::format("{}#{}", targetIdentity, ordinal);
+                        auto candidateId = fmt::format("{}#{}", edge.target_, ordinal);
                         if (!consumedRelations.insert(candidateId).second) {
                             continue;
                         }
@@ -3184,7 +3203,7 @@ FeatureLayerFilterRequest::completeRelations(
                 }
             }
 
-            auto relationId = directedId;
+            auto relationId = edge.id_;
             if (twoway) {
                 if (reverseId < relationId) {
                     relationId = fmt::format("{}<->{}", reverseId, relationId);
@@ -3237,7 +3256,7 @@ FeatureLayerFilterRequest::completeRelations(
                 }
             }
 
-            emissions.emplace_back(std::move(relationId), descriptor, twoway);
+            emissions.emplace_back(std::move(relationId), &edge, twoway);
         }
 
         std::ranges::sort(
@@ -3248,16 +3267,14 @@ FeatureLayerFilterRequest::completeRelations(
         // Project and copy each endpoint once per channel, even when several
         // emitted relations share it. Every entry belongs to the output model.
         std::map<std::string, model_ptr<FeatureEntry>> endpointEntries;
-        auto endpointEntry = [&](model_ptr<Feature> const& feature)
+        auto endpointEntry = [&](model_ptr<Feature> const& feature, std::string const& identity)
             -> tl::expected<model_ptr<FeatureEntry>, simfil::Error>
         {
-            auto const identity = stableFeatureIdentity(feature);
             if (auto found = endpointEntries.find(identity); found != endpointEntries.end()) {
                 return found->second;
             }
 
-            auto evaluator =
-                ExpressionEvaluator::create(feature->model(), bindings_, traces, compileCache);
+            auto evaluator = evaluatorFor(feature->model());
             if (!evaluator) {
                 return tl::unexpected(evaluator.error());
             }
@@ -3301,7 +3318,7 @@ FeatureLayerFilterRequest::completeRelations(
             return entry;
         };
 
-        for (auto const& [relationId, descriptorPointer, twoway] : emissions) {
+        for (auto const& [relationId, edge, twoway] : emissions) {
             if (cancellation.periodic()) {
                 return FeatureLayerRelationCompletion{
                     issues.values(),
@@ -3310,12 +3327,8 @@ FeatureLayerFilterRequest::completeRelations(
                     skippedOwnerOutsideCoverage,
                 };
             }
-            auto const& descriptor = *descriptorPointer;
-            auto evaluator = ExpressionEvaluator::create(
-                descriptor.source_->model(),
-                bindings_,
-                traces,
-                compileCache);
+            auto const& descriptor = *edge->descriptor_;
+            auto evaluator = evaluatorFor(descriptor.source_->model());
             if (!evaluator) {
                 return tl::unexpected(evaluator.error());
             }
@@ -3343,11 +3356,11 @@ FeatureLayerFilterRequest::completeRelations(
                 }
             }
 
-            auto sourceEntry = endpointEntry(descriptor.source_);
+            auto sourceEntry = endpointEntry(descriptor.source_, edge->source_);
             if (!sourceEntry) {
                 return tl::unexpected(sourceEntry.error());
             }
-            auto targetEntry = endpointEntry(descriptor.target_);
+            auto targetEntry = endpointEntry(descriptor.target_, edge->target_);
             if (!targetEntry) {
                 return tl::unexpected(targetEntry.error());
             }
