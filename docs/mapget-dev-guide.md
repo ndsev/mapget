@@ -56,10 +56,10 @@ Compare complete packed kinds only when the exact affinity set is intentional.
 Remote clients fetch the authorized exact schema separately before using catalog
 metadata. Binary constructors take installed schema resolvers and do no network
 I/O. Missing or mismatched schema identities are errors, including for cached
-partitions. Protocol 6.3 includes self-describing foreign identities, shared
-SchemaPool graphs and the revised static dictionary for enum raw-value metadata.
-It rejects older streams before decoding their differently numbered fields.
-MapSchema codec 7 embeds SchemaPool codec 4; native and WASM consumers must be
+partitions. The stream includes self-describing foreign identities, shared
+SchemaPool graphs and a static dictionary for enum raw-value metadata.
+Protocol 6.6 adds sparse locators for individual readings in feature subsets.
+The MapSchema codec is versioned separately; native and WASM consumers must be
 rebuilt together. Service schema composition, authorized
 artifact inventory and weak owner accounting live in `service-schemas.cpp`, as
 methods of the existing datasource registry rather than a separate schema service.
@@ -894,7 +894,7 @@ zero TTL relies on omission or connection teardown.
 
 Match the **major and minor** tile-stream protocol versions at both ends of a
 binary connection. The reader accepts patch differences. This release writes
-`6.3.0`; an HTTP datasource advertises its stream version in its metadata.
+`6.6.0`; an HTTP datasource advertises its stream version in its metadata.
 The common header distinguishes a 32-bit tile ID from a 64-bit object ID by
 a partition-kind tag (introduced in protocol 5). A legacy JSON request can
 select the same tile, but its binary reply still uses the current layout.
