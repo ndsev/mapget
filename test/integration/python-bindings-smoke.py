@@ -210,6 +210,17 @@ def main() -> int:
         )
         feature.set_source_data_references(source_refs)
 
+        coerced_refs = tile.new_source_data_references([
+            {"layer_id": 7, "qualifier": 1, "address": 10},
+            {"layerId": 8, "qualifier": 2, "address": 20},
+            (9, 3, 30),
+        ])
+        assert coerced_refs.to_list() == [
+            {"layer_id": "7", "qualifier": "1", "address": 10},
+            {"layer_id": "8", "qualifier": "2", "address": 20},
+            {"layer_id": "9", "qualifier": "3", "address": 30},
+        ]
+
     def fill_source_data_tile(tile: mapget.TileSourceDataLayer) -> None:
         tile.add_warning("partial source diagnostics")
         compound = tile.new_compound(2)
@@ -254,8 +265,10 @@ def main() -> int:
         {
             "stringPoolId": "python-bindings-smoke",
             "mapId": "Map",
+            "mapLabel": "Readable map",
             "layers": {
                 "WayLayer": {
+                    "layerLabel": "Readable roads",
                     "featureTypes": [
                         {
                             "name": "Way",
@@ -270,6 +283,9 @@ def main() -> int:
             },
         }
     )
+    assert datasource.info()["mapId"] == "Map"
+    assert datasource.info()["mapLabel"] == "Readable map"
+    assert datasource.info()["layers"]["WayLayer"]["layerLabel"] == "Readable roads"
     datasource.on_tile_feature_request(fill_feature_tile)
     datasource.on_tile_sourcedata_request(fill_source_data_tile)
     def discover(request):

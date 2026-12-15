@@ -8,7 +8,9 @@ createServer((request, response) => {
         response.writeHead(404).end();
         return;
     }
-    const html = [...readFileSync(source, 'utf8').matchAll(/R"STATUS\(([\s\S]*?)\)STATUS"/g)]
+    const embedded = readFileSync(source, 'utf8').replace('#include "status-schema-contracts.inc"',
+        () => readFileSync(new URL('status-schema-contracts.inc', source), 'utf8'));
+    const html = [...embedded.matchAll(/R"STATUS\(([\s\S]*?)\)STATUS"/g)]
         .map(match => match[1]).join('');
     response.writeHead(200, {'Content-Type': 'text/html', 'Cache-Control': 'no-store'}).end(html);
 }).listen(18982, '127.0.0.1');

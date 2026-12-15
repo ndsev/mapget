@@ -2,14 +2,17 @@
 
 #include "gridsource/gridsource.h"
 
-#include <cmath>
 #include <algorithm>
-#include <sstream>
+#include <array>
+#include <cmath>
 #include <iomanip>
 #include <limits>
 #include <set>
+#include <span>
+#include <sstream>
 
 #include "fmt/format.h"
+#include "fmt/ranges.h"
 #include "glm/ext.hpp"
 #include "mapget/log.h"
 #include "mapget/model/mapschema.h"
@@ -19,6 +22,30 @@ using namespace mapget::gridsource;
 
 namespace
 {
+
+// At level 13 the fixed 90 m lattice fits at most 28 lines per axis.
+constexpr std::array proceduralLevels{13, 14, 15};
+
+std::span<int const> supportedLevels(LayerConfig const& layer)
+{
+    if (layer.kind == LayerKind::Traffic)
+        return {&layer.traffic->tileLevel, 1};
+    return proceduralLevels;
+}
+
+bool supportsLevel(LayerConfig const& layer, int level)
+{
+    auto levels = supportedLevels(layer);
+    return std::ranges::find(levels, level) != levels.end();
+}
+
+void checkCancellation(TileCancellationCheck const& isCancelled)
+{
+    if (isCancelled && isCancelled())
+        throw TileLoadCancelled();
+}
+
+void prepareRoadGrid(TileSpatialContext& ctx);
 
 // Helper to parse an enum from a string. Unknown names retain the caller's
 // default; generic generator options are permissive.
@@ -386,7 +413,7 @@ TrafficConfig TrafficConfig::fromYAML(const YAML::Node& node)
         trafficConfigError(std::string("traffic numeric fields must be integers: ") + error.what());
     }
 
-    if (cfg.tileLevel < 13 || cfg.tileLevel > 15) {
+    if (std::ranges::find(proceduralLevels, cfg.tileLevel) == proceduralLevels.end()) {
         trafficConfigError("'traffic.tileLevel' must be between 13 and 15.");
     }
     if (cfg.updateIntervalSeconds < 1 || cfg.updateIntervalSeconds > 60) {
@@ -804,9 +831,9 @@ DataSourceInfo GridDataSource::info()
     auto contract = nlohmann::json::object();
     for (const auto& layer : config_.layers) {
         auto layerInfo = nlohmann::json::object();
+        layerInfo["zoomLevels"] = supportedLevels(layer);
         contract[layer.name] = {{"featureType", layer.featureType}, {"schema", nullptr}};
         if (layer.kind == LayerKind::Traffic) {
-            layerInfo["zoomLevels"] = nlohmann::json::array({layer.traffic->tileLevel});
             contract[layer.name]["schema"] = trafficFeatureSchema(layer);
         }
         info["layers"][layer.name] = layerInfo;
@@ -974,14 +1001,19 @@ std::shared_ptr<TileSpatialContext> GridDataSource::getOrCreateContext(TileId ti
 
 void GridDataSource::fill(PartitionFeatureLayer::Ptr const& tile)
 {
+    fill(tile, {});
+}
+
+void GridDataSource::fill(
+    PartitionFeatureLayer::Ptr const& tile,
+    TileCancellationCheck const& isCancelled)
+{
+    checkCancellation(isCancelled);
     const std::string layerName = tile->layerInfo()->layerId_;
     mapget::log().debug(
         "GridDataSource::fill() called for layer '{}' tile {}",
         layerName,
         tile->tileId().value());
-
-    // Set ID prefix
-    tile->setIdPrefix({{"tileId", static_cast<int64_t>(tile->tileId().value())}});
 
     const auto layerIt = std::find_if(
         config_.layers.begin(),
@@ -993,34 +1025,37 @@ void GridDataSource::fill(PartitionFeatureLayer::Ptr const& tile)
     }
     const auto& layerCfg = *layerIt;
 
-    if (layerCfg.kind == LayerKind::Traffic &&
-        tile->tileId().level() != layerCfg.traffic->tileLevel) {
+    if (!supportsLevel(layerCfg, tile->tileId().level())) {
+        auto levels = supportedLevels(layerCfg);
         tile->setError(fmt::format(
-            "Grid traffic layer '{}' supports only tile level {} (requested {}).",
+            "Grid layer '{}' supports tile levels {} (requested {}).",
             layerName,
-            layerCfg.traffic->tileLevel,
+            fmt::join(levels, ", "),
             tile->tileId().level()));
         tile->setTtl(std::chrono::milliseconds{0});
         return;
     }
 
-    // Get or create spatial context only after terminal request checks.
+    tile->setIdPrefix({{"tileId", static_cast<int64_t>(tile->tileId().value())}});
     auto ctx = getOrCreateContext(tile->tileId());
+    prepareRoadGrid(*ctx);
+    checkCancellation(isCancelled);
     if (layerCfg.kind == LayerKind::Traffic) {
-        generateTraffic(*ctx, layerCfg, tile);
+        generateTraffic(*ctx, layerCfg, tile, isCancelled);
     }
     else if (
         layerCfg.geometry.type == GeometryType::Polygon ||
         layerCfg.geometry.type == GeometryType::Mesh)
     {
-        generateBuildings(*ctx, layerCfg, tile);
+        generateBuildings(*ctx, layerCfg, tile, isCancelled);
     }
     else if (layerCfg.geometry.type == GeometryType::Line) {
-        generateRoads(*ctx, layerCfg, tile);
+        generateRoads(*ctx, layerCfg, tile, isCancelled);
     }
     else if (layerCfg.geometry.type == GeometryType::Point) {
-        generateIntersections(*ctx, layerCfg, tile);
+        generateIntersections(*ctx, layerCfg, tile, isCancelled);
     }
+    checkCancellation(isCancelled);
 }
 
 std::vector<LocateCandidate> GridDataSource::locate(const LocateRequest& req)
@@ -1032,46 +1067,29 @@ std::vector<LocateCandidate> GridDataSource::locate(const LocateRequest& req)
         return {};
     }
 
-    // Find the layer that contains this feature type
-    std::string layerId;
-    for (const auto& layer : config_.layers) {
-        if (layer.featureType == req.typeId_) {
-            layerId = layer.name;
-            break;
-        }
+    for (auto const& layer : config_.layers) {
+        if (layer.featureType != req.typeId_)
+            continue;
+        auto partition = TileId::fromValue(static_cast<int32_t>(*tileId));
+        if (!supportsLevel(layer, partition.level()))
+            continue;
+        MapPartitionKey key;
+        key.layer_ = LayerType::Features;
+        key.mapId_ = req.mapId_;
+        key.layerId_ = layer.name;
+        key.partitionId_ = partition;
+        return {
+            LocateCandidate(std::move(key), formatFeatureIdString(req.typeId_, req.featureId_))};
     }
-
-    if (layerId.empty()) {
-        mapget::log()
-            .warn("GridDataSource::locate() - layer not found for feature type '{}'", req.typeId_);
-        return {};
-    }
-
-    // Create the MapPartitionKey
-    MapPartitionKey mapTileKey;
-    mapTileKey.layer_ = LayerType::Features;
-    mapTileKey.mapId_ = req.mapId_;
-    mapTileKey.layerId_ = layerId;
-    mapTileKey.partitionId_ = TileId::fromValue(static_cast<int32_t>(*tileId));
-
-    mapget::log().debug(
-        "GridDataSource::locate() - Found feature '{}' in tile {} layer '{}'",
-        req.typeId_,
-        *tileId,
-        layerId);
-
-    return {
-        LocateCandidate(std::move(mapTileKey), formatFeatureIdString(req.typeId_, req.featureId_))};
+    return {};
 }
 
 void GridDataSource::generateBuildings(
-    TileSpatialContext& ctx,
+    TileSpatialContext const& ctx,
     const LayerConfig& config,
-    PartitionFeatureLayer::Ptr const& tile)
+    PartitionFeatureLayer::Ptr const& tile,
+    TileCancellationCheck const& isCancelled)
 {
-    // Lazily generate road grid first (ensures roads are always generated before buildings)
-    generateRoadGrid(ctx, config, tile);
-
     auto appendGeometry = [&](model_ptr<Feature> feature, Building const& building)
     {
         if (config.geometry.type == GeometryType::Polygon) {
@@ -1092,24 +1110,8 @@ void GridDataSource::generateBuildings(
              Point(building.minX, building.maxY, 0.0)});
     };
 
-    // Only generate buildings once for this tile
-    if (!ctx.buildings.empty()) {
-        // Buildings already generated, just recreate features
-        for (const auto& building : ctx.buildings) {
-            auto feature =
-                tile->newFeature(config.featureType, {{config.featureType + "Id", building.id}});
-
-            appendGeometry(feature, building);
-
-            // Generate attributes
-            std::mt19937 gen(ctx.seed + building.id);
-            generateAttributes(feature, config.topAttributes, gen, building.id);
-            generateLayeredAttributes(feature, config.layeredAttributes, gen, building.id);
-        }
-        return;
-    }
-
-    // Check if we have blocks to fill
+    // Building placement is deterministic for this layer. Emit into the request's
+    // tile so a cancelled fill cannot leave a partial layout in the shared context.
     if (ctx.blocks.empty()) {
         mapget::log().warn("  No blocks available for building generation");
         return;
@@ -1140,6 +1142,7 @@ void GridDataSource::generateBuildings(
 
     // Fill each block with buildings
     for (const auto& block : ctx.blocks) {
+        checkCancellation(isCancelled);
         // Apply setback to get usable area
         double usableMinX = block.minX + setback;
         double usableMaxX = block.maxX - setback;
@@ -1153,10 +1156,12 @@ void GridDataSource::generateBuildings(
         // Fill block with buildings in rows
         double row_y = usableMinY;
         while (row_y < usableMaxY) {
+            checkCancellation(isCancelled);
             double col_x = usableMinX;
             double maxHeightInRow = 0.0;
 
             while (col_x < usableMaxX) {
+                checkCancellation(isCancelled);
                 // Generate building size
                 double buildingWidthMeters = sizeDist(gen);
                 double aspect = aspectDist(gen);
@@ -1178,8 +1183,7 @@ void GridDataSource::generateBuildings(
                 building.maxY = row_y + buildingHeight;
                 building.id = buildingId++;
 
-                ctx.buildings.push_back(building);
-                totalBuildings++;
+                ++totalBuildings;
 
                 // Create feature
                 auto feature = tile->newFeature(
@@ -1216,26 +1220,27 @@ void GridDataSource::generateBuildings(
         ctx.blocks.size());
 }
 
-void GridDataSource::generateRoadGrid(
-    TileSpatialContext& ctx,
-    const LayerConfig& config,
-    PartitionFeatureLayer::Ptr const& tile)
+namespace
 {
-    // Use std::call_once to synchronize one-time road generation for this context.
-    // It retries after an exception, but the in-place builder does not roll back
-    // partial vector appends.
+void prepareRoadGrid(TileSpatialContext& ctx)
+{
+    // All layers share this bounded topology. Finish it before checking any one
+    // request's cancellation; a waiting sibling can then reuse the complete grid.
     std::call_once(
         ctx.gridGeneratedOnce,
         [&]()
         {
-            const auto lowerLeft = Point(tile->tileId().southWestWgs84());
-            const auto upperRight = Point(tile->tileId().northEastWgs84());
+            const auto lowerLeft = Point(ctx.tileId.southWestWgs84());
+            const auto upperRight = Point(ctx.tileId.northEastWgs84());
+
+            // Publish all five vectors together; call_once may retry after an allocation error.
+            std::vector<double> horizontal, vertical;
+            std::vector<Intersection> intersections;
+            std::vector<RoadSegment> roads;
+            std::vector<Block> blocks;
 
             // Convert meters to degrees
-            double metersPerDegree = 111320.0;
-            double avgLat = (lowerLeft.y + upperRight.y) / 2.0;
-            double metersPerDegreeLon = metersPerDegree *
-                std::cos(avgLat * glm::pi<double>() / 180.0);
+            constexpr double metersPerDegree = 111320.0;
 
             // Road topology currently uses fixed dimensions, independent of generic
             // geometry tuning. Both axes use the latitude degrees approximation.
@@ -1260,7 +1265,7 @@ void GridDataSource::generateRoadGrid(
             double y = lowerLeft.y;
             while (y <= upperRight.y) {
                 if (skipDist(gen) >= skipProbability) {
-                    ctx.horizontalRoadY.push_back(y);
+                    horizontal.push_back(y);
                 }
                 y += spacing;
             }
@@ -1269,108 +1274,89 @@ void GridDataSource::generateRoadGrid(
             double x = lowerLeft.x;
             while (x <= upperRight.x) {
                 if (skipDist(gen) >= skipProbability) {
-                    ctx.verticalRoadX.push_back(x);
+                    vertical.push_back(x);
                 }
                 x += spacing;
             }
 
             mapget::log().debug(
                 "Road grid: {} horizontal roads, {} vertical roads",
-                ctx.horizontalRoadY.size(),
-                ctx.verticalRoadX.size());
+                horizontal.size(),
+                vertical.size());
 
-            // Create intersections at all crossing points
+            const size_t width = vertical.size();
+            intersections.reserve(horizontal.size() * width);
             uint32_t intersectionId = 100;
-            std::map<std::pair<size_t, size_t>, uint32_t>
-                intersectionMap;  // (hIdx, vIdx) -> intersectionId
-
-            for (size_t i = 0; i < ctx.horizontalRoadY.size(); ++i) {
-                for (size_t j = 0; j < ctx.verticalRoadX.size(); ++j) {
-                    Intersection intersection;
-                    intersection.position =
-                        Point(ctx.verticalRoadX[j], ctx.horizontalRoadY[i], 0.0);
-                    intersection.id = intersectionId;
-                    intersectionMap[{i, j}] = intersectionId;
-                    ctx.intersections.push_back(intersection);
-                    intersectionId++;
+            for (double yCoord : horizontal) {
+                for (double xCoord : vertical) {
+                    intersections.push_back({Point(xCoord, yCoord, 0.0), intersectionId++, {}});
                 }
             }
 
-            // Generate road segments between intersections
+            // Row-major intersection slots give each road both endpoints directly.
+            // Emit horizontal roads first, then vertical, to keep IDs and backlink order stable.
             uint32_t roadId = 1000;
-
-            // Horizontal road segments (along each horizontal line, between vertical intersections)
-            for (size_t i = 0; i < ctx.horizontalRoadY.size(); ++i) {
-                for (size_t j = 0; j + 1 < ctx.verticalRoadX.size(); ++j) {
-                    RoadSegment road;
-                    road.start = Point(ctx.verticalRoadX[j], ctx.horizontalRoadY[i], 0.0);
-                    road.end = Point(ctx.verticalRoadX[j + 1], ctx.horizontalRoadY[i], 0.0);
-                    road.id = roadId++;
-                    road.startIntersectionId = intersectionMap[{i, j}];
-                    road.endIntersectionId = intersectionMap[{i, j + 1}];
-
-                    // Add road to intersection's connected roads
-                    for (auto& intersection : ctx.intersections) {
-                        if (intersection.id == road.startIntersectionId ||
-                            intersection.id == road.endIntersectionId) {
-                            intersection.connectedRoadIds.push_back(road.id);
-                        }
-                    }
-
-                    ctx.roads.push_back(road);
+            auto connect = [&](size_t startIndex, size_t endIndex)
+            {
+                auto& start = intersections[startIndex];
+                auto& end = intersections[endIndex];
+                RoadSegment road{};
+                road.id = roadId++;
+                road.start = start.position;
+                road.end = end.position;
+                road.startIntersectionId = start.id;
+                road.endIntersectionId = end.id;
+                start.connectedRoadIds.push_back(road.id);
+                end.connectedRoadIds.push_back(road.id);
+                roads.push_back(std::move(road));
+            };
+            for (size_t row = 0; row < horizontal.size(); ++row) {
+                for (size_t col = 0; col + 1 < width; ++col) {
+                    auto index = row * width + col;
+                    connect(index, index + 1);
                 }
             }
-
-            // Vertical road segments (along each vertical line, between horizontal intersections)
-            for (size_t j = 0; j < ctx.verticalRoadX.size(); ++j) {
-                for (size_t i = 0; i + 1 < ctx.horizontalRoadY.size(); ++i) {
-                    RoadSegment road;
-                    road.start = Point(ctx.verticalRoadX[j], ctx.horizontalRoadY[i], 0.0);
-                    road.end = Point(ctx.verticalRoadX[j], ctx.horizontalRoadY[i + 1], 0.0);
-                    road.id = roadId++;
-                    road.startIntersectionId = intersectionMap[{i, j}];
-                    road.endIntersectionId = intersectionMap[{i + 1, j}];
-
-                    // Add road to intersection's connected roads
-                    for (auto& intersection : ctx.intersections) {
-                        if (intersection.id == road.startIntersectionId ||
-                            intersection.id == road.endIntersectionId) {
-                            intersection.connectedRoadIds.push_back(road.id);
-                        }
-                    }
-
-                    ctx.roads.push_back(road);
+            for (size_t col = 0; col < width; ++col) {
+                for (size_t row = 0; row + 1 < horizontal.size(); ++row) {
+                    auto index = row * width + col;
+                    connect(index, index + width);
                 }
             }
 
             // Extract blocks between roads
-            for (size_t i = 0; i + 1 < ctx.horizontalRoadY.size(); ++i) {
-                for (size_t j = 0; j + 1 < ctx.verticalRoadX.size(); ++j) {
+            for (size_t i = 0; i + 1 < horizontal.size(); ++i) {
+                for (size_t j = 0; j + 1 < vertical.size(); ++j) {
                     Block block;
-                    block.minX = ctx.verticalRoadX[j] + roadWidth / 2.0;
-                    block.maxX = ctx.verticalRoadX[j + 1] - roadWidth / 2.0;
-                    block.minY = ctx.horizontalRoadY[i] + roadWidth / 2.0;
-                    block.maxY = ctx.horizontalRoadY[i + 1] - roadWidth / 2.0;
-                    ctx.blocks.push_back(block);
+                    block.minX = vertical[j] + roadWidth / 2.0;
+                    block.maxX = vertical[j + 1] - roadWidth / 2.0;
+                    block.minY = horizontal[i] + roadWidth / 2.0;
+                    block.maxY = horizontal[i + 1] - roadWidth / 2.0;
+                    blocks.push_back(block);
                 }
             }
 
             mapget::log().debug(
                 "Generated {} intersections, {} road segments, {} blocks",
-                ctx.intersections.size(),
-                ctx.roads.size(),
-                ctx.blocks.size());
+                intersections.size(),
+                roads.size(),
+                blocks.size());
+
+            ctx.horizontalRoadY = std::move(horizontal);
+            ctx.verticalRoadX = std::move(vertical);
+            ctx.intersections = std::move(intersections);
+            ctx.roads = std::move(roads);
+            ctx.blocks = std::move(blocks);
         });
 }
 
-void GridDataSource::generateRoads(
-    TileSpatialContext& ctx,
-    const LayerConfig& config,
-    PartitionFeatureLayer::Ptr const& tile)
-{
-    // Lazily generate road grid structure first
-    generateRoadGrid(ctx, config, tile);
+}  // namespace
 
+void GridDataSource::generateRoads(
+    TileSpatialContext const& ctx,
+    const LayerConfig& config,
+    PartitionFeatureLayer::Ptr const& tile,
+    TileCancellationCheck const& isCancelled)
+{
     // An empty topology has no feature payload to recreate for this request.
     if (ctx.roads.empty()) {
         mapget::log().error("  Road grid generated but no roads created!");
@@ -1382,6 +1368,7 @@ void GridDataSource::generateRoads(
 
     // Recreate features for all roads
     for (const auto& road : ctx.roads) {
+        checkCancellation(isCancelled);
         auto feature = tile->newFeature(config.featureType, {{config.featureType + "Id", road.id}});
 
         // Create straight line (no jitter for grid roads)
@@ -1423,16 +1410,14 @@ void GridDataSource::generateRoads(
 }
 
 void GridDataSource::generateTraffic(
-    TileSpatialContext& ctx,
+    TileSpatialContext const& ctx,
     const LayerConfig& config,
-    PartitionFeatureLayer::Ptr const& tile)
+    PartitionFeatureLayer::Ptr const& tile,
+    TileCancellationCheck const& isCancelled)
 {
     constexpr size_t maxTrafficFeatures = 10'000;
     const auto& traffic = *config.traffic;
 
-    // Publish the stable topology before choosing the snapshot bucket. The topology
-    // can be expensive on a cold context and must not consume most of a traffic epoch.
-    generateRoadGrid(ctx, config, tile);
     if (ctx.roads.size() > maxTrafficFeatures) {
         tile->setError(fmt::format(
             "Grid traffic layer '{}' exceeds the {} feature safety cap ({} roads).",
@@ -1479,6 +1464,7 @@ void GridDataSource::generateTraffic(
     }
 
     for (size_t index = 0; index < ctx.roads.size(); ++index) {
+        checkCancellation(isCancelled);
         const auto& road = ctx.roads[index];
         const auto& sample = samples[index];
         auto feature =
@@ -1520,13 +1506,11 @@ void GridDataSource::generateTraffic(
 }
 
 void GridDataSource::generateIntersections(
-    TileSpatialContext& ctx,
+    TileSpatialContext const& ctx,
     const LayerConfig& config,
-    PartitionFeatureLayer::Ptr const& tile)
+    PartitionFeatureLayer::Ptr const& tile,
+    TileCancellationCheck const& isCancelled)
 {
-    // Lazily generate road grid first (which creates intersections)
-    generateRoadGrid(ctx, config, tile);
-
     if (ctx.intersections.empty()) {
         mapget::log().warn("  No intersections to generate");
         return;
@@ -1534,6 +1518,7 @@ void GridDataSource::generateIntersections(
 
     // Create intersection features
     for (const auto& intersection : ctx.intersections) {
+        checkCancellation(isCancelled);
         auto feature =
             tile->newFeature(config.featureType, {{config.featureType + "Id", intersection.id}});
 

@@ -10,6 +10,8 @@ namespace mapget
 {
     /** Called after `serve` has bound its listener, with the configured host and actual port. */
     using ServeStartedCallback = std::function<void(std::string const&, std::uint16_t)>;
+    /** Optional embedding transport for HTTP(S) GeoJSON metadata and tile bodies. */
+    using GeoJsonEndpointTextFetcher = std::function<std::string(std::string const&)>;
 
     /**
      * Run the mapget command-line interface.
@@ -22,7 +24,8 @@ namespace mapget
         std::vector<std::string> args,
         bool requireSubcommand = true,
         std::function<void(CLI::App&)> additionalCommandLineSetupFun = {},
-        ServeStartedCallback serveStartedCallback = {});
+        ServeStartedCallback serveStartedCallback = {},
+        GeoJsonEndpointTextFetcher geoJsonEndpointTextFetcher = {});
 
     bool isPostConfigEndpointEnabled();
     bool isGetConfigEndpointEnabled();

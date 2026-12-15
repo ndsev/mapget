@@ -6,6 +6,7 @@
 #include "authorization.h"
 
 #include "mapget/model/featurelayer.h"
+#include "mapget/model/display-labels.h"
 #include "mapget/model/sourcedatalayer.h"
 
 #include <chrono>
@@ -202,7 +203,14 @@ public:
         // Nothing to do.
     }
 
+    /** Set literal source captions before registering this datasource. */
+    void setDisplayLabels(DataSourceLabels labels);
+
+    /** Source captions also apply to layers contributed by add-ons. */
+    [[nodiscard]] DataSourceLabels const& displayLabels() const;
+
 protected:
+    DataSourceLabels displayLabels_;
     /** Last dictionary ID persisted by the cache, used for differential remote updates. */
     static StringId
     cachedStringPoolOffset(std::string const& stringPoolId, Cache::Ptr const& cache);

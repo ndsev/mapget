@@ -93,12 +93,13 @@ protected:
 /**
  * Represents an attribute or relation validity with respect to a feature's geometry.
  */
-class Validity : public simfil::ProceduralObject<7, Validity, PartitionFeatureLayer>
+class Validity : public simfil::ProceduralObject<8, Validity, PartitionFeatureLayer>
 {
     friend class PartitionFeatureLayer;
     friend class PointNode;
     friend class AttrPointIndex;
     friend class AttrPointIndexRange;
+    friend class AttributeValidityView;
 
 public:
     using Direction = ValidityData::Direction;
@@ -149,6 +150,13 @@ public:
      */
     [[nodiscard]] GeometryOffsetType geometryOffsetType() const;
     [[nodiscard]] GeometryDescriptionType geometryDescriptionType() const;
+
+    /** Labels the location of an attribute value, e.g. "drivepath-speed-point".
+     * The tag belongs to this Validity. A geometry vertex can have several readings
+     * at the same position. Shape-point coverage is determined by untagged assignments. */
+    [[nodiscard]] std::optional<std::string_view> tag() const;
+    /** Materialize only this occurrence when setting a nonempty tag; empty clears it. */
+    void setTag(std::string_view tag);
 
     /** Referenced layer-local geometry name used for validity resolution. */
     [[nodiscard]] std::optional<std::string_view> geometryName() const;
@@ -238,6 +246,9 @@ public:
      * or prefer an unnamed line and then the first line when no name was supplied.
      * A missing local feature reference retains the supplied collection; foreign
      * map references require external resolution and return empty here.
+     * For a record-derived marker, pass the host collection used by AttributeValidityView.
+     * This resolves where to draw the marker. Its value and raw record path are available
+     * from AttributeValidityView::markerSample() at the same public validity index.
      * The return value may be one of the following:
      * - Empty points when no usable geometry is available. Some failure paths set
      *   error; it is not cleared at entry or guaranteed to change on every failure.
@@ -258,7 +269,7 @@ protected:
 
 public:
     explicit Validity(simfil::detail::mp_key key)
-        : simfil::ProceduralObject<7, Validity, PartitionFeatureLayer>(key)
+        : simfil::ProceduralObject<8, Validity, PartitionFeatureLayer>(key)
     {
     }
     Validity(Direction direction,
@@ -276,9 +287,30 @@ public:
         simfil::ModelNodeAddress a,
         simfil::detail::mp_key key);
 
+    /** Reconstitute a read-only point marker after ModelNode slicing. */
+    Validity(simfil::ModelNode const& marker, simfil::detail::mp_key key);
+
     Validity() = delete;
 
 protected:
+    /** A public source offset and its resolved position on the original geometry. A
+     * logical point can carry an authored coordinate rather than lie on the chord. */
+    struct MarkerPlacement
+    {
+        GeometryOffsetType offsetType;
+        double sourceOffset;
+        double sourceVertex;
+        bool namedGeometry;
+        bool planar;
+        std::optional<Point> explicitPosition;
+    };
+    static model_ptr<Validity> view(
+        model_ptr<Geometry> const& geometry,
+        uint32_t ordinal,
+        simfil::StringId tag,
+        MarkerPlacement const& placement);
+    void exposeFields();
+
     /**
      * Materialize one direction-only occurrence and replace its collection slot.
      * Requires the owner context supplied by MultiValidity; detached simple views
@@ -442,4 +474,37 @@ private:
     using simfil::BaseArray<PartitionFeatureModelLayerBase, Validity>::BaseArray;
 };
 
+/** Attribute-local link. Key lookup follows the target, while enumeration and GeoJSON
+ * expose only the ordinal so the geometry occurs exactly once in the feature. */
+class ValidityReference
+    : public simfil::ProceduralObject<1, ValidityReference, PartitionFeatureLayer>
+{
+    friend class PartitionFeatureLayer;
+
+public:
+    struct Data
+    {
+        MODEL_COLUMN_TYPE(8);
+        simfil::ModelNodeAddress attribute_;
+        uint32_t index_;
+    };
+
+    explicit ValidityReference(simfil::detail::mp_key key) : ProceduralObject(key) {}
+    ValidityReference(
+        Data const& data,
+        simfil::ModelConstPtr layer,
+        simfil::ModelNodeAddress address,
+        simfil::detail::mp_key key);
+
+    /** Ordinal in the owning attribute's stored MultiValidity, including singleton ordinal
+     * zero. appendTaggedValidities() supplies ordinals suitable for persistent references.
+     * A marker synthesized from a record exists only in AttributeValidityView. */
+    [[nodiscard]] uint32_t index() const { return data_->index_; }
+    /** Follow the slot rather than an immutable target address: a simple validity may upgrade. */
+    [[nodiscard]] model_ptr<Validity> validity() const;
+    [[nodiscard]] simfil::ModelNode::Ptr get(simfil::StringId const& field) const override;
+
+private:
+    Data const* data_ = nullptr;
+};
 }

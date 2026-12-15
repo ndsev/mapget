@@ -1,12 +1,27 @@
 #pragma once
+#include <chrono>
 #include <filesystem>
+#include <stdexcept>
 #include <string>
+#include <thread>
 
 namespace mapget
 {
 
 namespace test
 {
+
+/** Return immediately if ready, otherwise poll until the test deadline. */
+template<typename Predicate>
+void waitForCondition(Predicate pred, std::chrono::milliseconds timeout = std::chrono::seconds(30))
+{
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    while (!pred()) {
+        if (std::chrono::steady_clock::now() >= deadline)
+            throw std::runtime_error("Timeout waiting for condition.");
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+}
 
 std::string generateTimestampedDirectoryName(const std::string& baseName);
 

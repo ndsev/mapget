@@ -115,8 +115,8 @@ nlohmann::json HttpService::Impl::statusSnapshot() const
         }
         cacheBytes += memory->value("sqlite-owned-bytes", uint64_t{0});
     }
-    auto const transportBytes =
-        websocket.value("pending-controller-allocated-bytes", uint64_t{0}) +
+    auto const transportBytes = websocket.value("pending-controller-allocated-bytes", uint64_t{0}) +
+        websocket.value("request-index-allocated-bytes", uint64_t{0}) +
         httpStreams.value("pending-capacity-bytes", uint64_t{0}) + schemaBytes;
     auto const knownBytes =
         serviceMemory.value("known-current-bytes", uint64_t{0}) +

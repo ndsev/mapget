@@ -10,7 +10,10 @@ namespace mapget::detail
 class IncomingRequestExecution : public std::enable_shared_from_this<IncomingRequestExecution>
 {
 public:
-    /** Admit exact roots and asynchronously load their target and provider partitions. */
+    /** Validate the original incoming inspection before output selection reduces its roots. */
+    static bool validRequest(FeatureLayerFilterTilesRequest const& request);
+
+    /** Asynchronously load validated targets and their provider partitions. */
     static bool start(
         Service::Impl& service,
         FeatureLayerFilterTilesRequest::Ptr request,

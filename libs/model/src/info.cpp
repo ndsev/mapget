@@ -1,4 +1,5 @@
 #include "info.h"
+#include "display-labels.h"
 #include <picosha2.h>
 #include <bit>
 #include "layerschema.h"
@@ -7,6 +8,7 @@
 #include "stream.h"
 
 #include <tuple>
+#include <limits>
 #include <random>
 #include <sstream>
 #include <charconv>
@@ -16,6 +18,17 @@
 
 namespace mapget
 {
+
+namespace
+{
+std::optional<std::string> importedCaption(nlohmann::json const& metadata, char const* key)
+{
+    auto field = metadata.find(key);
+    return field != metadata.end() && field->is_string() ?
+        normalizedDisplayLabel(field->get_ref<std::string const&>()) :
+        std::nullopt;
+}
+}  // namespace
 
 MapFormat MapFormat::fromJson(nlohmann::json const& json)
 {
@@ -388,22 +401,133 @@ nlohmann::json FeatureTypeInfo::toJson() const
     return nlohmann::json{{"name", name_}, {"uniqueIdCompositions", idCompositions}};
 }
 
+SpatialExtent SpatialExtent::fromJson(nlohmann::json const& json)
+{
+    // std::array conversion otherwise ignores trailing values, accepting malformed extents.
+    auto const& bounds = json.at("bounds");
+    if (!bounds.is_array() || bounds.size() != 4)
+        throw std::invalid_argument("Spatial extent bounds need exactly four coordinates");
+    auto ring = [](nlohmann::json const& value) {
+        if (!value.is_array()) throw std::invalid_argument("Spatial extent ring must be an array");
+        for (auto const& position : value)
+            if (!position.is_array() || position.size() != 2)
+                throw std::invalid_argument("Spatial extent position needs exactly two coordinates");
+    };
+    if (json.contains("exterior")) ring(json.at("exterior"));
+    if (json.contains("holes")) {
+        if (!json.at("holes").is_array()) throw std::invalid_argument("Spatial extent holes must be an array");
+        for (auto const& hole : json.at("holes")) ring(hole);
+    }
+    SpatialExtent result{json.at("bounds").get<std::array<double, 4>>()};
+    if (json.contains("exterior"))
+        result.exterior_ = json.at("exterior").get<std::vector<std::array<double, 2>>>();
+    if (json.contains("holes"))
+        result.holes_ = json.at("holes").get<std::vector<std::vector<std::array<double, 2>>>>();
+    return result;
+}
+
+nlohmann::json SpatialExtent::toJson() const
+{
+    nlohmann::json result{{"bounds", bounds_}};
+    if (exterior_) result["exterior"] = *exterior_;
+    if (!holes_.empty()) result["holes"] = holes_;
+    return result;
+}
+
+namespace
+{
+uint64_t maskCells(Coverage const& c)
+{
+    if (!c.min_.isValid() || !c.max_.isValid() || c.min_.level() != c.max_.level() ||
+        c.min_.x() > c.max_.x() || c.min_.y() > c.max_.y())
+        throw std::invalid_argument("Invalid bounds for packed coverage mask.");
+    return (uint64_t(c.max_.x()) - c.min_.x() + 1) * (uint64_t(c.max_.y()) - c.min_.y() + 1);
+}
+
+void readMask(Coverage& c, nlohmann::json const& json)
+{
+    if (json.contains("filled"))
+        throw std::invalid_argument("Duplicate coverage mask.");
+    auto const cells = maskCells(c);
+    auto const& hex = json.at("filledBits").get_ref<std::string const&>();
+    if (hex.size() != 2 * ((cells + 7) / 8))
+        throw std::invalid_argument("Packed coverage mask length does not match bounds.");
+    auto nibble = [](char ch) -> unsigned
+    {
+        if (ch >= '0' && ch <= '9')
+            return ch - '0';
+        if (ch >= 'a' && ch <= 'f')
+            return ch - 'a' + 10;
+        if (ch >= 'A' && ch <= 'F')
+            return ch - 'A' + 10;
+        throw std::invalid_argument("Invalid hexadecimal coverage mask.");
+    };
+    c.filled_.reserve(cells);
+    for (size_t i = 0; i < hex.size(); i += 2) {
+        auto byte = (nibble(hex[i]) << 4) | nibble(hex[i + 1]);
+        for (size_t b = 0; b < 8 && c.filled_.size() < cells; ++b, byte >>= 1)
+            c.filled_.push_back(byte & 1);
+        if (byte)
+            throw std::invalid_argument("Nonzero coverage mask padding.");
+    }
+}
+
+nlohmann::json compactCoverage(Coverage const& c)
+{
+    if (c.min_ == c.max_ && c.filled_.empty())
+        return c.min_.value();
+    nlohmann::json out{{"min", c.min_.value()}, {"max", c.max_.value()}};
+    if (c.filled_.empty())
+        return out;
+    // Keep malformed producer metadata inspectable, with the original mask length.
+    if (!c.min_.isValid() || !c.max_.isValid() || c.min_.level() != c.max_.level() ||
+        c.min_.x() > c.max_.x() || c.min_.y() > c.max_.y() || c.filled_.size() != maskCells(c))
+        return c.toJson();
+    static constexpr std::string_view digits{"0123456789abcdef"};
+    std::string hex;
+    hex.reserve(2 * ((c.filled_.size() + 7) / 8));
+    for (size_t i = 0; i < c.filled_.size(); i += 8) {
+        unsigned byte = 0;
+        for (size_t b = 0; b < 8 && i + b < c.filled_.size(); ++b)
+            if (c.filled_[i + b])
+                byte |= 1U << b;
+        hex.push_back(digits[byte >> 4]);
+        hex.push_back(digits[byte & 15]);
+    }
+    out["filledBits"] = std::move(hex);
+    return out;
+}
+}  // namespace
 Coverage Coverage::fromJson(const nlohmann::json& j)
 {
+    // nlohmann numeric conversions narrow unchecked. Reject before conversion so
+    // malformed metadata cannot become an authoritative, unrelated tile range.
+    auto packed = [](nlohmann::json const& value) -> int32_t {
+        if (!value.is_number_integer() ||
+            (value.is_number_unsigned() && value.get<uint64_t>() > uint64_t(std::numeric_limits<int32_t>::max())) ||
+            (!value.is_number_unsigned() && (value.get<int64_t>() < std::numeric_limits<int32_t>::min() ||
+                value.get<int64_t>() > std::numeric_limits<int32_t>::max())))
+            throw std::invalid_argument("Coverage tile ID must be a signed 32-bit integer");
+        return value.get<int32_t>();
+    };
     try {
         if (j.is_number_integer() || j.is_number_unsigned()) {
             // A bare integer is shorthand for a single covered packed tile.
-            auto tileId = j.get<int32_t>();
+            auto tileId = packed(j);
             return {
                 TileId::fromValue(tileId),
                 TileId::fromValue(tileId),
                 std::vector<bool>()
             };
         }
-        return {
-            TileId::fromValue(j.at("min").get<int32_t>()),
-            TileId::fromValue(j.at("max").get<int32_t>()),
-            j.value("filled", std::vector<bool>())};
+        Coverage result{
+            TileId::fromValue(packed(j.at("min"))),
+            TileId::fromValue(packed(j.at("max")))};
+        if (j.contains("filledBits"))
+            readMask(result, j);
+        else
+            result.filled_ = j.value("filled", std::vector<bool>{});
+        return result;
     }
     catch (nlohmann::json::out_of_range const& e) {
         throw missing_field(e.what(), "Coverage");
@@ -441,20 +565,104 @@ std::shared_ptr<LayerInfo> LayerInfo::fromJson(
     return result;
 }
 
+namespace
+{
+void readCoverageGeometry(CoverageGeometry& geometry, nlohmann::json const& j)
+{
+    if (!j.is_object())
+        throw std::invalid_argument("Coverage domain must be an object.");
+    if (j.contains("coverageComplete"))
+        geometry.coverageComplete_ = j.at("coverageComplete").get<bool>();
+    if (j.contains("coverage")) {
+        if (!j.at("coverage").is_array())
+            throw std::invalid_argument("coverage must be an array.");
+        for (auto const& item : j.at("coverage"))
+            geometry.coverage_.push_back(Coverage::fromJson(item));
+    }
+    if (j.contains("spatialExtent")) {
+        if (!j.at("spatialExtent").is_array())
+            throw std::invalid_argument("spatialExtent must be an array.");
+        geometry.spatialExtent_.emplace();
+        for (auto const& extent : j.at("spatialExtent"))
+            geometry.spatialExtent_->push_back(SpatialExtent::fromJson(extent));
+    }
+    if (j.contains("coverageByLevel")) {
+        auto const& domains = j.at("coverageByLevel");
+        if (!domains.is_object())
+            throw std::invalid_argument("coverageByLevel must be an object.");
+        geometry.coverageByLevel_.emplace();
+        for (auto const& [key, value] : domains.items()) {
+            auto level = std::stoi(key);
+            if (level < 0 || level > 15 || std::to_string(level) != key)
+                throw std::invalid_argument("coverageByLevel keys must be levels in 0..15.");
+            auto& domain = geometry.coverageByLevel_->operator[](level);
+            domain.complete_ = value.value("complete", false);
+            auto const& cells = value.at("coverage");
+            if (!cells.is_array())
+                throw std::invalid_argument("Level coverage must be an array.");
+            for (auto const& cell : cells)
+                domain.coverage_.push_back(Coverage::fromJson(cell));
+        }
+    }
+}
+
+void writeCoverageGeometry(nlohmann::json& out, CoverageGeometry const& geometry, bool compact)
+{
+    auto ranges = [compact](std::vector<Coverage> const& entries)
+    {
+        auto cells = nlohmann::json::array();
+        for (auto const& c : entries)
+            cells.push_back(compact ? compactCoverage(c) : c.toJson());
+        return cells;
+    };
+    out["coverage"] = ranges(geometry.coverage_);
+    if (geometry.coverageComplete_)
+        out["coverageComplete"] = *geometry.coverageComplete_;
+    if (geometry.coverageByLevel_) {
+        auto& levels = out["coverageByLevel"] = nlohmann::json::object();
+        for (auto const& [level, domain] : *geometry.coverageByLevel_) {
+            levels[std::to_string(level)] = {
+                {"complete", domain.complete_},
+                {"coverage", ranges(domain.coverage_)}};
+        }
+    }
+    if (geometry.spatialExtent_) {
+        auto& extents = out["spatialExtent"] = nlohmann::json::array();
+        for (auto const& extent : *geometry.spatialExtent_)
+            extents.push_back(extent.toJson());
+    }
+}
+
+std::vector<std::shared_ptr<const CoverageDomain>> readCoverageDomains(nlohmann::json const& source)
+{
+    std::vector<std::shared_ptr<const CoverageDomain>> domains;
+    auto table = source.find("coverageDomains");
+    if (table != source.end() && table->is_array()) {
+        domains.reserve(table->size());
+        for (auto const& row : *table) {
+            auto domain = std::make_shared<CoverageDomain>();
+            try {
+                readCoverageGeometry(*domain, row);
+            }
+            catch (std::exception const& error) {
+                log().warn("Invalid shared coverage domain {}: {}", domains.size(), error.what());
+                domain.reset();
+            }
+            domains.push_back(std::move(domain));
+        }
+    }
+    return domains;
+}
+}  // namespace
 std::shared_ptr<LayerInfo>
 LayerInfo::fromJsonMetadata(nlohmann::json const& j, std::string const& layerId)
 {
     try {
         const auto type = j.value("type", LayerType::Features);
 
-        std::vector<Coverage> coverages;
-        if (j.contains("coverage"))
-            for (auto& item : j.at("coverage")) {
-                coverages.push_back(Coverage::fromJson(item));
-            }
-
         auto result = std::make_shared<LayerInfo>();
         result->layerId_ = j.value("layerId", layerId);
+        result->layerLabel_ = importedCaption(j, "layerLabel");
         result->type_ = type;
         auto kind = j.value("partitionKind", std::string("tile"));
         if (kind != "tile" && kind != "object")
@@ -467,7 +675,19 @@ LayerInfo::fromJsonMetadata(nlohmann::json const& j, std::string const& layerId)
             result->tileAssociationLevel_ = level.get<int>();
         }
         result->zoomLevels_ = j.value("zoomLevels", std::vector<int>());
-        result->coverage_ = std::move(coverages);
+        result->zoomLevelsKnown_ = j.contains("zoomLevels") &&
+            j.value("zoomLevelsKnown", !result->zoomLevels_.empty());
+        // Optional coverage must never make otherwise usable payloads inaccessible.
+        try {
+            result->serviceMetadata_ = j.value("serviceMetadata", false);
+            readCoverageGeometry(*result, j);
+        }
+        catch (std::exception const& error) {
+            result->coverageComplete_ = false;
+            result->spatialExtent_.reset();
+            result->coverageByLevel_.reset();
+            log().warn("Invalid optional coverage for layer {}: {}", result->layerId_, error.what());
+        }
         result->canRead_ = j.value("canRead", true);
         result->canWrite_ = j.value("canWrite", false);
         if (j.contains("defaultVisible")) result->defaultVisible_ = j.at("defaultVisible").get<bool>();
@@ -482,17 +702,14 @@ LayerInfo::fromJsonMetadata(nlohmann::json const& j, std::string const& layerId)
 
 nlohmann::json LayerInfo::toJson() const
 {
-    std::vector<nlohmann::json> coverages;
-    coverages.reserve(coverage_.size());
-    for (const auto& item : coverage_) {
-        coverages.push_back(item.toJson());
-    }
+    return toJson(std::nullopt);
+}
 
+nlohmann::json LayerInfo::toJson(std::optional<size_t> domainIndex) const
+{
     auto result = nlohmann::json{
         {"layerId", layerId_},
         {"type", type_},
-        {"zoomLevels", zoomLevels_},
-        {"coverage", coverages},
         {"canRead", canRead_},
         {"canWrite", canWrite_},
         {"version", version_.toJson()}};
@@ -502,21 +719,76 @@ nlohmann::json LayerInfo::toJson() const
         result["tileAssociationLevel"] = *tileAssociationLevel_;
     if (defaultVisible_)
         result["defaultVisible"] = *defaultVisible_;
+    if (layerLabel_) result["layerLabel"] = *layerLabel_;
+    if (!zoomLevels_.empty() || zoomLevelsKnown_)
+        result["zoomLevels"] = zoomLevels_;
+    if (zoomLevelsKnown_ != !zoomLevels_.empty())
+        result["zoomLevelsKnown"] = zoomLevelsKnown_;
+    if (serviceMetadata_) result["serviceMetadata"] = true;
+    if (domainIndex) {
+        result["coverageDomain"] = *domainIndex;
+        // Old readers retain the producer's coarse overview and never mistake it for exact
+        // coverage.
+        auto& legacy = result["coverage"] = nlohmann::json::array();
+        for (auto const& range : coverage_)
+            legacy.push_back(range.toJson());
+        if (coverageComplete_ == false)
+            result["coverageComplete"] = false;
+    }
+    else {
+        writeCoverageGeometry(result, coverageGeometry(), false);
+        if (coverageDomain_ && coverageComplete_ == false) {
+            result["coverageComplete"] = false;
+            if (auto levels = result.find("coverageByLevel"); levels != result.end())
+                for (auto& level : *levels)
+                    level["complete"] = false;
+        }
+    }
     return result;
 }
 
+namespace
+{
+void addCoverageMemory(MemoryUsageBreakdown& result, CoverageGeometry const& geometry)
+{
+    result.add("coverage", vectorMemoryUsage(geometry.coverage_));
+    for (auto const& coverage : geometry.coverage_) {
+        auto const logicalBytes = (coverage.filled_.size() + 7) / 8;
+        auto const allocatedBytes = (coverage.filled_.capacity() + 7) / 8;
+        result.add("coverage-bits", {logicalBytes, allocatedBytes});
+    }
+    if (geometry.coverageByLevel_) {
+        auto bytes = geometry.coverageByLevel_->size() *
+            (sizeof(std::map<int, LevelCoverage>::value_type) + 3 * sizeof(void*));
+        result.add("coverage-levels", {bytes, bytes});
+        for (auto const& [level, domain] : *geometry.coverageByLevel_) {
+            result.add("level-coverage", vectorMemoryUsage(domain.coverage_));
+            for (auto const& coverage : domain.coverage_) {
+                result.add("coverage-bits", {(coverage.filled_.size() + 7) / 8,
+                    (coverage.filled_.capacity() + 7) / 8});
+            }
+        }
+    }
+    if (geometry.spatialExtent_) {
+        result.add("spatial-extents", vectorMemoryUsage(*geometry.spatialExtent_));
+        for (auto const& extent : *geometry.spatialExtent_) {
+            if (extent.exterior_) result.add("spatial-rings", vectorMemoryUsage(*extent.exterior_));
+            result.add("spatial-holes", vectorMemoryUsage(extent.holes_));
+            for (auto const& hole : extent.holes_)
+                result.add("spatial-rings", vectorMemoryUsage(hole));
+        }
+    }
+}
+}  // namespace
 MemoryUsageBreakdown LayerInfo::memoryUsage() const
 {
     MemoryUsageBreakdown result;
     result.add("object", {sizeof(LayerInfo), sizeof(LayerInfo)});
     result.add("layer-id", stringMemoryUsage(layerId_));
+    if (layerLabel_)
+        result.add("layer-label", stringMemoryUsage(*layerLabel_));
     result.add("zoom-levels", vectorMemoryUsage(zoomLevels_));
-    result.add("coverage", vectorMemoryUsage(coverage_));
-    for (auto const& coverage : coverage_) {
-        auto const logicalBytes = (coverage.filled_.size() + 7) / 8;
-        auto const allocatedBytes = (coverage.filled_.capacity() + 7) / 8;
-        result.add("coverage-bits", {logicalBytes, allocatedBytes});
-    }
+    addCoverageMemory(result, *this);
     // The service accounts unique MapSchema owners once, not once for each layer/source.
     return result;
 }
@@ -529,6 +801,14 @@ simfil::model_ptr<LayerSchema> LayerInfo::layerSchema() const
 std::shared_ptr<MapSchema const> LayerInfo::schemaOwner() const
 {
     return schemaOwner_;
+}
+
+bool LayerInfo::acceptsPartition(PartitionId partition) const
+{
+    if (partition.kind() != partitionKind_)
+        return false;
+    return partition.kind() != PartitionKind::Tile || partition.value() != 0 ||
+        (type_ == LayerType::SourceData && (serviceMetadata_ || layerId_.starts_with("Metadata-")));
 }
 
 void LayerInfo::validateIdentifiers() const
@@ -605,6 +885,7 @@ DataSourceInfo DataSourceInfo::fromJson(const nlohmann::json& j, SchemaResolveFu
         if (schemaId.empty())
             hashValue(format.toJson());
         std::unordered_map<std::string, std::shared_ptr<LayerInfo>> layers;
+        auto domains = readCoverageDomains(j);
         for (auto& item : j.at("layers").items()) {
             validateIdentifierName("layer id", item.key());
             if (!schemaId.empty() &&
@@ -613,6 +894,19 @@ DataSourceInfo DataSourceInfo::fromJson(const nlohmann::json& j, SchemaResolveFu
                 throw std::invalid_argument(
                     "Schema references and inline legacy declarations must not be mixed.");
             layers[item.key()] = LayerInfo::fromJsonMetadata(item.value(), item.key());
+            if (auto ref = item.value().find("coverageDomain"); ref != item.value().end()) {
+                auto& layer = *layers.at(item.key());
+                if (ref->is_number_integer() && *ref >= 0 && ref->get<uint64_t>() < domains.size())
+                    layer.coverageDomain_ = domains[ref->get<size_t>()];
+                if (!layer.coverageDomain_) {
+                    layer.coverageComplete_ = false;
+                    layer.spatialExtent_.reset();
+                    layer.coverageByLevel_.reset();
+                    log().warn(
+                        "Unresolved coverage domain for layer {}; treating coverage as a hint.",
+                        item.key());
+                }
+            }
             if (schemaId.empty()) {
                 hashValue(item.key());
                 hashValue(item.value().value("type", LayerType::Features));
@@ -634,6 +928,7 @@ DataSourceInfo DataSourceInfo::fromJson(const nlohmann::json& j, SchemaResolveFu
         DataSourceInfo result;
         result.stringPoolId_ = std::move(stringPoolId);
         result.mapId_ = j.at("mapId").get<std::string>();
+        result.mapLabel_ = importedCaption(j, "mapLabel");
         result.layers_ = std::move(layers);
         result.maxParallelJobs_ = j.value("maxParallelJobs", 8);
         result.isAddOn_ = j.value("addOn", false);
@@ -675,21 +970,41 @@ DataSourceInfo DataSourceInfo::fromJson(const nlohmann::json& j, SchemaResolveFu
 
 nlohmann::json DataSourceInfo::toJson() const
 {
-    nlohmann::json layersJson;
-    for (const auto& [layerName, layerPtr] : layers_) {
-        layersJson[layerName] = layerPtr->toJson();
+    auto layersJson = nlohmann::json::object();
+    auto domains = nlohmann::json::array();
+    std::map<CoverageDomain const*, size_t> indices;
+    // Stable technical layer order gives the table stable reference numbers.
+    std::map<std::string_view, LayerInfo const*> ordered;
+    for (auto const& [name, layer] : layers_)
+        ordered.emplace(name, layer.get());
+    for (auto const& [name, layer] : ordered) {
+        std::optional<size_t> index;
+        if (auto domain = layer->coverageDomain_.get()) {
+            auto [entry, inserted] = indices.try_emplace(domain, domains.size());
+            index = entry->second;
+            if (inserted) {
+                auto row = nlohmann::json::object();
+                writeCoverageGeometry(row, *domain, true);
+                domains.push_back(std::move(row));
+            }
+        }
+        layersJson[std::string(name)] = layer->toJson(index);
     }
 
-    return nlohmann::json{
+    auto result = nlohmann::json{
         {"stringPoolId", stringPoolId_},
         {"mapId", mapId_},
-        {"layers", layersJson},
+        {"layers", std::move(layersJson)},
         {"maxParallelJobs", maxParallelJobs_},
         {"addOn", isAddOn_},
         {"mapFormat", mapFormat_.toJson()},
         {"schemaId", schemaId_},
         {"extraJsonAttachment", extraJsonAttachment_},
         {"protocolVersion", effectiveDataSourceProtocolVersion(protocolVersion_).toJson()}};
+    if (!domains.empty())
+        result["coverageDomains"] = std::move(domains);
+    if (mapLabel_) result["mapLabel"] = *mapLabel_;
+    return result;
 }
 
 void DataSourceInfo::setMapSchema(std::shared_ptr<MapSchema const> schema)
@@ -737,12 +1052,13 @@ void DataSourceInfo::validateSchema() const
     }
 }
 
-MemoryUsageBreakdown DataSourceInfo::memoryUsage() const
+MemoryUsageBreakdown DataSourceInfo::memoryUsage(bool includePreparedCoverage) const
 {
     MemoryUsageBreakdown result;
     result.add("object", {sizeof(DataSourceInfo), sizeof(DataSourceInfo)});
     result.add("string-pool-id", stringMemoryUsage(stringPoolId_));
     result.add("map-id", stringMemoryUsage(mapId_));
+    if (mapLabel_) result.add("map-label", stringMemoryUsage(*mapLabel_));
     result.add("schema-id", stringMemoryUsage(schemaId_));
     result.add("format", stringMemoryUsage(mapFormat_.name_));
     result.add("format", stringMemoryUsage(mapFormat_.version_));
@@ -760,8 +1076,19 @@ MemoryUsageBreakdown DataSourceInfo::memoryUsage() const
         layers_.bucket_count() * sizeof(void*) +
             layers_.size() * (sizeof(decltype(layers_)::value_type) + 2 * sizeof(void*)),
     });
+    std::set<CoverageDomain const*> countedDomains;
     for (auto const& [layerId, layer] : layers_) {
         result.add("layer-index-keys", stringMemoryUsage(layerId));
+        if (layer && layer->coverageDomain_ &&
+            countedDomains.insert(layer->coverageDomain_.get()).second)
+        {
+            result.add("coverage-domain", {sizeof(CoverageDomain), sizeof(CoverageDomain)});
+            addCoverageMemory(result, *layer->coverageDomain_);
+            if (includePreparedCoverage) {
+                auto bytes = layer->coverageDomain_->preparedMemoryBytes();
+                result.add("prepared-coverage", {bytes, bytes});
+            }
+        }
         if (layer) {
             result.merge("layer." + layerId, layer->memoryUsage());
         }

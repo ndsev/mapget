@@ -346,6 +346,8 @@ public:
 
     mapget::DataSourceInfo info() override;
     void fill(mapget::PartitionFeatureLayer::Ptr const& tile) override;
+    void fill(mapget::PartitionFeatureLayer::Ptr const& tile,
+              mapget::TileCancellationCheck const& isCancelled) override;
 
     void fill(mapget::PartitionSourceDataLayer::Ptr const& tile) override
     {
@@ -371,30 +373,29 @@ private:
     std::shared_ptr<gridsource::TileSpatialContext> getOrCreateContext(mapget::TileId tileId) const;
 
     // Layer generation methods
-    void generateRoadGrid(
-        gridsource::TileSpatialContext& ctx,
-        const gridsource::LayerConfig& config,
-        mapget::PartitionFeatureLayer::Ptr const& tile);
-
     void generateBuildings(
-        gridsource::TileSpatialContext& ctx,
+        gridsource::TileSpatialContext const& ctx,
         const gridsource::LayerConfig& config,
-        mapget::PartitionFeatureLayer::Ptr const& tile);
+        mapget::PartitionFeatureLayer::Ptr const& tile,
+        mapget::TileCancellationCheck const& isCancelled);
 
     void generateRoads(
-        gridsource::TileSpatialContext& ctx,
+        gridsource::TileSpatialContext const& ctx,
         const gridsource::LayerConfig& config,
-        mapget::PartitionFeatureLayer::Ptr const& tile);
+        mapget::PartitionFeatureLayer::Ptr const& tile,
+        mapget::TileCancellationCheck const& isCancelled);
 
     void generateIntersections(
-        gridsource::TileSpatialContext& ctx,
+        gridsource::TileSpatialContext const& ctx,
         const gridsource::LayerConfig& config,
-        mapget::PartitionFeatureLayer::Ptr const& tile);
+        mapget::PartitionFeatureLayer::Ptr const& tile,
+        mapget::TileCancellationCheck const& isCancelled);
 
     void generateTraffic(
-        gridsource::TileSpatialContext& ctx,
+        gridsource::TileSpatialContext const& ctx,
         const gridsource::LayerConfig& config,
-        mapget::PartitionFeatureLayer::Ptr const& tile);
+        mapget::PartitionFeatureLayer::Ptr const& tile,
+        mapget::TileCancellationCheck const& isCancelled);
 
     // Attribute generation
     void generateAttributes(mapget::model_ptr<mapget::Feature> feature,

@@ -191,6 +191,66 @@ TEST_CASE("Incoming discovery includes every declared forward family without opt
     }
 }
 
+TEST_CASE("Incoming secondary references distinguish neighboring partitions from misses", "[incoming]")
+{
+    struct RoutedSource final : IncomingSource
+    {
+        using IncomingSource::IncomingSource;
+        std::vector<LocateCandidate> routes;
+
+        std::vector<LocateCandidate> locate(LocateRequest const& query) override
+        {
+            if (query.partition_ || query.layerId_ != "Surface" || query.getIntIdPart("alias") != 9)
+                return {};
+            return routes;
+        }
+    };
+
+    auto const object = GENERATE(false, true);
+    auto const selected =
+        object ? PartitionId::object(7) : PartitionId(TileId::fromTileXY(1, 1, 2));
+    auto const neighbor =
+        object ? PartitionId::object(8) : PartitionId(TileId::fromTileXY(2, 1, 2));
+    auto source = std::make_shared<RoutedSource>(object);
+    auto key = MapPartitionKey(LayerType::Features, "IncomingMap", "Surface", neighbor);
+    source->routes.emplace_back(key, "Surface.1");
+    bool outside = false;
+    SECTION("The secondary ID is routed to another partition")
+    {
+        outside = true;
+    }
+    SECTION("The secondary ID cannot be routed")
+    {
+        source->routes.clear();
+    }
+    SECTION("The unconstrained plan also names the selected partition")
+    {
+        key.partitionId_ = selected;
+        source->routes.emplace_back(key, "Surface.2");
+    }
+    SECTION("A route for another layer cannot rule out a local match")
+    {
+        source->routes.front().tileKey_.layerId_ = "Unrelated";
+    }
+
+    Service service(std::make_shared<MemCache>(), false, 0ms, 1);
+    service.add(source);
+    auto request = incomingRequest(selected);
+    std::vector<IncomingRelationCollection> result;
+    request->onIncomingRelations([&](auto const& value) { result.push_back(value); });
+    REQUIRE(service.request(request));
+    waitDone(request);
+    REQUIRE(request->getStatus() == RequestStatus::Success);
+    REQUIRE(result.size() == 1);
+    auto const& collection = result.front();
+    CHECK(collection.complete_ == outside);
+    CHECK(collection.issues_.empty() == outside);
+    REQUIRE(collection.relations_.size() == 2);
+    CHECK(collection.relations_[0].relationIndex_ == 0);
+    CHECK(collection.relations_[1].relationIndex_ == 1);
+    CHECK(source->tileLoads == 2);  // Only the selected Surface and its local Lane provider.
+}
+
 TEST_CASE("Incoming partial and empty results retain dependency expiry", "[incoming]") {
     auto mode = GENERATE(0,1,2);
     Service service(std::make_shared<MemCache>(),false,0ms,1);
@@ -361,6 +421,34 @@ TEST_CASE("Incoming HTTP contract preserves typed bundles and rejects interactiv
     interactive["partitions"] = nlohmann::json::array({request->tileIds_[0].toJson()});
     CHECK_THROWS(detail::parseLayerTilesRequestJson(interactive));
     service.remove(source);
+}
+
+TEST_CASE("REST incoming selection reports clipped roots and locate uses the submitted partition", "[Coverage][incoming]")
+{
+    auto source = std::make_shared<IncomingSource>();
+    auto layer = std::make_shared<LayerInfo>(*source->metadata.getLayer("Surface"));
+    layer->coverageComplete_ = true; // Complete, explicitly empty coverage.
+    source->metadata.layers_["Surface"] = layer;
+    auto& service = test::httpService();
+    service.add(source);
+    auto cleanup = [&service, &source](auto*) { service.remove(source); };
+    std::unique_ptr<IncomingSource, decltype(cleanup)> owner(source.get(), cleanup);
+    auto tile = TileId::fromTileXY(1,1,2);
+    auto request = incomingRequest(tile);
+    request->filter_.limitToSpatialExtent_ = true;
+    request->onFeatureSnapshot([](auto const&) { FAIL("Excluded root must not yield a snapshot"); });
+    request->onIncomingRelations([](auto const&) { FAIL("Excluded root must not yield a fabricated manifest"); });
+    HttpClient client("127.0.0.1", service.port());
+    client.filter(request);
+    CHECK(request->getStatus() == RequestStatus::Success);
+    CHECK(request->excludedPartitionIds_ == std::vector<PartitionId>{tile});
+    CHECK(source->tileLoads == 0);
+
+    CHECK(request->spatialExtentRestricted_.load());
+    LocateRequest locate({{"mapId", "IncomingMap"}, {"layerId", "Surface"},
+        {"partition", PartitionId(tile).toJson()}, {"typeId", "Surface"}, {"id", {{"id", 1}}}});
+    CHECK_FALSE(service.locate(locate).empty());
+    CHECK(source->tileLoads > 0);
 }
 
 TEST_CASE("Restricted incoming snapshots retain unselected attribute-point hosts", "[incoming]") {
@@ -534,4 +622,24 @@ TEST_CASE("Incoming batching deduplicates snapshots and enforces provider author
         CHECK(result.empty());
         CHECK(provider->providerLoads == 0);
     }
+}
+
+TEST_CASE(
+    "Incoming planner distinguishes unsupported levels from unspecified levels",
+    "[incoming][Coverage]")
+{
+    auto exhaustive = GENERATE(true, false);
+    auto withHint = GENERATE(true, false);
+    auto source = std::make_shared<IncomingSource>();
+    auto& layer = *source->metadata.layers_.at("Lane");
+    layer.zoomLevelsKnown_ = exhaustive;
+    if (withHint)
+        layer.zoomLevels_ = {9};
+    Service service(std::make_shared<MemCache>(), false, 0ms, 1);
+    service.add(source);
+    auto request = incomingRequest(TileId::fromTileXY(1, 1, 2));
+    REQUIRE(service.request(request));
+    waitDone(request);
+    CHECK(request->getStatus() == RequestStatus::Success);
+    CHECK((source->providerLoads > 0) == !exhaustive);
 }

@@ -338,23 +338,20 @@ std::optional<uint8_t> FeatureIdentity::matchingCompositionIndex(
     return {};
 }
 
+bool FeatureIdentity::Composition::sameDefinition(Composition const& other) const
+{
+    return std::ranges::equal(parts(), other.parts(), [](Part const& a, Part const& b) {
+        return a.name() == b.name() && a.datatype() == b.datatype() &&
+            a.optional() == b.optional() && a.synthetic() == b.synthetic();
+    });
+}
+
 bool FeatureIdentity::sameIdentity(FeatureIdentity const& other) const
 {
     if (!*this || !other)
         return *this == other;
-    auto left = compositions(), right = other.compositions();
-    if (name() != other.name() || left.size() != right.size())
-        return false;
-    for (size_t i = 0; i < left.size(); ++i) {
-        auto a = left[i].parts(), b = right[i].parts();
-        if (a.size() != b.size())
-            return false;
-        for (size_t j = 0; j < a.size(); ++j)
-            if (a[j].name() != b[j].name() || a[j].datatype() != b[j].datatype() ||
-                a[j].optional() != b[j].optional() || a[j].synthetic() != b[j].synthetic())
-                return false;
-    }
-    return true;
+    return name() == other.name() &&
+        std::ranges::equal(compositions(), other.compositions(), &Composition::sameDefinition);
 }
 
 bool FeatureIdentity::sameIdentity(FeatureTypeInfo const& declaration) const

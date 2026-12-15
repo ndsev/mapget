@@ -104,7 +104,8 @@ struct GeoJsonEndpointSourceOptions
 
     /**
      * Optional text fetch override used for tests or custom transports.
-     * When unset, HTTP(S) URLs are fetched via the built-in HTTP client.
+     * Returns text or a gzip-compressed body. When unset, HTTP(S) URLs are
+     * fetched via the built-in HTTP client.
      * It may be called concurrently by fill() and must synchronize shared state.
      */
     std::function<std::string(std::string const&)> fetchText;

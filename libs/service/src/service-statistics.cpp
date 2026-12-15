@@ -296,8 +296,11 @@ nlohmann::json Service::Impl::memoryStatistics()
     std::vector<DataSourceMemoryCandidate> dataSourceCandidates;
     auto const registeredSources = dataSources_.snapshot();
     metadata.merge("schemas", dataSources_.schemaMemoryUsage());
+    std::set<CoverageDomain const*> countedDomains;
     for (auto const& source : registeredSources) {
         metadata.add("canonical-snapshots", source->metadataMemory);
+        auto bytes = source->preparedCoverageBytes(countedDomains);
+        metadata.add("prepared-coverage", {bytes, bytes});
         metadata.add(
             "registered-source-objects",
             {

@@ -10,7 +10,11 @@ class MapSchema::Impl::CompositionBuilder
     std::vector<std::vector<size_t>> members_{{}};
     std::vector<TypeId> mapped_{0};
     std::vector<std::tuple<size_t, size_t, std::string>> pending_;
-    std::map<std::string, std::vector<std::pair<size_t, size_t>>, std::less<>> layers_;
+    using LayerInputs = std::vector<std::pair<size_t, size_t>>;
+    using KeySlots = std::map<std::string_view, size_t, std::less<>>;
+    std::map<std::string, LayerInputs, std::less<>> layers_;
+    std::map<size_t, FeatureIdentity> addOnFeatureRoots_;
+    std::set<size_t> identityOnlyRoots_;
     size_t work_ = 0;
 
     /** Qualify a local identity only in construction scratch space. */
@@ -36,7 +40,7 @@ class MapSchema::Impl::CompositionBuilder
     /** Generated contexts are reconstructed after producer declarations have been merged. */
     bool queryRoot(size_t index) const
     {
-        return source(index).data(origins_[index].second).flags & QueryRootFlag;
+        return source(index).data(origins_[index].second).flags & (QueryRootFlag | PointQueryFlag);
     }
 
     /** Name IDs belong to their input dictionary, including application-specific kinds. */
@@ -68,6 +72,28 @@ class MapSchema::Impl::CompositionBuilder
     {
         throw std::invalid_argument(
             "Incompatible schema contribution at " + path + ": " + std::string(reason));
+    }
+
+    bool isAddOnAddressField(size_t root, std::string_view name) const
+    {
+        auto found = addOnFeatureRoots_.find(root);
+        return found != addOnFeatureRoots_.end() &&
+            std::ranges::any_of(found->second.compositions().front().parts(), [&](auto part) {
+                return part.name() == name;
+            });
+    }
+
+    bool isIdentityOnlyFeature(size_t index) const
+    {
+        auto type = node(index);
+        auto const& metadata = source(index).data(type.id());
+        if (type.kind() != LayerSchema::FeatureKind || !type.open() || type.baseType() ||
+            type.composition() != simfil::SchemaType::Composition::None || metadata.annotations)
+            return false;
+        bool hasFields = false;
+        type.forEachDirectField([&](auto const&) { hasFields = true; });
+        type.forEachFieldAlias([&](auto, auto) { hasFields = true; });
+        return !hasFields;
     }
 
     /** Queue correspondence without recursively following a possibly cyclic graph. */
@@ -224,6 +250,8 @@ class MapSchema::Impl::CompositionBuilder
     /** Check shared meaning and discover child correspondences. New object fields are additive. */
     void compare(size_t left, size_t right, std::string const& path)
     {
+        if (identityOnlyRoots_.contains(left) || identityOnlyRoots_.contains(right))
+            return;
         auto a = node(left), b = node(right);
         auto const& am = source(left).data(a.id());
         auto const& bm = source(right).data(b.id());
@@ -255,6 +283,9 @@ class MapSchema::Impl::CompositionBuilder
             x.forEachDirectField(
                 [&](auto const& field)
                 {
+                    if (isAddOnAddressField(xs, field.name()) ||
+                        isAddOnAddressField(ys, field.name()))
+                        return;
                     auto other = y.field(field.name());
                     if (!other)
                         return;
@@ -393,6 +424,8 @@ class MapSchema::Impl::CompositionBuilder
         sourceType.forEachDirectField(
             [&](auto const& field)
             {
+                if (isAddOnAddressField(index, field.name()))
+                    return;
                 auto previous = out.field(field.name());
                 if (previous && previous.parentType() == out)
                     return;
@@ -433,12 +466,258 @@ class MapSchema::Impl::CompositionBuilder
         }
     }
 
+    /** A shared add-on type can address base features through any declared subset of their IDs. */
+    static bool baseDefinesAllCompositions(MapSchema const& base, FeatureIdentity const& addOn)
+    {
+        auto canonical = base.getTypeInfo(addOn.name(), false);
+        if (!canonical)
+            return false;
+        auto allowed = canonical.compositions();
+        return std::ranges::all_of(
+            addOn.compositions(),
+            [&allowed](auto declared)
+            {
+                return std::ranges::any_of(
+                    allowed,
+                    [&declared](auto candidate) { return declared.sameDefinition(candidate); });
+            });
+    }
+
+    void mergeIdentities(IdentityPolicy policy)
+    {
+        auto const& base = inputs_.front();
+        for (auto const& input : inputs_) {
+            bool const isAddOn = policy == IdentityPolicy::BaseWithAddOns && input != base;
+            for (auto const& identity : input->featureIdentities()) {
+                // An add-on's choice of primary ID must not replace the base's.
+                if (isAddOn && baseDefinesAllCompositions(*base, identity))
+                    continue;
+                target_.pool.addFeatureType(identity);
+            }
+        }
+    }
+
+    KeySlots pairGlobalAliases()
+    {
+        KeySlots keys;
+        for (size_t s = 0; s < inputs_.size(); ++s)
+            inputs_[s]->schema_->forEachAlias(
+                GlobalLayer,
+                [this, s, &keys](std::string_view key, TypeId id)
+                {
+                    auto index = slot(s, id);
+                    auto [it, inserted] = keys.emplace(key, index);
+                    if (!inserted)
+                        pair(it->second, index, std::string(key));
+                });
+        return keys;
+    }
+
+    void pairFeatureRoots(
+        std::string const& name,
+        size_t sourceIndex,
+        LayerData const& layer,
+        KeySlots& features,
+        IdentityPolicy policy)
+    {
+        auto const& schema = *inputs_[sourceIndex]->schema_;
+        for (auto const& [featureId, root] : schema.featureRoots(layer)) {
+            auto feature = schema.name(featureId);
+            auto index = slot(sourceIndex, root);
+            auto [it, inserted] = features.emplace(feature, index);
+            if (inserted)
+                continue;
+            // A legacy add-on may declare just identity. Otherwise its address fields are
+            // selectors for stored base features, not new public fields.
+            if (policy == IdentityPolicy::BaseWithAddOns && sourceIndex &&
+                origins_[it->second].first == 0) {
+                if (isIdentityOnlyFeature(index))
+                    identityOnlyRoots_.insert(index);
+                else
+                    addOnFeatureRoots_.emplace(index, inputs_[sourceIndex]->getTypeInfo(feature));
+            }
+            pair(it->second, index, name + "/" + std::string(feature));
+        }
+    }
+
+    void pairLayerRoots(std::string const& name, LayerInputs const& sources, IdentityPolicy policy)
+    {
+        auto [firstSource, firstLayer] = sources.front();
+        auto const& firstSchema = *inputs_[firstSource]->schema_;
+        auto const& first = firstSchema.layers[firstLayer];
+        KeySlots features;
+        KeySlots aliases;
+        for (auto [s, l] : sources) {
+            auto const& schema = *inputs_[s]->schema_;
+            auto const& layer = schema.layers[l];
+            if (first.type != layer.type)
+                conflict(name, "layer kind differs");
+            if (schema.featureRoots(layer).empty() || firstSchema.featureRoots(first).empty())
+                pair(slot(firstSource, first.root), slot(s, layer.root), name + "/root");
+            pairFeatureRoots(name, s, layer, features, policy);
+            schema.forEachAlias(
+                l,
+                [this, s, &aliases, &name](std::string_view key, TypeId id)
+                {
+                    auto index = slot(s, id);
+                    auto [it, inserted] = aliases.emplace(key, index);
+                    if (!inserted)
+                        pair(it->second, index, name + "/" + std::string(key));
+                });
+        }
+    }
+
+    void materializePhysicalTypes()
+    {
+        // Assign only effective IDs, not the sum of contributor namespaces. Shared
+        // recursive graphs can therefore compose without exhausting uint16_t early.
+        for (size_t i = 1; i < origins_.size(); ++i) {
+            if (queryRoot(i))
+                continue;
+            auto root = representative(i);
+            if (!mapped_[root])
+                mapped_[root] = target_.pool.newType(targetKind(i)).id();
+            mapped_[i] = mapped_[root];
+        }
+
+        std::set<TypeId> initialized;
+        for (size_t i = 1; i < origins_.size(); ++i)
+            if (!queryRoot(i) && !identityOnlyRoots_.contains(i))
+                materialize(i, initialized.insert(mapped_[i]).second);
+    }
+
+    using Relations = std::vector<LayerSchema::RelationDeclaration>;
+
+    static void mergeRelations(
+        std::string const& name,
+        Impl const& origin,
+        LayerData const& layer,
+        Relations& relations)
+    {
+        for (auto const& row : origin.relationsOf(layer)) {
+            auto declaration = origin.relationDeclaration(row);
+            auto previous = std::ranges::find_if(
+                relations,
+                [&declaration](auto const& value) {
+                    return value.ownerType_ == declaration.ownerType_ &&
+                        value.name_ == declaration.name_;
+                });
+            if (previous == relations.end())
+                relations.push_back(std::move(declaration));
+            else if (
+                previous->targetTypes_ != declaration.targetTypes_ ||
+                previous->complete_ != declaration.complete_ ||
+                previous->locality_ != declaration.locality_)
+                conflict(name, "forward relation contract differs");
+        }
+    }
+
+    void publishLayer(std::string const& name, LayerInputs const& sources)
+    {
+        auto [firstSource, firstLayer] = sources.front();
+        auto const& first = inputs_[firstSource]->schema_->layers[firstLayer];
+        auto output = target_.pool.newLayer(name, LayerType(first.type));
+        std::map<std::string, TypeId, std::less<>> localAliases;
+        std::map<std::string_view, TypeId, std::less<>> produced;
+        Relations relations;
+        bool known = true;
+        for (auto [s, l] : sources) {
+            auto const& origin = *inputs_[s]->schema_;
+            auto const& source = origin.layers[l];
+            known = known && origin.relationsKnown(source);
+            mergeRelations(name, origin, source, relations);
+            if (auto points = origin.pointDeclarations.find(l);
+                points != origin.pointDeclarations.end())
+                target_.mergePointDeclarations(output->addr().index(), points->second);
+            auto roots = origin.featureRoots(source);
+            if (roots.empty())
+                output->setRootSchema(mapped(s, source.root));
+            for (auto const& row : roots)
+                produced.emplace(origin.name(row.name), mapped(s, row.root));
+            origin.forEachAlias(
+                l,
+                [this, s, &localAliases](std::string_view key, TypeId id)
+                { localAliases[std::string(key)] = mapped(s, id); });
+        }
+        for (auto const& [feature, root] : produced)
+            output->addFeatureType(feature, root);
+        target_.setRelations(output->addr().index(), std::move(relations), known);
+        for (auto const& [key, id] : localAliases)
+            output->registerSchemaKey(key, id);
+    }
+
+    void publishAnnotations()
+    {
+        // Merge annotations one equivalence class at a time, then allocate CBOR
+        // once. Repeated writes would leave superseded payloads in the ModelPool.
+        for (size_t i = 1; i < origins_.size(); ++i) {
+            if (queryRoot(i) || members_[i].empty())
+                continue;
+            auto members = members_[i];
+            std::ranges::sort(members);
+            nlohmann::json merged;
+            for (auto member : members) {
+                auto const& metadata = source(member).data(node(member).id());
+                auto extra = source(member).annotation(metadata.annotations);
+                schema_detail::forEachValidationSchema(
+                    extra,
+                    [this, member](auto& value, auto const&)
+                    {
+                        value["$ref"] = "#/definitions/" +
+                            std::to_string(mapped(origins_[member].first, reference(value)));
+                    });
+                merged = merged.is_null() ?
+                    std::move(extra) :
+                    mergeAnnotations(
+                        std::move(merged),
+                        std::move(extra),
+                        std::string(source(member).text(metadata.key)));
+            }
+            target_.data(mapped_[i]).annotations = target_.annotation(merged);
+        }
+    }
+
+    // Only canonical input handles need translation, including the expanded point types of V8.
+    void bindContributorContexts()
+    {
+        std::map<std::string_view, TypeId, std::less<>> pointIds;
+        for (size_t i = 1; i < target_.types.size(); ++i)
+            if (target_.types[i].flags & PointQueryFlag)
+                pointIds.emplace(target_.text(target_.types[i].key), TypeId(i));
+        for (size_t s = 0; s < inputs_.size(); ++s) {
+            for (auto const& query : inputs_[s]->schema_->queryRoots) {
+                auto merged =
+                    target_.findQueryRoot(mapped(s, query.feature), mapped(s, query.attribute));
+                if (!merged)
+                    throw std::invalid_argument("Merged query context is unavailable.");
+                mapped_[slot(s, query.root)] = merged;
+            }
+            auto const& input = *inputs_[s]->schema_;
+            for (size_t id = 1; id < input.types.size(); ++id) {
+                auto const& row = input.types[id];
+                if (!(row.flags & PointQueryFlag))
+                    continue;
+                auto target = pointIds.find(input.text(row.key));
+                if (target == pointIds.end())
+                    throw std::invalid_argument("Merged point context is unavailable.");
+                mapped_[slot(s, TypeId(id))] = target->second;
+            }
+            auto& remap = target_.contributorRemaps[std::string(inputs_[s]->schemaId())];
+            remap.resize(inputs_[s]->typeCount() + 1);
+            for (size_t id = 1; id < remap.size(); ++id)
+                remap[id] = mapped(s, TypeId(id));
+        }
+    }
+
 public:
     /** Retain only source IDs and transient equivalence state; source graphs remain untouched. */
     CompositionBuilder(Impl& target, std::span<ConstPtr const> inputs)
         : target_(target), inputs_(inputs)
     {
         for (size_t s = 0; s < inputs.size(); ++s) {
+            // A V8 producer can qualify a value with any of its expanded point
+            // types. Preserve all those handles, including in later compositions.
+            target_.expandedPointTypes |= inputs[s]->schema_->expandedPointTypes;
             offsets_.push_back(origins_.size());
             for (size_t id = 1; id <= inputs[s]->typeCount(); ++id) {
                 if (origins_.size() >= MaxEdges)
@@ -458,177 +737,24 @@ public:
     }
 
     /** Merge contracts, rebuild query overlays, and retain ingestion-only translation tables. */
-    void build()
+    void build(IdentityPolicy policy)
     {
-        for (auto const& input : inputs_)
-            for (auto const& identity : input->featureIdentities())
-                target_.pool.addFeatureType(identity);
-        std::map<std::string_view, size_t, std::less<>> globalKeys;
-        for (size_t s = 0; s < inputs_.size(); ++s)
-            inputs_[s]->schema_->forEachAlias(
-                GlobalLayer,
-                [&](std::string_view key, TypeId id)
-                {
-                    auto [it, inserted] = globalKeys.emplace(key, slot(s, id));
-                    if (!inserted)
-                        pair(it->second, slot(s, id), std::string(key));
-                });
-        for (auto const& [name, sources] : layers_) {
-            auto const& first =
-                inputs_[sources.front().first]->schema_->layers[sources.front().second];
-            std::map<std::string_view, size_t, std::less<>> features;
-            std::map<std::string_view, size_t, std::less<>> aliases;
-            for (auto [s, l] : sources) {
-                auto const& layer = inputs_[s]->schema_->layers[l];
-                if (first.type != layer.type)
-                    conflict(name, "layer kind differs");
-                if (inputs_[s]->schema_->featureRoots(layer).empty() ||
-                    inputs_[sources.front().first]->schema_->featureRoots(first).empty())
-                    pair(
-                        slot(sources.front().first, first.root),
-                        slot(s, layer.root),
-                        name + "/root");
-                for (auto const& [featureId, root] : inputs_[s]->schema_->featureRoots(layer)) {
-                    auto feature = inputs_[s]->schema_->name(featureId);
-                    auto [it, inserted] = features.emplace(feature, slot(s, root));
-                    if (!inserted) {
-                        pair(it->second, slot(s, root), name + "/" + std::string(feature));
-                    }
-                }
-                inputs_[s]->schema_->forEachAlias(
-                    l,
-                    [&](std::string_view key, TypeId id)
-                    {
-                        auto [it, inserted] = aliases.emplace(key, slot(s, id));
-                        if (!inserted)
-                            pair(it->second, slot(s, id), name + "/" + std::string(key));
-                    });
-            }
-        }
-
+        mergeIdentities(policy);
+        auto globalKeys = pairGlobalAliases();
+        for (auto const& [name, sources] : layers_)
+            pairLayerRoots(name, sources, policy);
         unify();
+        materializePhysicalTypes();
 
-        // Assign only effective IDs, not the sum of contributor namespaces. Shared
-        // recursive graphs can therefore compose without exhausting uint16_t early.
-        for (size_t i = 1; i < origins_.size(); ++i) {
-            if (queryRoot(i))
-                continue;
-            auto root = representative(i);
-            if (!mapped_[root])
-                mapped_[root] = target_.pool.newType(targetKind(i)).id();
-            mapped_[i] = mapped_[root];
-        }
-
-        std::set<TypeId> initialized;
-        for (size_t i = 1; i < origins_.size(); ++i)
-            if (!queryRoot(i))
-                materialize(i, initialized.insert(mapped_[i]).second);
-
-        for (auto const& [name, sources] : layers_) {
-            auto const& first =
-                inputs_[sources.front().first]->schema_->layers[sources.front().second];
-            auto output = target_.pool.newLayer(name, LayerType(first.type));
-            std::map<std::string, TypeId, std::less<>> localAliases;
-            std::map<std::string_view, TypeId, std::less<>> produced;
-            // These declaration inputs exist only during composition; the owner stores rows
-            // immediately.
-            std::vector<LayerSchema::RelationDeclaration> relations;
-            bool known = true;
-            for (auto [s, l] : sources) {
-                auto const& origin = *inputs_[s]->schema_;
-                auto const& source = origin.layers[l];
-                known = known && origin.relationsKnown(source);
-                for (auto const& row : origin.relationsOf(source)) {
-                    auto declaration = origin.relationDeclaration(row);
-                    auto previous = std::ranges::find_if(
-                        relations,
-                        [&](auto const& value) {
-                            return value.ownerType_ == declaration.ownerType_ &&
-                                value.name_ == declaration.name_;
-                        });
-                    if (previous == relations.end())
-                        relations.push_back(std::move(declaration));
-                    else if (
-                        previous->targetTypes_ != declaration.targetTypes_ ||
-                        previous->complete_ != declaration.complete_ ||
-                        previous->locality_ != declaration.locality_)
-                        conflict(name, "forward relation contract differs");
-                }
-                auto roots = origin.featureRoots(source);
-                if (roots.empty())
-                    output->setRootSchema(mapped(s, source.root));
-                for (auto const& row : roots)
-                    produced.emplace(origin.name(row.name), mapped(s, row.root));
-                origin.forEachAlias(
-                    l,
-                    [&](std::string_view key, TypeId id)
-                    { localAliases[std::string(key)] = mapped(s, id); });
-            }
-            for (auto const& [feature, root] : produced)
-                output->addFeatureType(feature, root);
-            target_.setRelations(output->addr().index(), std::move(relations), known);
-            for (auto const& [key, id] : localAliases)
-                output->registerSchemaKey(key, id);
-        }
+        for (auto const& [name, sources] : layers_)
+            publishLayer(name, sources);
         for (auto const& [key, index] : globalKeys)
             target_.pool.registerSchemaKey(std::string(key), mapped_[index]);
+        publishAnnotations();
 
         target_.prepareQueryRoots();
-        for (size_t s = 0; s < inputs_.size(); ++s) {
-            for (auto const& query : inputs_[s]->schema_->queryRoots) {
-                auto merged =
-                    target_.findQueryRoot(mapped(s, query.feature), mapped(s, query.attribute));
-                if (!merged)
-                    throw std::invalid_argument("Merged query context is unavailable.");
-                mapped_[slot(s, query.root)] = merged;
-            }
-            for (size_t id = 1; id <= inputs_[s]->typeCount(); ++id)
-                if (queryRoot(slot(s, TypeId(id))) && !mapped_[slot(s, TypeId(id))]) {
-                    for (size_t candidate = 1; candidate <= target_.pool.typeCount(); ++candidate)
-                        if ((target_.data(TypeId(candidate)).flags & QueryRootFlag) &&
-                            target_.pool.schemaType(TypeId(candidate)).kind() ==
-                                targetKind(slot(s, TypeId(id))) &&
-                            !target_.data(TypeId(candidate)).metaType)
-                        {
-                            mapped_[slot(s, TypeId(id))] = TypeId(candidate);
-                            break;
-                        }
-                    if (!mapped_[slot(s, TypeId(id))])
-                        throw std::invalid_argument("Unmapped generated query scalar.");
-                }
-            auto& remap = target_.contributorRemaps[std::string(inputs_[s]->schemaId())];
-            remap.resize(inputs_[s]->typeCount() + 1);
-            for (size_t id = 1; id < remap.size(); ++id)
-                remap[id] = mapped(s, TypeId(id));
-        }
-
-        // Merge annotations one equivalence class at a time, then allocate CBOR
-        // once. Repeated writes would leave superseded payloads in the ModelPool.
-        for (size_t i = 1; i < origins_.size(); ++i) {
-            if (queryRoot(i) || members_[i].empty())
-                continue;
-            auto members = members_[i];
-            std::ranges::sort(members);
-            nlohmann::json merged;
-            for (auto member : members) {
-                auto const& metadata = source(member).data(node(member).id());
-                auto extra = source(member).annotation(metadata.annotations);
-                schema_detail::forEachValidationSchema(
-                    extra,
-                    [&](auto& value, auto const&)
-                    {
-                        value["$ref"] = "#/definitions/" +
-                            std::to_string(mapped(origins_[member].first, reference(value)));
-                    });
-                merged = merged.is_null() ?
-                    std::move(extra) :
-                    mergeAnnotations(
-                        std::move(merged),
-                        std::move(extra),
-                        std::string(source(member).text(metadata.key)));
-            }
-            target_.data(mapped_[i]).annotations = target_.annotation(merged);
-        }
+        target_.preparePointSchemas();
+        bindContributorContexts();
         for (auto const& query : target_.queryRoots)
             target_.data(query.root).annotations = target_.data(query.attribute).annotations;
     }

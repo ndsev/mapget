@@ -2,6 +2,7 @@
 
 #include "mapget/model/mapschema.h"
 #include "mapschema-json.h"
+#include "mapschema-pointseries.h"
 #include "simfil/model/schema-type.h"
 
 #include <algorithm>
@@ -31,7 +32,11 @@ struct MapSchema::Impl
         AttributeOwner,
         AttributeOwners
     };
-    static constexpr uint32_t CodecVersion = 7;
+    static constexpr uint32_t LegacyCodecVersion = 7;
+    static constexpr uint32_t ExpandedPointVersion = 8;
+    static constexpr uint32_t TaggedPointVersion = 10;
+    static constexpr uint32_t ContinuationVersion = 11;
+    static constexpr uint32_t PointQueryFlag = 16;
     static constexpr size_t MaxEdges = 4 * 1024 * 1024;
     static constexpr size_t GlobalLayer = std::numeric_limits<size_t>::max();
     static constexpr uint32_t QueryRootFlag = 8;
@@ -208,11 +213,53 @@ struct MapSchema::Impl
     bool frozen = false;
     bool indexed = false;
     std::optional<MemoryUsageBreakdown> memorySummary;
+    using AnnotationSizes = std::vector<std::pair<TypeId, size_t>>;
+    AnnotationSizes annotationSizes;  // Sparse, populated while validating the immutable artifact.
     nlohmann::json statistics;
     std::vector<std::pair<std::string, MapFormat>> constituents;
     std::map<std::string, std::vector<TypeId>, std::less<>> contributorRemaps;
     class CompositionBuilder;
     class JsonCompiler;
+    class PointBuilder;
+    class PointQueryPool;
+    struct PointViewSlot;
+    // Sparse by layer: immutable descriptors and a derived feature-to-query-root lookup.
+    std::map<size_t, point_schema::Declarations> pointDeclarations;
+    std::map<std::pair<size_t, StringId>, TypeId> pointRoots;
+    // New artifacts use per-host views unless a contributor has expanded type IDs to remap.
+    bool expandedPointTypes = false;
+
+private:
+    // pointQueryType() and accountPointViews() use this same lock for weak-slot lookup and
+    // traversal.
+    mutable std::mutex pointQueryMutex;
+    mutable std::map<std::pair<size_t, StringId>, std::shared_ptr<PointViewSlot>> pointViews;
+
+public:
+    TypeId pointResultAny = 0;
+    simfil::SchemaType pointQueryType(
+        LayerSchema const&,
+        std::string_view feature,
+        bool samples = false,
+        std::string_view group = {},
+        std::string_view attr = {},
+        std::string_view field = {}) const;
+    void accountPointViews(MemoryUsageBreakdown& memory, nlohmann::json* counts = nullptr) const;
+    uint32_t wireVersion = LegacyCodecVersion;
+    bool pointsPrepared = false;
+    void preparePointSchemas(bool verify = false);
+    void mergePointDeclarations(size_t layer, point_schema::Declarations const& source);
+    nlohmann::json pointDeclarationsJson(size_t layer) const;
+    void importPointDeclarations(size_t layer, nlohmann::json const& json);
+    void pointMemoryUsage(MemoryUsageBreakdown&) const;
+    template <class S, class T>
+    void pointValue(S& archive, T& value, size_t& memory);
+    template <class S>
+    bool skipHistoricalPointMember(S& archive, PointSeries const&, std::string_view key) const;
+    template <class S>
+    void pointCodecs(S& archive, point_schema::Declarations&, size_t& memory);
+    template <class S>
+    void pointWire(S& archive, size_t& memory);
     class OwnerDescriptor;
     simfil::ModelColumn<LayerData> layers;
     std::vector<LayerBuildData> layerBuild;
@@ -350,6 +397,17 @@ struct MapSchema::Impl
     /** Resolve a scope-local alias without falling back to another namespace. */
     TypeId findAlias(size_t layerIndex, std::string_view key) const;
 
+    auto aliasLowerBound(uint16_t scope, std::string_view key) const
+    {
+        return std::ranges::lower_bound(
+            aliases,
+            std::pair{scope, key},
+            {},
+            [this](AliasData const& alias) {
+                return std::pair{alias.layer, text(alias.key)};
+            });
+    }
+
     /** Borrow map-specific metadata in the canonical generic type namespace. */
     TypeData const& data(TypeId id) const
     {
@@ -480,7 +538,7 @@ struct MapSchema::Impl
         return (*node)->addr();
     }
 
-    nlohmann::json annotation(ModelNodeAddress address) const
+    nlohmann::json annotation(ModelNodeAddress address, size_t* encodedSize = nullptr) const
     {
         if (!address)
             return nlohmann::json::object();
@@ -488,6 +546,8 @@ struct MapSchema::Impl
         auto const* bytes = std::get_if<simfil::ByteArray>(&value);
         if (!bytes)
             throw std::invalid_argument("MapSchema annotation reference is not binary.");
+        if (encodedSize)
+            *encodedSize = bytes->bytes.size();
         nlohmann::json result;
         AnnotationReader reader(result);
         if (!nlohmann::json::sax_parse(bytes->bytes, &reader, nlohmann::json::input_format_t::cbor))
@@ -553,7 +613,29 @@ struct MapSchema::Impl
     /** Journal the first reservation so failed appends do not leave policy for retired IDs. */
     void reserveFields(TypeId id, std::set<std::string, std::less<>> fields);
     void index();
-    void validate() const;
+    void validate(AnnotationSizes* sizes = nullptr) const;
+    void validateTypeRef(TypeId id) const;
+    void validateTypeRows(AnnotationSizes* sizes) const;
+    void validateAttributeOwners(
+        simfil::ArrayIndex head,
+        std::set<simfil::ArrayIndex>& ownerArrays,
+        std::vector<bool>& usedOwners,
+        size_t& ownerCount) const;
+    void validateTypeDependencies(TypeId id) const;
+    void validateQueryBindings() const;
+    std::set<std::string_view> validateIdentityRows() const;
+    void validateIdentityParts(
+        simfil::ArrayIndex handle,
+        std::set<simfil::ArrayIndex>& partArrays,
+        size_t& identityEdges) const;
+    void validateLayerRows(std::set<std::string_view> const& identityNames) const;
+    void
+    validateProducedRoots(LayerData const&, std::set<std::string_view> const& identityNames) const;
+    void validateLayerRelations(
+        size_t index,
+        std::vector<bool>& usedRelations,
+        std::set<simfil::ArrayIndex>& targetArrays,
+        size_t& relationEdges) const;
     void validatePool() const;
     void prepareQueryRoots();
 

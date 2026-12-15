@@ -40,7 +40,7 @@ const nodes = {
 };
 
 /** Stub only wire data; the script, layout and browser event machinery are the shipped page. */
-async function fixture(page) {
+async function fixture(page, inspect) {
     const calls = [];
     let inventory = [schema];
     await page.route(url => url.pathname === '/status-data', route => route.fulfill({json: {}}));
@@ -48,6 +48,8 @@ async function fixture(page) {
     await page.route('**/schema/inspect?**', route => {
         const params = new URL(route.request().url()).searchParams;
         calls.push(Object.fromEntries(params));
+        const declaration = inspect?.(Object.fromEntries(params));
+        if (declaration !== undefined) return route.fulfill({json: declaration});
         const id = Number(params.get('typeId'));
         if (params.has('find')) return route.fulfill({json: {
             complete: true, reason: null, discovery: {scanComplete: true},
@@ -378,4 +380,138 @@ test('numeric alternatives preview exact ranges, units and encoding without chil
     await expect(page.locator('[data-type-id="10"] > summary')).toContainText('raw 0…255 · unit m · encoding uint8 · partial numeric metadata');
     await expect(page.locator('[data-type-id="8"] .schema-branch')).toHaveCount(2);
     expect(calls.some(call => ['9', '10'].includes(call.typeId))).toBe(false);
+});
+
+// Two declarations share one physical payload but bind to different geometries.
+// The mock makes the next page, a detail, and a codec lookup individually observable.
+async function declarationsFixture(page) {
+    const rows = ['centerline', 'ADAS'].map((geometryName, index) => ({
+        index, geometryName, geometryType: 'line', featureType: 'Road',
+        attributeLayer: index ? 'AdasRoadLayer' : 'AdasRoadGeometryLayer', attribute: 'CURVATURE', outputs: ['curvature'],
+    }));
+    const sites = [...rows.map(row => ({featureLayer: 'Road', featureType: 'Road', layer: row.attributeLayer,
+        name: row.attribute, pointSeriesCount: 1, attributeQueryTypeId: 7})),
+        {featureLayer: 'Road', featureType: 'Road', layer: 'Unmeasured', name: 'CURVATURE', pointSeriesCount: 0}];
+    const declarations = q => {
+        if (q.view === 'pointMeasurements') {
+            if (q.series != null) return {...rows[Number(q.series)], position: {kind: 'fraction', field: ['along'], bits: ['width']},
+                records: ['attributeValue', 'curves'], fields: [{name: 'curvature', path: ['code'], unit: '1/m', codec: 'curve'}],
+                measure: 'wgs84Planar2D', sampling: 'linear', omittedValidityCovers: true, markerTag: 'curve-anchor',
+                attributeTypeId: 4};
+            if (q.attributeLayer) return {items: rows.filter(r => r.attributeLayer === q.attributeLayer), nextOffset: null};
+            if (q.offset) return {items: rows.slice(1), nextOffset: null};
+            return {items: rows.slice(0, 1), nextOffset: 1};
+        }
+        if (q.find) return {items: [], complete: true, pointMeasurements: {items: rows, nextOffset: null}};
+        if (q.view === 'codecs') return {tableOnly: true, codeCount: 2, nextOffset: null,
+            codes: q.raw ? [{raw: q.raw, status: 'reserved'}] : [{raw: '7', value: -0.15296}]};
+        if (q.view === 'identities') return q.identity ? {uniqueIdCompositions: [[{partId: 'externalId', datatype: 'STR'}]]}
+            : {items: [{name: 'External', producers: []}], nextOffset: null};
+        if (q.view === 'incomingRelations') return {items: [], undeclaredFeatureLayers: 1};
+        if (q.view === 'typeKeys') return {items: [{key: 'schema-key', typeId: q.layerId ? 4 : 5}], nextOffset: null};
+        if (q.view === 'annotations') return {description: 'An angle', examples: [{$mapget: 'uint64', value: '18446744073709551615'}]};
+        if (q.typeId === '1') return {...nodes[1], typeId: 1, featureTypes: [{...nodes[1].featureTypes[0], layerId: 'Road'}]};
+        if (q.typeId === '4') return {typeId: 4, annotationBytes: 123, descriptor: {kind: 'Attribute', attributeOwners: sites},
+            fieldAliases: [{name: 'angleAlias', target: 'code'}], fields: []};
+    };
+    const f = await fixture(page, declarations);
+    const inventory = structuredClone(schema);
+    Object.assign(inventory.layers[0], {pointSeriesCount: 2, pointCodecCount: 1});
+    Object.assign(inventory.layers[0].featureTypes[0], {pointSeriesCount: 2});
+    inventory.layers.push({layerId: 'Lane', category: 'Features', type: 'Features', typeId: 8,
+        pointSeriesCount: 0, pointCodecCount: 0, featureTypes: [{name: 'Lane', typeId: 2, pointSeriesCount: 0}]});
+    f.setInventory([inventory]);
+    return f.calls;
+}
+
+test('series pages, records and signed codec entries are fetched only when opened', async ({page}) => {
+    const calls = await declarationsFixture(page);
+    await openSchema(page);
+    const panel = page.getByRole('region', {name: 'Point measurements'});
+    await expect(panel).toBeVisible();
+    expect(calls.map(q => q.view)).toEqual([undefined]);
+    await panel.getByText('Browse 2 point series · Road').click();
+    await expect(panel.locator('.schema-series')).toHaveCount(1);
+    expect(calls.at(-1)).toMatchObject({view: 'pointMeasurements', featureType: 'Road', layerId: 'Road'});
+    await panel.getByRole('button', {name: 'Show more'}).click();
+    await expect(panel.locator('.schema-series')).toHaveCount(2);
+    expect(calls.at(-1).offset).toBe('1');
+    const card = panel.locator('.schema-series').filter({hasText: 'AdasRoadLayer'});
+    await card.locator(':scope > summary').click();
+    await expect(card).toContainText('ADAS (line)');
+    await expect(card).toContainText('attributeValue.curves');
+    await expect(card).toContainText('curve-anchor');
+    expect(calls.at(-1).series).toBe('1');
+    await card.getByText('Codec: curve', {exact: true}).click();
+    await expect(card).toContainText('-0.15296');
+    await card.getByLabel('Raw code').fill('-9223372036854775808');
+    await card.getByRole('button', {name: 'Look up'}).click();
+    await expect(card).toContainText('reserved');
+    expect(calls.at(-1)).toMatchObject({codec: 'curve', raw: '-9223372036854775808'});
+    await card.getByText('Physical attribute payload', {exact: false}).first().click();
+    await card.getByText('Named attribute uses (3)').click();
+    await expect(card).toContainText('Unmeasured / CURVATURE · no point series declared');
+    await card.getByText('Road / Road / AdasRoadLayer / CURVATURE · 1 point series').click();
+    await expect.poll(() => calls.at(-1).attributeLayer).toBe('AdasRoadLayer');
+    expect(calls.at(-1)).toMatchObject({attribute: 'CURVATURE', featureType: 'Road', layerId: 'Road'});
+    await page.getByRole('button', {name: 'Lane Features', exact: true}).click();
+    await expect(panel).toContainText('No point series declared for Lane');
+    expect(calls.filter(q => q.view === 'pointMeasurements' && q.layerId === 'Lane')).toHaveLength(0);
+});
+
+test('root search distinguishes point declarations from physical type hits', async ({page}) => {
+    const calls = await declarationsFixture(page);
+    await openSchema(page);
+    await page.getByLabel('Find in root', {exact: true}).fill('pointMeasurements');
+    await page.getByRole('button', {name: 'Find', exact: true}).click();
+    await expect(page.locator('#schemaSearchStatus')).toContainText('0 matching type(s), 2 point series');
+    await expect(page.locator('#schemaContracts .schema-series')).toHaveCount(2);
+    await expect(page.locator('#schemaTree')).not.toContainText('No matching declarations');
+    expect(calls.at(-1)).toMatchObject({typeId: '1', featureType: 'Road', find: 'pointMeasurements'});
+    expect(calls.some(q => q.series != null)).toBe(false);
+});
+
+test('reviewing map identities and registered keys does not infer a producing layer', async ({page}) => {
+    const calls = await declarationsFixture(page);
+    await openSchema(page);
+    await page.getByText('Road: declared incoming relations', {exact: true}).click();
+    await expect(page.locator('#schemaTree')).toContainText('Other families may exist');
+    await page.locator('#schemaMetadata > summary').click();
+    const tools = page.locator('#schemaArtifactTools');
+    await tools.getByText('Map-wide feature identities').click();
+    await tools.getByText('External · Identity only (not produced)').click();
+    await expect(tools).toContainText('externalId');
+    await tools.getByText('External: declared incoming relations').click();
+    await expect(tools).toContainText('Other families may exist');
+    expect(calls.at(-1)).toEqual({mapSchemaId: artifact, view: 'incomingRelations', featureType: 'External'});
+    await tools.getByText('Registered schema keys').click();
+    await expect(tools.locator('[data-type-id="5"]')).toHaveCount(1);
+    await tools.getByLabel('Namespace').selectOption('Road');
+    await tools.getByLabel('Key prefix').fill('schema-');
+    await tools.getByRole('button', {name: 'Find keys'}).click();
+    await expect.poll(() => calls.at(-1)).toMatchObject({view: 'typeKeys', layerId: 'Road', prefix: 'schema-'});
+    await tools.locator('[data-type-id="4"] > summary').click();
+    await tools.getByText('Lookup-only field aliases').click();
+    await expect(tools).toContainText('angleAlias');
+    await tools.getByText('Provider annotations and JSON validation').click();
+    await expect(tools).toContainText('18446744073709551615');
+    await expect(tools.locator('pre')).toHaveCount(0);
+});
+
+test('two produced names can share a physical root without sharing use-site navigation', async ({page}) => {
+    const {setInventory, calls} = await fixture(page);
+    const shared = structuredClone(schema);
+    shared.layers[0].featureTypes = [{name: 'Road', typeId: 1, pointSeriesCount: 6},
+        {name: 'Connector', typeId: 1, pointSeriesCount: 0}];
+    setInventory([shared]);
+    await openSchema(page);
+    await page.getByRole('button', {name: 'Connector Features'}).click();
+    await expect(page).toHaveURL(new RegExp(rootHash + '/Road/1/Connector$'));
+    await expect(page.locator('#schemaContracts')).toContainText('No point series declared for Connector');
+    await expect(page.locator('#schemaRoots [aria-current="true"]')).toHaveCount(1);
+    await page.reload();
+    await expect(page.locator('#schemaRootTitle')).toHaveText('Road / Connector');
+    await page.getByLabel('Find in root', {exact: true}).fill('pointMeasurements');
+    await page.getByRole('button', {name: 'Find', exact: true}).click();
+    await expect.poll(() => calls.at(-1).featureType).toBe('Connector');
 });

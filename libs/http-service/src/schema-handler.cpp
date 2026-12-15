@@ -1,5 +1,6 @@
 #include "http-service-impl.h"
 #include "mapget/model/mapschema.h"
+#include "schema-inspection.h"
 
 #include <algorithm>
 #include <array>
@@ -22,6 +23,40 @@ drogon::HttpResponsePtr schemaError(drogon::HttpStatusCode status, std::string m
     response->addHeader("Cache-Control", "no-store");
     response->setBody(std::move(message));
     return response;
+}
+
+// Requiredness and lookup behavior belong to the edge, not its shared destination type.
+template <class Copy>
+void copyFieldContract(nlohmann::json& link, simfil::ModelNode const& entry, Copy const& copy)
+{
+    if (auto required = entry.get(simfil::StringPool::SchemaRequired))
+        link["required"] = copy(*required, 0);
+    if (auto role = entry.get(simfil::StringPool::SchemaRole))
+        link["role"] = copy(*role, 0);
+    if (auto multiple = entry.get(simfil::StringPool::SchemaMultimap))
+        link["multimap"] = copy(*multiple, 0);
+}
+
+void describeAttributeUse(nlohmann::json& site, MapSchema const& owner, simfil::TypeId physicalType)
+{
+    // An unqualified legacy owner is not evidence for a concrete layer binding.
+    auto name = site.find("featureLayer");
+    if (name == site.end())
+        return;
+    auto layer = owner.layer(name->get_ref<std::string const&>());
+    if (!layer)
+        return;
+    auto const& host = site.at("featureType").get_ref<std::string const&>();
+    site["pointSeriesCount"] =
+        layer
+            ->pointSeries(
+                host,
+                site.at("layer").get_ref<std::string const&>(),
+                site.at("name").get_ref<std::string const&>())
+            .size();
+    if (auto query = layer->attributeQuerySchema(host, physicalType);
+        query && query != physicalType)
+        site["attributeQueryTypeId"] = query;
 }
 
 } // namespace
@@ -83,38 +118,15 @@ void HttpService::Impl::handleSchemaInspectionRequest(
 {
     auto inventory = req->path() == "/schemas";
     auto artifact = req->getParameter("mapSchemaId");
-    auto typeIdParameter = req->getParameter("typeId");
-    auto search = req->parameters().contains("find");
-    auto text = req->getParameter("find");
-    auto layerName = req->getParameter("layerId");
-    if (search &&
-        (inventory || text.empty() || text.size() > 128 || layerName.empty() ||
-         layerName.size() > 4096))
-    {
-        callback(schemaError(
-            drogon::k400BadRequest,
-            "Schema search requires layerId (1..4096 bytes) and find (1..128 bytes) on "
-            "/schema/inspect."));
-        return;
+    detail::SchemaInspection inspection;
+    try {
+        inspection = detail::SchemaInspection::parse(req, inventory);
+        if (!inventory && (artifact.empty() || artifact.size() > 256))
+            throw std::invalid_argument("Invalid artifact.");
     }
-
-    // Inventory needs no selected type. Detail and search requests identify the
-    // exact artifact and a type within it, avoiding stale IDs after a source reload.
-    uint32_t id = 0;
-    if (!inventory) {
-        auto parsed = std::from_chars(
-            typeIdParameter.data(),
-            typeIdParameter.data() + typeIdParameter.size(),
-            id);
-        if (artifact.empty() || artifact.size() > 256 || parsed.ec != std::errc{} ||
-            parsed.ptr != typeIdParameter.data() + typeIdParameter.size() || id == 0 ||
-            id > simfil::MaxTypeId)
-        {
-            callback(schemaError(
-                drogon::k400BadRequest,
-                "Exact mapSchemaId and positive numeric typeId are required."));
-            return;
-        }
+    catch (std::invalid_argument const&) {
+        callback(schemaError(drogon::k400BadRequest, "Invalid schema inspection selectors."));
+        return;
     }
 
     auto* service = static_cast<Service*>(&self_);
@@ -122,11 +134,8 @@ void HttpService::Impl::handleSchemaInspectionRequest(
         [service,
          headers = config_.proxyAuth.authorization(req),
          inventory,
-         search,
-         text = std::move(text),
-         layerName = std::move(layerName),
+         inspection = std::move(inspection),
          artifact = std::move(artifact),
-         id,
          callback](bool admitted)
     {
         if (!admitted) {
@@ -173,39 +182,62 @@ void HttpService::Impl::handleSchemaInspectionRequest(
                 return std::string(value);
             };
 
+            auto id = inspection.root;
+            if (!inventory) {
+                owner = service->getSchema({}, artifact, headers);
+                if (!owner) {
+                    callback(schemaError(drogon::k404NotFound, "Schema binding is unavailable."));
+                    return;
+                }
+            }
+
             auto body = nlohmann::json::object();
             if (inventory) {
                 body["schemas"] = service->schemaInventory(headers, {}, checkpoint);
             }
-            else if (search) {
-                owner = service->getSchema({}, artifact, headers);
-                auto layer = owner ? owner->layer(layerName) : LayerSchema::Ptr{};
-                if (!layer || !owner->schemaType(static_cast<simfil::TypeId>(id))) {
+            else if (!inspection.view.empty()) {
+                auto selected = inspection.read(*owner, reserve);
+                if (!selected) {
+                    callback(
+                        schemaError(drogon::k404NotFound, "Schema declaration is unavailable."));
+                    return;
+                }
+                body = std::move(*selected);
+            }
+            else if (!inspection.find.empty()) {
+                auto const& layerName = inspection.layer;
+                auto layer = owner->layer(layerName);
+                if (!layer || !owner->schemaType(id) ||
+                    (!inspection.feature.empty() &&
+                     (!layer->producesFeatureType(inspection.feature) ||
+                      layer->featureSchema(inspection.feature) != id)))
+                {
                     callback(
                         schemaError(drogon::k404NotFound, "Schema search root is unavailable."));
                     return;
                 }
 
+                // Use-site declarations have no child type edge. Keep their matches
+                // separate from the shared MCP physical-type ranking and scan statistics.
+                auto measurements = inspection.measurements(*layer, reserve);
                 chargeString(artifact);
                 chargeString(layerName);
                 std::array roots{static_cast<simfil::TypeId>(id)};
                 // Match MCP's normal scan allowance while bounding browser output and latency.
                 body = layer->find(
-                    text,
+                    inspection.find,
                     roots,
                     {},
                     {.maxResults = 32, .maxWork = 100000, .deadline = deadline},
                     remainingBytes);
                 body.erase("rootMatches");
+                body["pointMeasurements"] = std::move(measurements);
                 body["mapSchemaId"] = artifact;
                 body["layerId"] = layerName;
                 body["typeId"] = id;
             }
             else {
-                owner = service->getSchema({}, artifact, headers);
-                auto root = owner ?
-                    owner->typeNode(static_cast<simfil::TypeId>(id)) :
-                    simfil::ModelNode::Ptr{};
+                auto root = owner->typeNode(id);
                 if (!root) {
                     callback(schemaError(drogon::k404NotFound, "Schema type is unavailable."));
                     return;
@@ -230,10 +262,31 @@ void HttpService::Impl::handleSchemaInspectionRequest(
                         if (layer->featureSchema(type) != id)
                             continue;
                         auto contract = layer->featureTypeContract(type, reserve);
+                        contract["pointSeriesCount"] = layer->pointSeries(type).size();
                         contract["layerId"] = copyName(name);
                         body["featureTypes"].push_back(std::move(contract));
                     }
                 }
+
+                auto native = owner->schemaType(id);
+                if (auto base = native.baseType())
+                    body["baseTypeId"] = base.id();
+                using Composition = simfil::SchemaType::Composition;
+                if (auto mode = native.composition(); mode != Composition::None)
+                    body["composition"] = mode == Composition::AllOf ?
+                        "allOf" :
+                        mode == Composition::OneOf ?
+                        "oneOf" :
+                        "anyOf";
+                if (auto bytes = owner->typeAnnotationBytes(id))
+                    body["annotationBytes"] = bytes;
+                native.forEachFieldAlias(
+                    [&](auto alias, auto canonical)
+                    {
+                        body["fieldAliases"].push_back(
+                            {{"name", copyName(*owner->dictionary().resolve(alias))},
+                             {"target", copyName(*owner->dictionary().resolve(canonical))}});
+                    });
 
                 // Copy bounded metadata and encode integers outside JavaScript's
                 // exact range as tagged decimal strings for the browser.
@@ -250,16 +303,7 @@ void HttpService::Impl::handleSchemaInspectionRequest(
                     if (node.type() != simfil::ValueType::Object &&
                         node.type() != simfil::ValueType::Array) {
                         auto value = node.toJson();
-                        if (value.is_number_unsigned() &&
-                            value.get<uint64_t>() > 9007199254740991ULL)
-                            return {
-                                {"$mapget", "uint64"},
-                                {"value", std::to_string(value.get<uint64_t>())}};
-                        if (value.is_number_integer() && !value.is_number_unsigned()) {
-                            auto number = value.get<int64_t>();
-                            if (number < -9007199254740991LL || number > 9007199254740991LL)
-                                return {{"$mapget", "int64"}, {"value", std::to_string(number)}};
-                        }
+                        detail::SchemaInspection::protectInteger(value);
                         return value;
                     }
 
@@ -372,13 +416,15 @@ void HttpService::Impl::handleSchemaInspectionRequest(
                             }
                         }
 
-                        // Requiredness and context-only lookup are properties of this edge,
-                        // not of the destination type shared by other fields.
-                        if (auto required = entry->get(simfil::StringPool::SchemaRequired))
-                            link["required"] = copyMetadata(*required, 0);
-                        if (auto role = entry->get(simfil::StringPool::SchemaRole))
-                            link["role"] = copyMetadata(*role, 0);
+                        copyFieldContract(link, *entry, copyMetadata);
                         edges.push_back(std::move(link));
+                    }
+                }
+                if (auto owners = body["descriptor"].find("attributeOwners");
+                    owners != body["descriptor"].end()) {
+                    for (auto& site : *owners) {
+                        checkpoint();
+                        describeAttributeUse(site, *owner, id);
                     }
                 }
             }
@@ -404,7 +450,8 @@ void HttpService::Impl::handleSchemaInspectionRequest(
         catch (std::length_error const&) {
             response = schemaError(
                 drogon::k413RequestEntityTooLarge,
-                "Inspection budget exceeded; use a focused schema query.");
+                "Inspection budget exceeded; narrow the query or retrieve the authorized binary "
+                "schema.");
         }
         catch (std::invalid_argument const&) {
             response = schemaError(drogon::k400BadRequest, "Invalid schema search arguments.");

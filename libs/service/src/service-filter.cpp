@@ -113,6 +113,7 @@ bool FilterRequestExecution::SourceTileContribution::Lifetime::expiresBefore(Lif
 void FilterRequestExecution::SourceTileContribution::addMemoryUsage(MemoryUsageBreakdown& usage)
     const
 {
+    usage.add("dependency-strings", stringMemoryUsage(dependency_.sourceId_));
     usage.add("warnings", stringVectorMemoryUsage(warnings_));
     if (error_)
         usage.add("error", stringMemoryUsage(*error_));
@@ -269,6 +270,30 @@ void FilterRequestExecution::RelationTargetTileState::addMemoryUsage(MemoryUsage
     }
 }
 
+static void accountChannel(MemoryUsageBreakdown& usage, FeatureLayerFilterChannel const& channel)
+{
+    auto optionalString = [&usage](std::optional<std::string> const& value)
+    {
+        if (value)
+            usage.add("filter-channel-strings", stringMemoryUsage(*value));
+    };
+    usage.add("filter-channel-strings", stringMemoryUsage(channel.channelId_));
+    optionalString(channel.featureFilter_);
+    optionalString(channel.schemaId_);
+    optionalString(channel.entryFilter_);
+    optionalString(channel.geometryName_);
+    if (channel.pointSeries_) {
+        optionalString(channel.pointSeries_->attributeLayerType_);
+        optionalString(channel.pointSeries_->attributeType_);
+        optionalString(channel.pointSeries_->field_);
+    }
+    if (channel.relation_)
+        optionalString(channel.relation_->relationNamePattern_);
+    usage.add("filter-feature-types", stringVectorMemoryUsage(channel.featureTypes_));
+    usage.add("filter-feature-fields", stringVectorMemoryUsage(channel.featureFields_));
+    usage.add("filter-entry-fields", stringVectorMemoryUsage(channel.entryFields_));
+}
+
 /** Estimate request orchestration storage while holding the coordination mutex. */
 [[nodiscard]] uint64_t FilterRequestExecution::orchestrationBytesLocked() const
 {
@@ -314,28 +339,8 @@ void FilterRequestExecution::RelationTargetTileState::addMemoryUsage(MemoryUsage
     }
     usage.add("filter-id", stringMemoryUsage(request->filter_.filterId_));
     usage.add("filter-channels", vectorMemoryUsage(request->filter_.channels_));
-    for (auto const& channel : request->filter_.channels_) {
-        usage.add("filter-channel-strings", stringMemoryUsage(channel.channelId_));
-        if (channel.featureFilter_) {
-            usage.add("filter-channel-strings", stringMemoryUsage(*channel.featureFilter_));
-        }
-        if (channel.schemaId_)
-            usage.add("filter-channel-strings", stringMemoryUsage(*channel.schemaId_));
-        if (channel.entryFilter_) {
-            usage.add("filter-channel-strings", stringMemoryUsage(*channel.entryFilter_));
-        }
-        if (channel.geometryName_) {
-            usage.add("filter-channel-strings", stringMemoryUsage(*channel.geometryName_));
-        }
-        if (channel.relation_ && channel.relation_->relationNamePattern_) {
-            usage.add(
-                "filter-channel-strings",
-                stringMemoryUsage(*channel.relation_->relationNamePattern_));
-        }
-        usage.add("filter-feature-types", stringVectorMemoryUsage(channel.featureTypes_));
-        usage.add("filter-feature-fields", stringVectorMemoryUsage(channel.featureFields_));
-        usage.add("filter-entry-fields", stringVectorMemoryUsage(channel.entryFields_));
-    }
+    for (auto const& channel : request->filter_.channels_)
+        accountChannel(usage, channel);
     usage.add(
         "filter-bindings",
         {
@@ -610,7 +615,7 @@ void FilterRequestExecution::releaseReadyOutput(ReadyOutput& output)
 [[nodiscard]] nlohmann::json FilterRequestExecution::progress(std::string state)
 {
     std::lock_guard lock(mutex);
-    auto status = makeFilterStatusJson(*request, std::move(state));
+    auto status = state == "Success" ? request->terminalStatus(state) : makeFilterStatusJson(*request, std::move(state));
     status["outputTilesRequested"] = outputs.size() - prunedOutputTiles;
     status["sourceTilesQueued"] = sourcePartitionIds.size();
     status["sourceTilesLoaded"] = loadedSourceTiles;
@@ -1143,10 +1148,7 @@ FilterRequestExecution::commitSource(
             });
         }
 
-        auto const dependency = TileSubsetDependency{
-            MapPartitionKey(source),
-            result.sourceFeatureCount_,
-        };
+        auto const dependency = TileSubsetDependency::fromSource(source);
         for (auto const& dependent : dependentOutputsBySource[sourceIndex]) {
             auto& output = outputs[dependent.outputIndex_];
             if (output.state_ != OutputTileState::State::Pending) {
@@ -1243,10 +1245,7 @@ tl::expected<void, simfil::Error> FilterRequestExecution::addRelationTargetContr
         });
     }
     SourceTileContribution targetContribution{
-        TileSubsetDependency{
-            targetKey,
-            static_cast<uint32_t>(targetLayer.size()),
-        },
+        TileSubsetDependency::fromSource(targetLayer),
         {},
         {},
         {},
@@ -2560,6 +2559,16 @@ bool detail::FilterRequestExecution::rejectStart(
     return false;
 }
 
+nlohmann::json FeatureLayerFilterTilesRequest::terminalStatus(std::string state) const
+{
+    auto status = makeFilterStatusJson(*this, std::move(state));
+    auto& excluded = status["excludedPartitions"] = nlohmann::json::array();
+    for (auto const& partition : excludedPartitionIds_)
+        excluded.push_back(partition.toJson());
+    status["spatialExtentRestricted"] = !excludedPartitionIds_.empty();
+    return status;
+}
+
 tl::expected<void, simfil::Error> detail::FilterRequestExecution::prepareExactRoots(
     FeatureLayerFilterTilesRequest::Ptr const& request,
     bool hasStoredRelations)
@@ -2674,6 +2683,20 @@ detail::FilterRequestExecution::processingPartitionIds(
     return result;
 }
 
+static std::optional<std::string>
+invalidChannel(FeatureLayerFilterRequest const& filter, std::string const& schemaId)
+{
+    for (auto const& channel : filter.channels_) {
+        if (channel.isShapePoint() || channel.pointSeries_) {
+            if (auto valid = channel.validateScopeOptions(); !valid)
+                return valid.error().message;
+        }
+        if (channel.schemaId_ && *channel.schemaId_ != schemaId)
+            return "Search schema changed; prepare the confirmed query again.";
+    }
+    return {};
+}
+
 bool detail::FilterRequestExecution::start(
     Service::Impl& service,
     FeatureLayerFilterTilesRequest::Ptr const& request,
@@ -2703,17 +2726,16 @@ bool detail::FilterRequestExecution::start(
         return false;
     }
 
-    for (auto const& channel : request->filter_.channels_) {
-        if (channel.schemaId_ && *channel.schemaId_ != registration->info->schemaId_)
-            return rejectStart(
-                request,
-                "Search schema changed; prepare the confirmed query again.");
-    }
+    if (auto error = invalidChannel(request->filter_, registration->info->schemaId_))
+        return rejectStart(request, *error);
 
+    auto const& metadata = *registration->info->layers_.at(request->layerId_);
     if (std::ranges::any_of(
             request->tileIds_,
-            [&](auto const& id) { return id.kind() != context.partitionKind_; }))
-        return rejectStart(request, "Requested partition kind does not match layer metadata.");
+            [&](auto const& id) { return !metadata.acceptsPartition(id); }))
+        return rejectStart(
+            request,
+            "Requested partition is not an address accepted by this layer.");
     auto const activeChannels = request->filter_.activeChannels();
     bool hasPointGroups = false;
     for (size_t index = 0; index < activeChannels.size(); ++index) {
@@ -2727,9 +2749,39 @@ bool detail::FilterRequestExecution::start(
         return rejectStart(request, exactRootsPrepared.error().message);
     }
 
-    if (std::ranges::any_of(request->filter_.channels_, [](auto const& channel) {
-            return channel.relation_ && channel.relation_->incoming_;
-        })) {
+    const bool incoming = std::ranges::any_of(request->filter_.channels_, [](auto const& channel) {
+        return channel.relation_ && channel.relation_->incoming_;
+    });
+    if (incoming && !IncomingRequestExecution::validRequest(*request))
+        return rejectStart(request,
+            "Incoming inspection requires one unfiltered relation channel and 1-16 exact roots.");
+    if (request->filter_.limitToSpatialExtent_) {
+        std::set<PartitionId> excluded;
+        std::erase_if(request->tileIds_, [&](PartitionId partition) {
+            if (registration->permits(request->layerId_, partition))
+                return false;
+            if (excluded.insert(partition).second)
+                request->excludedPartitionIds_.push_back(partition);
+            request->priorityPartitionIds_.erase(partition);
+            return true;
+        });
+        request->spatialExtentRestricted_ = !excluded.empty();
+        // Keep the original root ordinals. An empty explicit selection must not
+        // fall back to scanning relations from every admitted feature.
+        bool noSelectedRoots = !request->exactRoots_.empty() &&
+            std::ranges::all_of(request->exactRoots_, [&](auto const& root) { return excluded.contains(root.partitionId_); });
+        bool onlyRelations = std::ranges::all_of(request->filter_.channels_, [](auto const& channel) {
+            return channel.scope_ == FeatureLayerFilterScope::Relation;
+        });
+        if (request->tileIds_.empty() || (noSelectedRoots && onlyRelations)) {
+            request->notifyProgress(request->terminalStatus("Success"));
+            request->setStatus(RequestStatus::Success);
+            return true;
+        }
+        if (incoming)
+            std::erase_if(request->exactRoots_, [&](auto const& root) { return excluded.contains(root.partitionId_); });
+    }
+    if (incoming) {
         return IncomingRequestExecution::start(service, request, clientAuthorization);
     }
 

@@ -4,15 +4,28 @@
 #include "mapget/model/layer.h"
 #include "mapget/model/stream.h"
 
-#include <optional>
+#include <array>
 #include <map>
+#include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "nlohmann/json.hpp"
 
 namespace mapget::detail
 {
+
+// Removed delivery-attempt fields remain inherited solely so protocol-3
+// envelopes fail loudly in the common per-request parser.
+inline constexpr std::array<std::string_view, 6> FilterFieldNames = {
+    "filterId",
+    "generation",
+    "deliveryEpoch",
+    "deliveryEpochs",
+    "channels",
+    "bindings",
+};
 
 /** Normalized representation of one HTTP or interactive layer request. */
 struct ParsedLayerTilesRequest

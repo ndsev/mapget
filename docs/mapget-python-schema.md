@@ -89,14 +89,12 @@ envelope/graph and returns an immutable artifact. The default input bound is 64 
 and oversized input raise; no partial schema is installed. Supply the expected token whenever
 the bytes correspond to advertised metadata. This format is neither JSON Schema nor a tile stream.
 
-The current wire formats are tile-stream protocol **6.3**, MapSchema codec **7** and
-embedded simfil SchemaPool codec **4**. The `rawValue` and field-multiplicity static-dictionary additions shift
-mapget field IDs, so 6.1/6.2 streams are incompatible even though their framing is unchanged.
-MapSchema codec 7 stores identity definitions once at map level and produced feature roots
-per layer in canonical columns and arenas; older artifacts are not accepted.
-Stream compatibility requires equal major/minor versions and ignores patch. Rebuild the
-Python wheel, native consumers and erdblick WASM together; old framed payloads and unsupported
-schema artifacts are rejected rather than reinterpreted under the new IDs.
+Tile-stream protocol **6.6** adds sparse per-reading locators to subsets and
+requires matching native, Python and WASM readers. The frame reader requires
+equal major/minor versions and ignores patch; it rejects 6.5 frames. MapSchema
+artifacts have a separate version and identity. Ordinary current feature-schema
+writers use codec 10, or 11 when a producer declares occurrence continuations.
+Legacy codec 7 and supported historical point schemas retain their own read paths.
 
 Feature, SourceData and subset partition objects expose `map_schema` and `layer_schema` for
 their actual bound payload. These do not consult the latest catalog. Client decoding uses

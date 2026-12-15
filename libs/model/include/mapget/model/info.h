@@ -3,9 +3,12 @@
 #include "featureidentity.h"
 #include "partitionid.h"
 
+#include <array>
+#include <atomic>
 #include <functional>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <nlohmann/json.hpp>
 #include <optional>
 #include <set>
@@ -166,6 +169,19 @@ struct Version {
     [[nodiscard]] nlohmann::json toJson() const;
 };
 
+/** One geographic extent, with an optional exterior and its holes in WGS84 degrees. */
+struct SpatialExtent
+{
+    std::array<double, 4> bounds_; // west, south, east, north; east < west crosses the dateline.
+    std::optional<std::vector<std::array<double, 2>>> exterior_;
+    std::vector<std::vector<std::array<double, 2>>> holes_;
+
+    /** Read the compact geographic metadata without changing ring membership. */
+    static SpatialExtent fromJson(nlohmann::json const& json);
+    /** Preserve the authoritative shape separately from legacy grid approximations. */
+    [[nodiscard]] nlohmann::json toJson() const;
+};
+
 /**
  * Structure to represent a list of coverage flags
  * as a rectangle between a minimum and a maximum tile id.
@@ -212,13 +228,59 @@ struct Coverage
     [[nodiscard]] nlohmann::json toJson() const;
 };
 
-/**
- * Structure to represent the layer info
- */
-struct LayerInfo
+/** Coverage applicable to one requested data level, independent of its grid resolution. */
+struct LevelCoverage
+{
+    std::vector<Coverage> coverage_;
+    bool complete_ = false;
+};
+
+/** Raw spatial metadata, independent of a layer's schema, addressing and labels. */
+struct CoverageGeometry
+{
+    /**
+     * List of Coverage structures.
+     * Multiple coverages may exist for the same zoom level.
+     */
+    std::vector<Coverage> coverage_;
+
+    /** Present geographic extents are authoritative, including an explicitly empty list. */
+    std::optional<std::vector<SpatialExtent>> spatialExtent_;
+
+    /** Only explicitly complete, valid coverage permits negative spatial filtering. */
+    std::optional<bool> coverageComplete_;
+
+    /** Authoritative per-data-level domains; absent levels are unknown, empty complete entries are
+     * known empty. */
+    std::optional<std::map<int, LevelCoverage>> coverageByLevel_;
+};
+
+namespace detail
+{
+struct PreparedCoverage;
+}
+
+/** Author once, then publish as shared_ptr<const CoverageDomain> on equivalent layers. */
+struct CoverageDomain : CoverageGeometry
+{
+    /** Diagnostic size of the spatial index; observing it does not build the index. */
+    [[nodiscard]] size_t preparedMemoryBytes() const;
+
+private:
+    friend class CoverageQuery;
+    mutable std::once_flag prepareOnce_;
+    mutable std::atomic_size_t preparedBytes_ = 0;
+    mutable std::shared_ptr<detail::PreparedCoverage const> prepared_;
+};
+
+/** Availability and addressing of one public layer. */
+struct LayerInfo : CoverageGeometry
 {
     /** Unique identifier of the layer. */
     std::string layerId_;
+
+    /** Optional presentation caption; never participates in layer identity. */
+    std::optional<std::string> layerLabel_;
 
     /** Type of the layer */
     LayerType type_ = LayerType::Features;
@@ -232,11 +294,17 @@ struct LayerInfo
     /** List of zoom levels */
     std::vector<int> zoomLevels_;
 
-    /**
-     * List of Coverage structures.
-     * Multiple coverages may exist for the same zoom level.
-     */
-    std::vector<Coverage> coverage_;
+    /** Shared authoritative geometry, with optional per-layer legacy overview in coverage_. */
+    std::shared_ptr<const CoverageDomain> coverageDomain_;
+    /** An explicit empty level list is distinct from an older source that supplied no levels. */
+    bool zoomLevelsKnown_ = false;
+
+    [[nodiscard]] CoverageGeometry const& coverageGeometry() const;
+    /** Service-global SourceData; ordinary tile headers are spatial and leave this false. */
+    bool serviceMetadata_ = false;
+
+    /** Validate the address after resolving the layer, including the global SourceData sentinel. */
+    [[nodiscard]] bool acceptsPartition(PartitionId partition) const;
 
     /** Can this layer be read from? */
     bool canRead_ = true;
@@ -310,6 +378,7 @@ struct LayerInfo
 
 private:
     friend struct DataSourceInfo;
+    [[nodiscard]] nlohmann::json toJson(std::optional<size_t> domainIndex) const;
 
     /** Parse runtime fields without constructing a separate schema for each layer. */
     static std::shared_ptr<LayerInfo>
@@ -353,6 +422,9 @@ struct DataSourceInfo
 
     /** Required before native use; omitted from catalog JSON and shared by metadata snapshots. */
     std::shared_ptr<MapSchema const> mapSchema_;
+
+    /** Optional leaf caption; map grouping and addressing still use mapId_. */
+    std::optional<std::string> mapLabel_;
 
     /**
      * Bind a finalized artifact after validating copies of all layer metadata.
@@ -436,7 +508,7 @@ struct DataSourceInfo
 
     /** Report source-owned metadata; shared MapSchema allocations must be counted separately once.
      */
-    [[nodiscard]] MemoryUsageBreakdown memoryUsage() const;
+    [[nodiscard]] MemoryUsageBreakdown memoryUsage(bool includePreparedCoverage = true) const;
 };
 
 }  // End of namespace mapget

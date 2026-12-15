@@ -2,7 +2,6 @@
 
 #include <algorithm>
 #include <limits>
-#include <stdexcept>
 #include <string>
 #include <utility>
 
@@ -27,38 +26,6 @@ int64_t parseNonNegativeInt64(const nlohmann::json& j, std::string_view key)
         return std::max<int64_t>(0, raw);
     }
     return 0;
-}
-
-/** Parse chunk field types; the session separately enforces index sequencing. */
-ClientRequestChunk parseClientRequestChunk(const nlohmann::json& j)
-{
-    auto chunkIt = j.find("chunk");
-    if (chunkIt == j.end()) {
-        return {};
-    }
-    if (!chunkIt->is_object()) {
-        throw std::runtime_error("chunk must be an object");
-    }
-
-    auto indexIt = chunkIt->find("index");
-    if (indexIt == chunkIt->end()
-        || !(indexIt->is_number_integer() || indexIt->is_number_unsigned())) {
-        throw std::runtime_error("chunk.index must be a non-negative integer");
-    }
-    if (indexIt->is_number_integer() && indexIt->get<int64_t>() < 0) {
-        throw std::runtime_error("chunk.index must be a non-negative integer");
-    }
-
-    auto isLastIt = chunkIt->find("isLast");
-    if (isLastIt == chunkIt->end() || !isLastIt->is_boolean()) {
-        throw std::runtime_error("chunk.isLast must be a boolean");
-    }
-
-    return ClientRequestChunk{
-        .chunked = true,
-        .index = static_cast<uint64_t>(parseNonNegativeInt64(*chunkIt, "index")),
-        .isLast = isLastIt->get<bool>(),
-    };
 }
 
 /** Build the canonical key used for matching client tile requests to backend frames. */

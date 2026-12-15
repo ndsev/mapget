@@ -57,7 +57,10 @@ public:
     int32_t value() const { return tileId().value(); }
 
     /** Parse a packed tile value; object construction is always explicitly tagged. */
-    static PartitionId fromValue(int32_t value) { return TileId::fromValue(value); }
+    static PartitionId fromValue(int32_t value)
+    {
+        return value == 0 ? TileId{} : TileId::fromValue(value);
+    }
 
     /** Unsigned decimal for objects, signed decimal for packed tiles. */
     std::string toString() const

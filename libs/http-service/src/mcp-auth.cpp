@@ -304,7 +304,7 @@ McpAuthentication::bearer(std::string const& token, bool& insufficient) const
         auto result = principal(claims);
         if (result.issuer.empty() || result.expiresAt <= std::chrono::system_clock::now())
             return {};
-        auto scope = claims.value("scope", std::string{});
+        auto scope = claims.value(claims.contains("scope") ? "scope" : "scp", std::string{});
         for (auto const& required : config_.requiredScopes) {
             if (!containsWord(scope, required))
                 insufficient = true;

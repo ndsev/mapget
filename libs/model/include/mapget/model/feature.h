@@ -6,6 +6,7 @@
 #include "attrlayer.h"
 #include "featureid.h"
 #include "tileid.h"
+#include "shapepoint.h"
 #include "relation.h"
 #include "geometry.h"
 #include "merged-array-view.h"
@@ -105,6 +106,13 @@ public:
      */
     model_ptr<GeometryCollection> geom();
     [[nodiscard]] model_ptr<GeometryCollection> geomOrNull() const;
+
+    /** Open the original vertices of one published geometry. Reuse the range when reading
+     * several vertices so they share the attribute and distance indexes. A picked vertex
+     * is addressed by range.at(pointIndex), even if a filter emitted only that vertex.
+     * Invalid geometry ordinals yield an empty range. Cancellation is local to this query. */
+    [[nodiscard]] ShapePointRange shapePoints(
+        uint32_t geometryOrdinal, std::function<bool()> cancelled = {}) const;
 
     /** Copy the first stored geometry, or return an empty value when none is attached. */
     [[nodiscard]] SelfContainedGeometry firstGeometry() const;

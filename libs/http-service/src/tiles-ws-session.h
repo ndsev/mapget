@@ -41,12 +41,6 @@ void tilesWsUnregisterSession(std::string const& clientId);
 /** Return the connection's opaque UUID, or an empty string for a missing session. */
 std::string tilesWsSessionClientId(const std::shared_ptr<TilesWsSession>& session);
 
-/** Apply client-reported string-pool offsets to one session writer. */
-bool tilesWsApplyStringPoolOffsetsPatch(
-    const std::shared_ptr<TilesWsSession>& session,
-    const nlohmann::json& offsetsJson,
-    std::string& errorMessage);
-
 /** Allocate the logical request id for an incoming websocket client message. */
 uint64_t tilesWsAllocateRequestId(
     const std::shared_ptr<TilesWsSession>& session,
@@ -56,7 +50,8 @@ uint64_t tilesWsAllocateRequestId(
 void tilesWsUpdateFromClientRequestMessage(
     const std::shared_ptr<TilesWsSession>& session,
     nlohmann::json requestJson,
-    uint64_t requestId);
+    uint64_t requestId,
+    size_t wireBytes);
 
 /** Abort outstanding backend work for one websocket session. */
 void tilesWsCancel(const std::shared_ptr<TilesWsSession>& session, std::string message);

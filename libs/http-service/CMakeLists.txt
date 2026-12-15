@@ -23,6 +23,7 @@ add_library(mapget-http-service STATIC
   src/object-discovery-handler.cpp
   src/sources-handler.cpp
   src/schema-handler.cpp
+  src/schema-inspection.cpp
   src/status-handler.cpp
   src/status-page.h
   src/status-page.cpp
@@ -33,6 +34,8 @@ add_library(mapget-http-service STATIC
   src/tiles-stream-encoding.h
   src/tiles-stream-encoding.cpp
   src/tiles-ws-request.h
+  src/interactive-window.h
+  src/interactive-window.cpp
   src/tiles-ws-request.cpp
   src/tiles-ws-session.h
   src/tiles-ws-session.cpp

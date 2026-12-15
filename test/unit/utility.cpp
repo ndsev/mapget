@@ -1,4 +1,5 @@
 #include "utility.h"
+#include <drogon/utils/Utilities.h>
 #include <chrono>
 #include <system_error>
 #include <utility>
@@ -23,7 +24,8 @@ std::string generateTimestampedDirectoryName(const std::string& baseName)
     auto now = std::chrono::system_clock::now();
     auto duration = now.time_since_epoch();
     auto millis = std::chrono::duration_cast<std::chrono::milliseconds>(duration).count();
-    return baseName + "_" + std::to_string(millis);
+    // Parallel test processes can request the same prefix in the same millisecond.
+    return baseName + "_" + std::to_string(millis) + "_" + drogon::utils::getUuid();
 }
 
 TemporaryDirectory::TemporaryDirectory(std::filesystem::path path) : path_(std::move(path))

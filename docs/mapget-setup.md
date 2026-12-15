@@ -4,13 +4,35 @@ Mapget is a small server–client stack for retrieving cached map features over 
 
 ## Installing mapget
 
-The recommended way to get started is to use the published Python package. On a recent Python 3 installation, you can install mapget with:
+Install mapget in a virtual environment using 64-bit CPython 3.10 through
+3.14 on Linux (x86_64 or aarch64), macOS (Intel or Apple Silicon), or
+Windows (x64):
 
 ```bash
-pip install mapget
+python -m pip install mapget
+python -m mapget --help
 ```
 
-This gives you both the Python module and a `mapget` command-line tool which behaves the same as `python -m mapget`.
+This installs the Python module and the equivalent `mapget` command. On each
+platform and architecture one mapget wheel (`cp310-abi3`) serves all supported
+interpreters. Its `nanobind-backend` dependency is specific to the interpreter.
+
+For a Python datasource connecting to MapViewer, use the wheel built for the
+host's native mapget revision. Its tile-stream major and minor must match the
+server's, even if a different wheel imports successfully in Python.
+
+For an offline host, download the complete set of wheels in an environment
+matching the target's operating system, architecture and Python version:
+
+```bash
+python -m pip download --only-binary=:all: --dest wheels mapget
+```
+
+Transfer the directory and run `python -m pip install --no-index --find-links wheels mapget`
+on the target. For a preview, use a separate environment and
+`python -m pip install --pre mapget` when a newer candidate is available.
+If a newly announced stable version is missing from PyPI, check the GitHub
+Release's **CI and Deploy** run: it builds and uploads the wheels after publication.
 
 If you are working from the source tree, you can also build a native executable. In a clean checkout:
 

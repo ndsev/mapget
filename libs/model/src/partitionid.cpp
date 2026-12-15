@@ -31,6 +31,6 @@ PartitionId PartitionId::fromJson(nlohmann::json const& json)
     auto const value = json.at("id").get<int64_t>();
     if (value < INT32_MIN || value > INT32_MAX)
         throw std::invalid_argument("Packed tile ID is outside the signed 32-bit range.");
-    return value == 0 ? tile(TileId{}) : fromValue(static_cast<int32_t>(value));
+    return fromValue(static_cast<int32_t>(value));
 }
 }  // namespace mapget

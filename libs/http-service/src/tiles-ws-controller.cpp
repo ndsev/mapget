@@ -146,24 +146,8 @@ public:
                 return;
             }
 
-            if (j.contains("stringPoolOffsets")) {
-                std::string errorMessage;
-                if (!tilesWsApplyStringPoolOffsetsPatch(session, j["stringPoolOffsets"], errorMessage)) {
-                    const auto payload = nlohmann::json::object({
-                        {"type", "mapget.tiles.status"},
-                        {"allDone", true},
-                        {"requests", nlohmann::json::array()},
-                        {"message", std::move(errorMessage)},
-                    }).dump();
-                    conn->send(
-                        tilesWsEncodeStreamMessage(TileLayerStream::MessageType::Status, payload),
-                        drogon::WebSocketMessageType::Binary);
-                    return;
-                }
-            }
-
             const auto requestId = tilesWsAllocateRequestId(session, j);
-            tilesWsUpdateFromClientRequestMessage(session, std::move(j), requestId);
+            tilesWsUpdateFromClientRequestMessage(session, std::move(j), requestId, message.size());
         }
         catch (const std::exception& e) {
             log().error("WebSocket message handler failed: {}", e.what());

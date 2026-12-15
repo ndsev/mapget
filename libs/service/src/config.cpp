@@ -244,6 +244,58 @@ AuthClaimRequirements parseAuthClaims(YAML::Node const& descriptor)
     return result;
 }
 
+nlohmann::json captionSchema()
+{
+    return {{"type", "string"}, {"minLength", 1}, {"maxLength", DataSourceLabels::MaxTextBytes}};
+}
+
+nlohmann::json layerCaptionsSchema()
+{
+    return {
+        {"type", "object"},
+        {"maxProperties", DataSourceLabels::MaxLayerLabels},
+        {"propertyNames", captionSchema()},
+        {"additionalProperties", captionSchema()}};
+}
+
+bool isCaptionField(std::string_view key)
+{
+    return key == "mapLabel" || key == "layer-labels";
+}
+
+nlohmann::json captionField(std::string_view key, YAML::Node const& value)
+{
+    auto text = [](YAML::Node const& field) -> std::string
+    {
+        if (!field.IsScalar())
+            throw std::invalid_argument("Source captions and layer IDs must be text.");
+        return field.Scalar();
+    };
+    if (key == "mapLabel")
+        return text(value);
+    if (!value.IsMap())
+        throw std::invalid_argument("layer-labels must be a dictionary.");
+    auto labels = nlohmann::json::object();
+    for (auto const& entry : value) {
+        auto id = text(entry.first);
+        if (labels.contains(id))
+            throw std::invalid_argument("Duplicate layer-labels key: " + id);
+        labels[id] = text(entry.second);
+    }
+    return labels;
+}
+
+DataSourceLabels configuredLabels(YAML::Node const& descriptor)
+{
+    auto fields = nlohmann::json::object();
+    for (auto key : {"mapLabel", "layer-labels"})
+        if (auto value = descriptor[key])
+            fields[key] = captionField(key, value);
+    if (descriptor["labels"])
+        fields["labels"] = nullptr;
+    return DataSourceLabels::fromJson(fields);
+}
+
 void applyGenericDataSourceOptions(DataSource& dataSource, YAML::Node const& descriptor)
 {
     auto readTtl = [&](char const* name)
@@ -264,6 +316,8 @@ void applyGenericDataSourceOptions(DataSource& dataSource, YAML::Node const& des
         dataSource.setErrorTileTtl(readTtl("error-tile-ttl"));
     if (descriptor["empty-tile-ttl"])
         dataSource.setEmptyTileTtl(readTtl("empty-tile-ttl"));
+    if (descriptor["mapLabel"] || descriptor["layer-labels"] || descriptor["labels"])
+        dataSource.setDisplayLabels(configuredLabels(descriptor));
 
     for (auto const& [key, value] : parseAuthHeaderAlternatives(descriptor)) {
         dataSource.requireAuthHeaderRegexMatchOption(key, value);
@@ -689,35 +743,37 @@ nlohmann::json loadStructuredDocumentFile(std::string const& path)
     return parseStructuredDocument(buffer.str(), path);
 }
 
-YAML::Node jsonToYaml(
+namespace
+{
+YAML::Node projectYamlValue(
     const nlohmann::json& json,
-    const std::unordered_map<std::string, std::string>& maskedSecretMap)
+    const std::unordered_map<std::string, std::string>& secrets,
+    bool secretField,
+    bool validateMasks)
 {
     YAML::Node node;
     if (json.is_object()) {
         node = YAML::Node(YAML::NodeType::Map);
-        for (auto it = json.begin(); it != json.end(); ++it) {
-            if (isSecretConfigKey(it.key()) && it.value().is_string())
-            {
-                auto value = it.value().get<std::string>();
-                auto secretIt = maskedSecretMap.find(value);
-                if (secretIt != maskedSecretMap.end()) {
-                    node[it.key()] = secretIt->second;
-                    continue;
-                }
-            }
-            node[it.key()] = jsonToYaml(it.value(), maskedSecretMap);
-        }
+        for (auto const& [key, value] : json.items())
+            node[key] = projectYamlValue(value, secrets, isSecretConfigKey(key), validateMasks);
     }
     else if (json.is_array()) {
         // Empty containers must remain containers (not YAML null), e.g. sources: [].
         node = YAML::Node(YAML::NodeType::Sequence);
         for (const auto& item : json) {
-            node.push_back(jsonToYaml(item, maskedSecretMap));
+            node.push_back(projectYamlValue(item, secrets, false, validateMasks));
         }
     }
     else if (json.is_string()) {
-        node = json.get<std::string>();
+        auto const& text = json.get_ref<std::string const&>();
+        if (secretField || (validateMasks && text.starts_with("MASKED:"))) {
+            auto original = secrets.find(text);
+            if (secretField && original != secrets.end())
+                return YAML::Node(original->second);
+            if (validateMasks && text.starts_with("MASKED:") && original == secrets.end())
+                throw std::invalid_argument("Unknown masked credential");
+        }
+        node = text;
     }
     else if (json.is_number_integer()) {
         node = json.get<int64_t>();
@@ -733,6 +789,67 @@ YAML::Node jsonToYaml(
     }
 
     return node;
+}
+}  // namespace
+
+YAML::Node jsonToYaml(
+    const nlohmann::json& json,
+    const std::unordered_map<std::string, std::string>& maskedSecretMap)
+{
+    return projectYamlValue(json, maskedSecretMap, false, false);
+}
+
+nlohmann::json configSectionToJson(
+    std::string_view section,
+    YAML::Node const& node,
+    bool maskSecrets,
+    std::unordered_map<std::string, std::string>* secrets)
+{
+    if (section != "sources" || !node.IsSequence())
+        return yamlToJson(node, maskSecrets, secrets);
+    auto result = nlohmann::json::array();
+    for (auto const& source : node) {
+        if (!source.IsMap()) {
+            result.push_back(yamlToJson(source, maskSecrets, secrets));
+            continue;
+        }
+        auto entry = nlohmann::json::object();
+        for (auto const& field : source) {
+            auto key = field.first.as<std::string>();
+            if (isCaptionField(key) && entry.contains(key))
+                throw std::invalid_argument("Duplicate source caption field: " + key);
+            entry[key] = isCaptionField(key) ?
+                captionField(key, field.second) :
+                yamlToJson(field.second, maskSecrets, secrets, isSecretConfigKey(key));
+        }
+        result.push_back(std::move(entry));
+    }
+    return result;
+}
+
+YAML::Node configSectionToYaml(
+    std::string_view section,
+    nlohmann::json const& json,
+    std::unordered_map<std::string, std::string> const& secrets)
+{
+    if (section != "sources" || !json.is_array())
+        return projectYamlValue(json, secrets, false, true);
+    YAML::Node sources(YAML::NodeType::Sequence);
+    for (auto const& source : json) {
+        if (!source.is_object())
+            throw std::invalid_argument("Expected a datasource configuration object");
+        (void)DataSourceLabels::fromJson(source);
+        YAML::Node entry(YAML::NodeType::Map);
+        for (auto const& [key, value] : source.items()) {
+            // A layer ID such as "password" still names a literal caption, even if its
+            // text happens to match a credential placeholder from another field.
+            entry[key] = isCaptionField(key) ?
+                jsonToYaml(value) :
+                projectYamlValue(value, secrets, isSecretConfigKey(key), true);
+        }
+        sources.push_back(entry);
+    }
+    return sources;
 }
 
 nlohmann::json mergeJsonObjects(nlohmann::json base, nlohmann::json const& patch)
@@ -788,6 +905,8 @@ nlohmann::json DataSourceConfigService::getDataSourceConfigSchema() const
         if (!properties.contains("auth-header"))
             properties["auth-header"] = authHeaderSchema();
         properties["auth-claims"] = authClaimsSchema();
+        properties["mapLabel"] = captionSchema();
+        properties["layer-labels"] = layerCaptionsSchema();
 
         auto& required = schema["required"];
         if (!required.is_array())
@@ -816,6 +935,8 @@ nlohmann::json DataSourceConfigService::getDataSourceConfigSchema() const
           {"error-tile-ttl", retryTtlSchema("error")},
           {"empty-tile-ttl", retryTtlSchema("empty")},
           {"auth-header", authHeaderSchema()},
+          {"mapLabel", captionSchema()},
+          {"layer-labels", layerCaptionsSchema()},
           {"auth-claims", authClaimsSchema()}}},
         {"required", nlohmann::json::array({"type"})},
         {"additionalProperties", true}};
@@ -1014,6 +1135,7 @@ void DataSourceConfigService::validateDataSourceConfig(nlohmann::json json) cons
     }
     auto _ = validator_->validate(json);
     for (auto const& source : json.at("sources")) {
+        (void)DataSourceLabels::fromJson(source);
         auto const descriptor = jsonToYaml(source);
         (void)parseAuthHeaderAlternatives(descriptor);
         (void)parseAuthClaims(descriptor);
@@ -1039,7 +1161,7 @@ void DataSourceConfigService::validateDataSourceConfig(YAML::Node yaml) const
     nlohmann::json filtered = nlohmann::json::object();
     for (auto const& key : topLevelDataSourceConfigKeys()) {
         if (auto n = yaml[key])
-            filtered[key] = yamlToJson(n, false);
+            filtered[key] = configSectionToJson(key, n, false);
     }
     validateDataSourceConfig(filtered);
 }

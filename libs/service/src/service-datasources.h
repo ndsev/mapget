@@ -1,4 +1,5 @@
 #pragma once
+#include "mapget/model/coverage.h"
 
 #include "mapget/service/service.h"
 
@@ -29,6 +30,16 @@ struct RegisteredDataSource
 
     /** Capacity-based size of the canonical detached metadata snapshot. */
     simfil::MemoryUsage metadataMemory;
+
+    struct CoverageCache;
+    std::shared_ptr<CoverageCache> coverage;
+
+    /** Install an empty lazy cache for this catalog generation. */
+    void prepareCoverage();
+    /** Count already prepared geometry without retaining it or starting a validation. */
+    size_t preparedCoverageBytes(std::set<CoverageDomain const*>& counted) const;
+    /** Test one explicitly requested REST output against published coverage. */
+    [[nodiscard]] bool permits(std::string const& layerId, PartitionId partition) const;
 
     /** A composed map is accessible only when every contributing provider permits access. */
     [[nodiscard]] bool authorized(std::optional<ClientAuthorization> const& headers) const;

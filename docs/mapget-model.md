@@ -136,6 +136,61 @@ resolves to a separately shared immutable graph before any partition is construc
 
 When a tile is parsed from the binary stream, the reader calls a `LayerInfoResolveFun` to obtain the matching `LayerInfo` for interpreting feature IDs and field layouts. Full feature-ID validation is explicit, as described above. A client first reads `/sources`, resolves its schema references and only then publishes bound metadata to its binary readers.
 
+`DataSourceInfo.mapLabel_` and `LayerInfo.layerLabel_` are optional presentation
+captions, serialized as `mapLabel` and `layerLabel`. Missing or blank imported
+labels fall back to technical IDs. They survive metadata copies and service
+snapshots without changing schemas, dictionary identities or binary tile layout.
+The service resolves literal source overrides and add-on captions when it
+publishes the catalog. Clients read the resulting captions alongside the stable IDs.
+See [display-label configuration](mapget-config.md#map-and-layer-display-labels).
+
+### Worked Example: A Road Datasource
+
+Pass this metadata to the Python `DataSourceServer` constructor to serve
+`Road` features in the `Roads` layer of map `City`:
+
+```json
+{
+  "mapId": "City",
+  "layers": {
+    "Roads": {
+      "type": "Features",
+      "partitionKind": "tile",
+      "zoomLevels": [0],
+      "coverage": [65536],
+      "featureTypes": [{
+        "name": "Road",
+        "uniqueIdCompositions": [
+          [{"partId": "id", "datatype": "U64"}],
+          [{"partId": "roadCode", "datatype": "STR"}]
+        ]
+      }]
+    }
+  },
+  "maxParallelJobs": 2,
+  "addOn": false
+}
+```
+
+| Field | What it means for this source |
+| --- | --- |
+| `mapId`, `layers` | Required. Request `City` / `Roads` to select this layer. Inside it, `Road` is a feature type. The service assigns the source identifier. |
+| `type`, `partitionKind` | Default to `Features` and `tile`. For an object layer, use opaque unsigned object IDs and specify `tileAssociationLevel` for discovery. |
+| `zoomLevels`, `coverage` | Optional discovery hints. A packed integer denotes a tile. A rectangle has same-level `min` and `max` and can use row-major `filled` bits to mark occupied tiles. Omitting coverage leaves the extent unspecified. |
+| `uniqueIdCompositions` | Create `Road.42` with the first composition, `id`. Later compositions, such as `roadCode`, identify references. Implement `locate()` if the datasource can map a road code to a stored road. |
+| `maxParallelJobs`, `addOn` | Default to 8 and false. An add-on contributes data to matching base partitions; clients request the combined layer. |
+
+In `/sources`, clients receive `mapFormat` and the content-derived `schemaId`.
+Retrieve that exact schema before decoding tiles. The producer's generated
+`stringPoolId` identifies the dictionary used to decode its strings. To reuse
+a native schema on the producer, supply its finalized owner in place of inline
+definitions.
+
+For example, send `{"mapId":"City","typeId":"Road","id":{"roadCode":"A7"}}` in
+the [`/locate` request array](mapget-api.md#post-locate). The target datasource
+resolves the named parts; use the returned partition and canonical ID. The
+referring datasource can construct this reference from the named parts alone.
+
 <!-- mcp:
 title: "Feature model schema contract"
 keywords: ["schema", "feature types", "fields", "completion", "attribute contexts"]
@@ -161,9 +216,13 @@ no available target layer, yet still be encoded in a same-map relation or validi
 Layers declare only what they actually produce, using `newFeature(name)` with a
 registered identity, or `newFeature(info)` to register and produce in one call.
 Different layers can provide different payload schemas for the same identity.
-Same-name compositions must agree in part names, ordering, datatypes and
-optional/synthetic flags; conflicting definitions fail, including during legacy
-import and add-on composition. Description-only differences reuse the first prose.
+Same-name identities must agree in their ordered compositions. A datasource
+add-on may instead use a subset of the base's compositions for a shared type:
+each composition must match the part names, order, datatypes and optional/synthetic
+flags exactly. The published schema keeps the base's primary ID, its alternatives
+and its top-level ID fields; the add-on's addressing fields are not feature data.
+Types introduced only by add-ons still require exact identities across contributors.
+Description-only differences reuse the first prose.
 `LayerSchema::getTypeInfo()` and `LayerInfo::getTypeInfo()` forward to the map-wide
 inventory. They do **not** establish production or routing eligibility; use
 `LayerSchema::producesFeatureType()` or `featureTypes()` for that.
@@ -567,6 +626,31 @@ At the JSON level, a single validity is exposed as an object. Multiple validity 
 
 Here `offsetType` describes how `start` and `end` should be interpreted (for example as metric distance along the line string or as relative length fractions).
 
+A house number can apply along a road and mark a building several metres away.
+Put both entries in `validity`: the untagged range defines coverage on the road,
+and the point tagged `house-position` locates the building. A property can link
+to that point:
+
+```json
+{
+  "validity": [
+    {"offsetType": "RelativeLengthOffset", "start": 0.2, "end": 0.8},
+    {"tag": "house-position", "geometry": {"type": "MultiPoint", "coordinates": [[11.5, 48.1, 0]]}}
+  ],
+  "properties": [{"validityRef": {"$mapgetValidity": 1}}]
+}
+```
+
+The property refers to **stored entry 1 of this attribute**. A singleton has ordinal zero
+even when its JSON representation is an object. GeoJSON import reconstructs the link.
+
+An attribute's public `validity` list can also include entries derived from its payload.
+For example, the DrivePath schema tells `AttributeValidityView` how to present each raw
+speed record's position as a tagged `Validity` when the attribute is inspected. Its
+stored assignment range determines where a vertex can receive an interpolated speed.
+The [DrivePath example](shape-point-measurements.md#where-a-drivepath-stores-its-speeds)
+shows which entries are stored in the tile and which are constructed on demand.
+
 Transition-number validities are exposed semantically rather than as baked helper geometry:
 
 ```json
@@ -908,10 +992,32 @@ aggregate arrays which reference typed column entries:
   and geometries, relation identity/provenance/direction, and projected values;
 - `GroupEntry`: stable group key, representative feature/geometry, projected
   values, and all participating feature IDs.
+- A `ShapePointEntry` identifies a vertex by host feature ID, original geometry
+  ordinal and original vertex index. Its position is the source coordinate at
+  that index. Coincident coordinates can identify different rows.
 
 A channel's `scope()` determines which typed aggregate is terminal.
 Relation-channel feature entries are supporting endpoints rather than
 additional terminal rows.
+
+For a picked vertex, call `shapePointEntryAt(index)` on its subset channel.
+The row supplies the position and projections for drawing. To inspect the
+source, load the host feature by canonical ID from the local dependency's
+partition and provider. Call `feature->shapePoints(geometryOrdinal).at(pointIndex)`
+using the row's original indices. For a sliced geometry, `pointIndex` counts
+from the start of the visible slice.
+
+For a picked **reading**, also read the row's `sampleLocator()`: it selects the
+attribute occurrence, decoded field and candidate on that vertex. This
+distinguishes two equal curvature readings from different continuations.
+`forEachShapePointEntry` visits accepted rows in source order; several reading
+rows can belong to the same vertex. They share geometry metadata and host
+projections.
+
+The point query context can read `$pointCount` directly from the source geometry.
+Use `$heading` for the local line tangent. It uses distinct neighbours in the
+source geometry, including vertices skipped by the filter. A range shares the
+computed tangent across consecutive coincident vertices.
 
 Protocol 5.3 projections are result sequences: the outer `values`/`hostValues`
 array corresponds positionally to the requested expressions, and every element
@@ -928,7 +1034,8 @@ Each subset also carries:
 - `filterId + generation` semantic identity;
 - the timestamp and positive TTL pair of the finite-lifetime source
   dependency with the earliest absolute expiry, when one exists;
-- source dependencies and `sourceFeatureCount`;
+- source dependencies with the full partition key, the complete source's
+  `sourceFeatureCount` and its catalog `sourceId`;
 - inherited source `info()` statistics plus subset-owned terminal-entry and
   stored-geometry vertex counts;
 - aggregated structured issues and typed SIMFIL traces;
@@ -938,6 +1045,12 @@ During service execution one output state may own an unpublished,
 single-writer work-in-progress subset. Cross-tile contributions contain source
 feature pointers/descriptors, not partially constructed model nodes. The
 completed value is serialized once and is immutable to consumers.
+
+The service sets the catalog provider on the partition with `PartitionLayer::setSourceId`.
+The cached partition, the local filter dependency and a feature-restricted clone
+retain that ID. A standalone builder without a catalog leaves the ID empty;
+the string-pool ID is not a substitute. Equal provider IDs (including two
+empty IDs in a standalone model) do not establish that two loads have identical content.
 
 ## Binary tile streaming
 
@@ -1060,7 +1173,7 @@ Feature and subset JSON include `warnings` when nonempty and `error` when set. S
 
 `PartitionFeatureLayer::newFeature()` still rejects duplicate identities before allocating. It throws `DuplicateFeatureIdError`, including the retained canonical identity, rejected ID parts and partition key. Producers that support best-effort conversion may catch only this exception at the individual source-record boundary.
 
-Binary readers and writers must both use protocol 6.3, including exact schema
+Binary readers and writers must both use protocol 6.6, including exact schema
 bindings, typed scalars and version-2 incoming manifests. Error and empty-tile
 expiry reuse the existing timestamp and TTL fields. Incompatible SQLite tile and
 string-pool caches are cleared by the normal startup compatibility check.
@@ -1156,3 +1269,52 @@ claims global completeness. `issues` explains incomplete discovery, and expiry
 includes dependencies that yielded no matches. The catalog's
 `incomingRelationTargetTypes` and `incomingRelationCoverageUnknown` are small
 service-derived hints; backend authorization and scope checks still apply.
+
+## Spatial coverage metadata
+
+A layer may publish `spatialExtent`, an array of geographic regions. Each region
+has `bounds: [west, south, east, north]` in WGS84 degrees and may have an
+`exterior` ring and `holes` (arrays of `[longitude, latitude]` pairs).
+East smaller than west denotes an antimeridian crossing. A supplied exterior is
+authoritative; its hole interiors are excluded and all ring edges are included.
+A tile touching the shape is included. Every region contributes.
+
+`coverageComplete: true` explicitly authorizes negative filtering only when the
+metadata validates. Missing/false completeness or malformed
+optional metadata leaves spatial requests unrestricted. Present authoritative
+`spatialExtent: []` with completeness true means known empty. Otherwise the
+legacy `coverage` grid ranges/bitmaps supply the shape (an empty list with explicit
+completeness true also means known empty); an empty `filled` mask
+still means the whole rectangle. Geographic extents override their legacy grid
+approximation, preserving holes. Coverage resolution is independent of requested
+data resolution. `serviceMetadata: true` identifies nonspatial service metadata
+and exempts it from exclusion.
+
+Sources whose availability differs by data level may additionally publish
+`coverageByLevel`, for example:
+
+```json
+{"13": {"coverage": [33588352], "complete": true},
+ "15": {"coverage": [], "complete": false}}
+```
+
+Keys identify requested data levels in `0..15`, independently of the encoded
+coverage cells' grid resolution. This map takes precedence over the aggregate
+`coverage` and `spatialExtent` for admission, selection, overlay bounds and picking.
+An absent level is unknown. An empty entry with `complete: true` is known empty;
+an incomplete entry never authorizes exclusions at that level. Unknown coverage
+on another level does not disable a complete level's filter. The aggregate
+`coverage` remains a conservative overview for consumers without level selection.
+Service metadata is exempt regardless of this map. Source-specific index-level
+selection belongs in the producer; the evaluator consumes the resolved domains.
+
+`CoverageQuery` in the native model interprets these rules for both the service
+and erdblick's WASM boundary. It provides compact rectangles and original-region
+bounds without expanding an entire large rectangle into individual cells.
+Uncertain add-on composites are marked incomplete pending full contributor union.
+
+Polygon validity uses robust orientation at full input precision: translating a
+small polygon must not turn it into unknown coverage. `CoverageQuery::overlappingPolygons()`
+returns the first overlapping pair of geographic polygon-region indices (bbox-only regions are excluded), including shared
+boundaries and respecting holes/dateline wrapping. This is a producer validation
+helper; generic mapget coverage still accepts unions of overlapping regions.
