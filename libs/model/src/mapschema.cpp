@@ -306,14 +306,16 @@ MapSchema::Impl::prepareAttributeOwner(TypeId id, LayerSchema::AttributePathOwne
         return row;
     if (ownerRows.size() == MaxEdges)
         throw std::length_error("Attribute owner row budget exceeded.");
-    auto ids = owners.range(row.owners);
+
     auto symbol = sites.empty() ? site.name : sites.front().name;
     row.attributeCode = site.name == symbol &&
             std::ranges::all_of(sites, [&](auto const& item) { return item.name == symbol; }) ?
         text(name(symbol)) :
         ModelNodeAddress{};
-    auto handle = allocateMetadataArray(owners, std::max(size_t{2}, ids.size() + 1));
-    for (auto value : ids)
+
+    // Reserve all slots before borrowing the old IDs: arena growth invalidates iterators.
+    auto handle = allocateMetadataArray(owners, std::max(size_t{2}, sites.size() + 1));
+    for (auto value : owners.range(row.owners))
         owners.push_back(handle, value);
     auto index = ownerRows.size();
     ownerRows.push_back(site);
