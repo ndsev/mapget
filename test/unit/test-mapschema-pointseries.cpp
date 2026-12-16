@@ -649,17 +649,29 @@ TEST_CASE(
         f.map->finalize();
         return f.map;
     };
+    constexpr unsigned ordinaryCount = 256;
     auto small = make(1);
-    auto wide = make(256);
+    auto wide = make(ordinaryCount);
     // The producer has more names/edges but no extra payload types.
     CHECK(wide->typeCount() == small->typeCount());
     auto before = bytes(*wide);
     REQUIRE(wireVersion(before) == 10);
     auto decoded = MapSchema::read(before, wide->schemaId());
     for (auto map : {MapSchema::ConstPtr(wide), decoded}) {
+        // The owner list spans arena pages and includes Profile's SPEED and UNSAMPLED.
+        auto layer = map->layer("Roads");
+        auto road = map->schemaType(layer->featureSchema("Road"));
+        auto shared = attribute(road);
+        auto owners = layer->attributeOwners(shared.id());
+        REQUIRE(owners.size() == ordinaryCount + 2);
+        for (auto const& owner : owners) {
+            CAPTURE(owner.attributeLayerName_, owner.attributeName_);
+            CHECK(attribute(road, owner.attributeLayerName_, owner.attributeName_) == shared);
+        }
+
         auto counts = map->statistics().at("counts");
         auto typeCount = map->typeCount();
-        auto root = map->layer("Roads")->shapePointQueryType("Road");
+        auto root = layer->shapePointQueryType("Road");
         REQUIRE(root);
         for (auto name : {"ordinary0", "ordinary127", "ordinary255"}) {
             CAPTURE(name);
